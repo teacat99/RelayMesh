@@ -40,6 +40,8 @@ func (h *APIHandler) PreviewCredentialTools(c *gin.Context) {
 		instructions = "terminal"
 	case mcp.TierHybrid:
 		instructions = "governance+terminal"
+	case mcp.TierArchive:
+		instructions = "archive"
 	}
 
 	c.JSON(http.StatusOK, gin.H{

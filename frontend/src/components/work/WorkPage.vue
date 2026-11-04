@@ -1,22 +1,26 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useMediaQuery } from '@vueuse/core'
 import { toast } from 'vue-sonner'
 import { useCoarseNow } from '../../composables/useCoarseNow'
-import { ChevronDown, Clock3, ListChecks, ListTree, Plus, RefreshCw, Search, SlidersHorizontal, Users, X } from 'lucide-vue-next'
+import { ChevronDown, Clock3, Info, ListChecks, ListTree, Plus, RefreshCw, Search, SlidersHorizontal, Users, X } from 'lucide-vue-next'
 import Button from '../ui/button/Button.vue'
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '../ui/sheet'
 import WorkModuleTree from './WorkModuleTree.vue'
 import WorkTaskList from './WorkTaskList.vue'
+import WorkSearchResults from './WorkSearchResults.vue'
 import WorkItemDetail from './WorkItemDetail.vue'
 import WorkItemCreateDialog from './WorkItemCreateDialog.vue'
 import WorkTrackSummary from './WorkTrackSummary.vue'
 import { CLOSED_WINDOWS, DEFAULT_CLOSED_DAYS, useWorkItemStore } from '../../stores/workItems'
 import { useSessionStore } from '../../stores/session'
+import { useWorkSearchStore } from '../../stores/workSearch'
 import { workErrorMessage } from '../../api/workItems'
+import { degradedNotice, isStateOn } from '../../lib/workSearch'
 import {
   ASSIGNEE_ALL,
+  INHERITED_BOARD_ASIDE,
   MODULE_ALL,
   MODULE_NONE,
   UNASSIGNED_LABEL,
@@ -29,9 +33,12 @@ import {
   assigneeOptions,
   boardChipText,
   boardMemberList,
+  boardWhyAside,
+  boardWhyTitle,
   buildWorkflowOptions,
   countActiveWorkFilters,
   displayModulePath,
+  inheritedBoardLine,
   isWorkQuick,
   parseSeqQuery,
   quickCounts,
@@ -57,6 +64,7 @@ const emit = defineEmits<{
 }>()
 
 const store = useWorkItemStore()
+const search = useWorkSearchStore()
 const sessionStore = useSessionStore()
 const route = useRoute()
 const router = useRouter()
@@ -241,6 +249,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   if (searchTimer) clearTimeout(searchTimer)
   cancelQuickWait()
+  search.reset() // 离开任务页：取消在途的检索请求、放掉结果；再回来时搜索框里还留着检索词，会重新搜
   store.closeDetail()
 })
 
@@ -248,6 +257,17 @@ onBeforeUnmount(() => {
 function goBack() {
   backToSession(router)
 }
+
+// ---------- 归板提示（#280）的折叠状态 ----------
+// 提示本身只占一行（标题 + 「说明」），完整的说明点开才看：它在「先建任务、后登记目录」的工作流上永远在页面顶部，
+// 展开着的三段话在手机上有 150px、PC 上 86px，把第一条任务从视口的 44% / 29% 处推到 72% / 40%（#289）。换了板或换了原因就重新收起。
+const boardWhyOpen = ref(false)
+watch(
+  () => `${store.boardWhy?.code ?? ''}|${store.boardWhy?.board_key ?? ''}`,
+  () => {
+    boardWhyOpen.value = false
+  }
+)
 
 // ---------- 列表与筛选 ----------
 
@@ -306,6 +326,63 @@ watch(
   query => {
     if (query !== searchInput.value) searchInput.value = query
   }
+)
+
+// ---------- 服务端检索（#279） ----------
+// 搜索框里有字（防抖之后的 store.filter.query 非空）= 整页换成检索结果视图：搜的是这张任务板的全部任务（不受清单 500 条 / 已结束近 30 天限制），
+// 状态按钮显示服务端算的命中数，规划树、整体进度、已结束时间窗、排序这些「清单视角」的控件收起来。
+// 条件（检索词 / 项目 / 类型）都来自本页的筛选状态，变化时同步给检索仓库，由它负责取消过期请求。
+// 检索失败（第一页就取不回来）时 searching 为 false：退回原来的「在已加载的任务里本地筛选」并给出提示与重试。
+const searching = computed(() => search.active && !search.degraded)
+watch(
+  () => [store.filter.workflowId, store.filter.query, store.filter.kind] as const,
+  ([workflowId, query, kind]) => search.sync({ workflowId, query, kind }),
+  { immediate: true }
+)
+// 本页数据有变化（服务端事件、自己的写入、实时流重连）：检索结果静默刷新，不闪烁、不回到顶部
+watch(
+  () => store.changeTick,
+  () => {
+    if (search.active) void search.refresh()
+  }
+)
+
+/** 状态按钮上的数字与亮灭：检索视图里用服务端算的命中数与自己的选择（没选 = 五个都亮），清单里仍是本地的。 */
+function chipCount(s: WorkState): number {
+  return searching.value ? search.facets[s] : store.stateCounts[s]
+}
+function chipOn(s: WorkState): boolean {
+  return searching.value ? isStateOn(search.states, s) : store.filter.states.includes(s)
+}
+function onChip(s: WorkState) {
+  if (searching.value) search.toggleState(s)
+  else store.toggleState(s)
+}
+
+/** 退出搜索（Esc / 结果区的「退出搜索」）：清空搜索框，回到普通的任务清单。 */
+function clearSearch() {
+  if (searchTimer) clearTimeout(searchTimer)
+  searchInput.value = ''
+  store.filter.query = ''
+}
+
+function onRefresh() {
+  if (searching.value) void search.run()
+  else void store.load()
+}
+
+// 进入检索视图时记住清单滚到了哪儿，退出时放回去；每换一批新结果回到顶部
+const scrollEl = ref<HTMLElement | null>(null)
+let savedScroll = 0
+watch(searching, (now, was) => {
+  const el = scrollEl.value
+  if (!el) return
+  if (now && !was) savedScroll = el.scrollTop // 默认的 pre 刷新：此时 DOM 还是清单，读到的是真实位置
+  else if (!now && was) void nextTick(() => scrollEl.value && (scrollEl.value.scrollTop = savedScroll))
+})
+watch(
+  () => search.resultsVersion,
+  () => void nextTick(() => scrollEl.value && searching.value && (scrollEl.value.scrollTop = 0))
 )
 
 function clearFilters() {
@@ -376,7 +453,7 @@ watch(isNarrow, narrow => {
 })
 
 function stateChipClass(s: WorkState): string {
-  return store.filter.states.includes(s)
+  return chipOn(s)
     ? TONE_CLASSES[WORK_STATE_META[s].tone].badge + ' font-medium'
     : 'border-border/70 text-muted-foreground/70 hover:bg-muted'
 }
@@ -446,7 +523,7 @@ function stateChipClass(s: WorkState): string {
     <!-- 工具条：模块（窄屏）/ 搜索 / 状态 / 类型 / 排序 -->
     <div class="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2 border-b border-border/60 px-3 py-2 sm:px-6">
       <button
-        v-if="isNarrow"
+        v-if="isNarrow && !searching"
         type="button"
         class="inline-flex h-7 max-w-[11rem] cursor-pointer items-center gap-1 rounded-xs border border-border/80 px-2 text-xs text-foreground hover:bg-muted"
         data-testid="work-tree-open"
@@ -464,6 +541,7 @@ function stateChipClass(s: WorkState): string {
           class="h-7 w-full rounded-xs border border-border/70 bg-background pl-7 pr-2 text-xs placeholder:text-muted-foreground focus:border-primary focus:outline-none sm:w-56"
           data-testid="work-search"
           @input="onSearch"
+          @keydown.esc="clearSearch"
         />
       </div>
 
@@ -488,12 +566,12 @@ function stateChipClass(s: WorkState): string {
           type="button"
           class="inline-flex cursor-pointer items-center gap-1 rounded-xs border px-1.5 py-0.5 text-[11px] transition-colors"
           :class="stateChipClass(s)"
-          :aria-pressed="store.filter.states.includes(s)"
+          :aria-pressed="chipOn(s)"
           :data-testid="`work-chip-${s}`"
-          @click="store.toggleState(s)"
+          @click="onChip(s)"
         >
           <span class="size-1.5 rounded-full" :class="TONE_CLASSES[WORK_STATE_META[s].tone].dot" />{{ WORK_STATE_META[s].label }}
-          <span class="font-mono text-[10px] tabular-nums opacity-80" :data-testid="`work-chip-count-${s}`">{{ store.stateCounts[s] }}</span>
+          <span class="font-mono text-[10px] tabular-nums opacity-80" :data-testid="`work-chip-count-${s}`">{{ chipCount(s) }}</span>
         </button>
       </div>
 
@@ -515,7 +593,7 @@ function stateChipClass(s: WorkState): string {
         </select>
 
         <!-- 协作快捷项（共享任务板）：指派给我 / 我派出的 / 待接取；再点一次取消，数字是还没结束的任务数 -->
-        <div v-if="quickChips.length" class="inline-flex items-center gap-1" role="group" aria-label="协作快捷筛选" data-testid="work-quick">
+        <div v-if="quickChips.length && !searching" class="inline-flex items-center gap-1" role="group" aria-label="协作快捷筛选" data-testid="work-quick">
           <button
             v-for="c in quickChips"
             :key="c.key"
@@ -534,7 +612,7 @@ function stateChipClass(s: WorkState): string {
 
         <!-- 承接者（共享任务板）：只有清单里出现了指派才有；选项后面的数字是这个承接者手上的任务数 -->
         <select
-          v-if="assigneeOpts.length"
+          v-if="assigneeOpts.length && !searching"
           :value="store.filter.assignee"
           class="h-7 max-w-[10rem] cursor-pointer rounded-xs border border-border/70 bg-background px-1.5 text-[11px] text-foreground focus:border-primary focus:outline-none"
           aria-label="按承接者筛选"
@@ -545,7 +623,7 @@ function stateChipClass(s: WorkState): string {
         </select>
 
         <select
-          v-if="showClosedWindow"
+          v-if="showClosedWindow && !searching"
           :value="store.filter.closedDays"
           class="h-7 cursor-pointer rounded-xs border border-border/70 bg-background px-1.5 text-[11px] text-muted-foreground focus:border-primary focus:outline-none"
           aria-label="已完成与已搁置的任务显示多久以内的"
@@ -557,7 +635,7 @@ function stateChipClass(s: WorkState): string {
         </select>
 
         <div class="ml-auto flex items-center gap-2 max-md:ml-0">
-          <div class="inline-flex overflow-hidden rounded-xs border border-border/70" role="group" aria-label="排序方式">
+          <div v-if="!searching" class="inline-flex overflow-hidden rounded-xs border border-border/70" role="group" aria-label="排序方式">
             <button
               type="button"
               class="inline-flex h-7 cursor-pointer items-center gap-1 px-2 text-[11px] transition-colors"
@@ -581,9 +659,10 @@ function stateChipClass(s: WorkState): string {
             type="button"
             class="hidden cursor-pointer items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground md:inline-flex"
             title="重新加载"
-            @click="store.load()"
+            data-testid="work-refresh"
+            @click="onRefresh"
           >
-            <RefreshCw class="size-3" :class="store.loading ? 'animate-spin' : ''" />刷新
+            <RefreshCw class="size-3" :class="(searching ? search.loading : store.loading) ? 'animate-spin' : ''" />刷新
           </button>
         </div>
       </div>
@@ -591,7 +670,7 @@ function stateChipClass(s: WorkState): string {
 
     <!-- 整体进度：当前范围（模块 / 类型 / 关键字筛选之后，不受状态筛选影响）里任务的阶段与状态分布。
          手机宽度收成一行（两条分布短条 + 整体完成度），点开才展开阶段 / 状态的图例；桌面（≥md）一直是完整版 -->
-    <div v-if="store.loaded && store.scoped.length" class="shrink-0 border-b border-border/60 bg-muted/10 px-3 py-2 sm:px-6" data-testid="work-overview">
+    <div v-if="!searching && store.loaded && store.scoped.length" class="shrink-0 border-b border-border/60 bg-muted/10 px-3 py-2 sm:px-6" data-testid="work-overview">
       <button
         v-if="isPhone"
         type="button"
@@ -617,26 +696,107 @@ function stateChipClass(s: WorkState): string {
       <button type="button" class="shrink-0 cursor-pointer underline" @click="store.load()">重试</button>
     </p>
 
+    <!-- 归板提示（#280）：这个工作流名下已有任务 / 规划节点，把它钉在了与会话目录现在归属不同的板上（先建任务、后登记目录的典型情形：
+         板不会跟着换，换板要走显式合并）。服务端只有这种情形才带 board_why；说明文字来自服务端，与 branch list、派单被拒的说法同源。
+         默认只占一行（标题 + 「说明」），整行是展开 / 收起的按钮（手机上 ≥ 44px 高），完整说明点开才看（#289：展开着的三段话把首屏的任务挤下去一大截） -->
+    <div
+      v-if="store.boardWhy && store.boardWhy.code !== 'inherited'"
+      class="mx-3 mt-3 rounded-xs border border-amber-500/30 bg-amber-500/5 text-xs text-amber-700 sm:mx-6 dark:text-amber-300"
+      role="status"
+      data-testid="work-board-why"
+      :data-code="store.boardWhy.code"
+      :data-open="boardWhyOpen ? '1' : '0'"
+    >
+      <button
+        type="button"
+        class="flex w-full cursor-pointer items-center gap-2 px-3 py-1.5 text-left max-md:min-h-11"
+        :aria-expanded="boardWhyOpen"
+        :aria-controls="boardWhyOpen ? 'work-board-why-detail' : undefined"
+        data-testid="work-board-why-toggle"
+        @click="boardWhyOpen = !boardWhyOpen"
+      >
+        <Info class="size-3.5 shrink-0" aria-hidden="true" />
+        <span class="min-w-0 flex-1 truncate font-medium" data-testid="work-board-why-title">{{ boardWhyTitle(store.boardWhy) }}</span>
+        <span class="shrink-0 opacity-80">{{ boardWhyOpen ? '收起' : '说明' }}</span>
+        <ChevronDown class="size-3.5 shrink-0 transition-transform" :class="boardWhyOpen ? 'rotate-180' : ''" aria-hidden="true" />
+      </button>
+      <div v-if="boardWhyOpen" id="work-board-why-detail" class="border-t border-amber-500/20 px-3 pb-2 pt-1.5">
+        <p data-testid="work-board-why-text">{{ store.boardWhy.text }}。</p>
+        <p class="mt-0.5 opacity-80" data-testid="work-board-why-aside">{{ boardWhyAside(store.boardWhy) }}</p>
+      </div>
+    </div>
+    <!-- 分支沿用主会话的任务板（#284）：不是警告，只是一行说明（板是谁的、这里能做什么）；完整的事实说明放在悬停提示里 -->
+    <p
+      v-else-if="store.boardWhy"
+      class="mx-3 mt-3 rounded-xs border border-border/60 bg-muted/30 px-3 py-1.5 text-xs text-muted-foreground sm:mx-6"
+      role="status"
+      data-testid="work-board-inherited"
+      :data-from="store.boardWhy.from || ''"
+      :title="store.boardWhy.text"
+    >
+      <span class="font-medium text-foreground" data-testid="work-board-inherited-line">{{ inheritedBoardLine(store.boardWhy) }}</span>
+      <span class="ml-1.5" data-testid="work-board-inherited-aside">{{ INHERITED_BOARD_ASIDE }}</span>
+    </p>
+
     <!-- 清单被截断：最近更新的任务取满了上限，更早更新的没有显示；如实说明，免得人以为「就这么多」（项目下拉里括号中的数字是整张板的开放任务数） -->
     <p
-      v-if="store.truncated"
+      v-if="store.truncated && !searching"
       class="mx-3 mt-3 rounded-xs border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-xs text-amber-700 sm:mx-6 dark:text-amber-300"
       role="status"
       data-testid="work-truncated"
     >
-      任务太多，只显示了最近更新的 {{ store.items.length }} 条，更早更新的被略去了；用上面的状态、类型或搜索缩小范围，可以看到它们。
+      任务太多，只显示了最近更新的 {{ store.items.length }} 条，更早更新的被略去了；用上面的状态、类型缩小范围，或在搜索框里搜（搜的是这张任务板的全部任务），可以找到它们。
+    </p>
+
+    <!-- 检索失败、退回本地筛选：说明现在看到的可能不全，并给重试 -->
+    <p
+      v-if="search.active && search.degraded"
+      class="mx-3 mt-3 flex items-center justify-between gap-3 rounded-xs border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-xs text-amber-700 sm:mx-6 dark:text-amber-300"
+      role="status"
+      data-testid="work-search-degraded"
+    >
+      <span>{{ degradedNotice(search.error) }}</span>
+      <button type="button" class="shrink-0 cursor-pointer underline disabled:cursor-wait disabled:no-underline disabled:opacity-60" :disabled="search.loading" data-testid="work-search-retry" @click="search.run()">
+        {{ search.loading ? '重试中…' : '重试' }}
+      </button>
     </p>
 
     <div class="flex min-h-0 flex-1">
       <!-- 宽屏：规划树常驻左侧 -->
-      <aside v-if="!isNarrow" class="flex w-72 shrink-0 flex-col border-r border-border/60 bg-muted/10" data-testid="work-sidebar-tree">
+      <aside v-if="!isNarrow && !searching" class="flex w-72 shrink-0 flex-col border-r border-border/60 bg-muted/10" data-testid="work-sidebar-tree">
         <WorkModuleTree />
       </aside>
 
-      <section class="relative min-h-0 min-w-0 flex-1 overflow-y-auto" data-testid="work-scroll">
+      <section ref="scrollEl" class="relative min-h-0 min-w-0 flex-1 overflow-y-auto" data-testid="work-scroll">
+        <!-- 检索结果视图（#279）：搜索框里有字时整页换成它；放在「项目为空」前面，因为清单为空只说明已加载的窗口里没有任务（比如全是 30 天前关闭的），不等于这张板没有 -->
+        <WorkSearchResults
+          v-if="searching"
+          :hits="search.hits"
+          :terms="search.terms"
+          :total="search.total"
+          :scope-total="search.scopeTotal"
+          :info="search.info"
+          :query-text="search.query"
+          :narrowed="search.narrowed"
+          :searched="search.searched"
+          :loading="search.loading"
+          :loading-more="search.loadingMore"
+          :has-more="search.hasMore"
+          :more-error="search.moreError"
+          :selected-id="store.selectedId"
+          :busy-id="busyId"
+          :known="knownWorkflows"
+          :viewer="currentWorkflow"
+          :shared-board="boardMembers.length > 0"
+          @open="openItem"
+          @action="handleAction"
+          @load-more="search.loadMore()"
+          @clear="clearSearch"
+        />
+
         <!-- 这个项目还没有任何任务和规划：说明它是什么，并给出两条出路 -->
         <PageState
-          v-if="isProjectEmpty"
+          v-else-if="isProjectEmpty"
           kind="empty"
           :icon="ListChecks"
           :title="currentWorkflow ? '这个项目还没有任务清单' : '还没有任务'"

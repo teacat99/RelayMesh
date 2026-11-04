@@ -60,6 +60,19 @@ type Server struct {
 
 	presetRunner PresetRunner // 项目管理 Agent 运行预设（preset_run，#179）；终端功能不可用时为 nil（同样由 termMu 保护）
 
+	archiveExporter ArchiveExporter // 项目归档导出（project_archive，#272）；未接线时为 nil（同样由 termMu 保护）
+
+	// search 工具（#274）：语义检索入口（未接线时为 nil）与限流器（首次使用时创建）。
+	searchMu        sync.Mutex
+	semanticQuerier SemanticQuerier
+	searchLimit     *searchLimiter
+
+	// 相关线索（#303 D）的运行状态：每小时计算次数、并发数、按结果分类的统计；零值可用，只在内存里（hints.go）。
+	hints hintRuntime
+
+	// 排空闸（#307）：Hub 退出时打开，挂着的反馈等待据此立刻醒来并返回重启回执；零值可用（drain.go）。
+	drain drainGate
+
 	requestNotifierMu sync.RWMutex
 	requestNotifier   RequestNotifier // 通知闸的出口之一：阻塞待答（有人在等你）；未接线时为 nil
 	groupNotifier     GroupNotifier   // 群聊里 Agent 发言的通知出口；未接线时为 nil
@@ -604,6 +617,8 @@ func (s *Server) dispatchTool(ctx context.Context, credCtx *CredentialContext, t
 	case "usage_guide":
 		res, err := s.handleUsageGuide(ctx, args)
 		return res, err != nil, err
+	case "search":
+		return s.handleSearch(ctx, credCtx, args)
 	case "terminal_targets":
 		return s.handleTerminalTargets(ctx, credCtx, args)
 	case "terminal_exec":
@@ -614,6 +629,8 @@ func (s *Server) dispatchTool(ctx context.Context, credCtx *CredentialContext, t
 		return s.handleTerminalFiles(ctx, credCtx, args)
 	case "preset_run":
 		return s.handlePresetRun(ctx, credCtx, args)
+	case "project_archive":
+		return s.handleProjectArchive(ctx, credCtx, args)
 	case compatTargetsList, compatTargetInfo, compatExec, compatExecStart, compatJobStatus, compatJobOutput, compatJobCancel:
 		// ExecMesh 兼容命名：与上面三个工具走同一个 Executor，只是名字与返回形状不同（AllowsTool 已按 TerminalCompat 位把关）。
 		return s.handleTerminalCompat(ctx, credCtx, toolName, args)

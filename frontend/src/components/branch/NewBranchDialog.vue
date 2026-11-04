@@ -25,6 +25,8 @@ import type { FeedbackSession } from '../../api/types'
 import {
   FIRST_MESSAGE_MAX,
   SESSION_NAME_MAX,
+  WORKFLOW_ID_MAX,
+  WORKFLOW_ID_MIN,
   appliedLines,
   blankNewSessionDraft,
   buildCreateRequest,
@@ -57,6 +59,8 @@ const copyNotes = ref(true)
 const advancedOpen = ref(false)
 const busy = ref(false)
 const error = ref('')
+/** 服务端回 409 且原因点名了自己填的编号（编号已被占用）时的说明：挂在「工作流编号」输入框下面，改动编号就清掉。 */
+const idConflict = ref('')
 const created = ref<CreateWorkflowResult | null>(null)
 const copied = ref(false)
 const inputRef = ref<HTMLInputElement | null>(null)
@@ -64,7 +68,8 @@ const inputRef = ref<HTMLInputElement | null>(null)
 const validation = computed(() => buildCreateRequest(draft))
 const errors = computed(() => (validation.value.ok ? {} : validation.value.errors))
 const nameHint = computed(() => (draft.name.trim() ? (errors.value.name ?? '') : ''))
-const canSubmit = computed(() => validation.value.ok && !busy.value && !!props.parentWorkflowId)
+const idHint = computed(() => idConflict.value || errors.value.workflowId || '')
+const canSubmit = computed(() => validation.value.ok && !idConflict.value && !busy.value && !!props.parentWorkflowId)
 const suggestions = computed(() => collectNewSessionSuggestions(sessionStore.sessions))
 const appliedList = computed(() => appliedLines(created.value?.applied))
 const warningList = computed(() => warningLines(created.value?.warnings))
@@ -82,6 +87,7 @@ watch(
     copyNotes.value = true
     advancedOpen.value = false
     error.value = ''
+    idConflict.value = ''
     created.value = null
     copied.value = false
     busy.value = false
@@ -90,9 +96,16 @@ watch(
   { immediate: true },
 )
 
+watch(
+  () => draft.workflowId,
+  () => {
+    idConflict.value = ''
+  },
+)
+
 async function submit() {
   const v = validation.value
-  if (!v.ok || busy.value || !props.parentWorkflowId) return
+  if (!v.ok || idConflict.value || busy.value || !props.parentWorkflowId) return
   busy.value = true
   error.value = ''
   try {
@@ -110,7 +123,17 @@ async function submit() {
     created.value = res
   } catch (e: any) {
     // 用户在密码框里点了取消：什么都没建，静默停在表单上，可以改选「仅可见」或重试
-    if (!(e instanceof UnlockCancelled)) error.value = e?.response?.data?.error || e?.message || '创建失败，请稍后重试'
+    if (!(e instanceof UnlockCancelled)) {
+      const msg = e?.response?.data?.error || e?.message || '创建失败，请稍后重试'
+      const wf = draft.workflowId.trim()
+      if (e?.response?.status === 409 && wf && String(msg).includes(wf)) {
+        // 409 也可能是分支数量 / 每小时限额：只有原因点名了自己填的编号才算「编号已被占用」，挂到编号输入框上并展开高级选项
+        idConflict.value = msg
+        advancedOpen.value = true
+      } else {
+        error.value = msg
+      }
+    }
   } finally {
     busy.value = false
   }
@@ -294,6 +317,28 @@ const labelClass = 'text-[11px] font-bold text-muted-foreground uppercase tracki
 
             <div v-if="advancedOpen" id="new-branch-advanced" class="space-y-3 border-t border-border/50 px-2.5 py-2.5" data-testid="new-branch-advanced">
               <div class="space-y-1.5">
+                <label for="new-branch-workflow-id" :class="labelClass">工作流编号</label>
+                <input
+                  id="new-branch-workflow-id"
+                  v-model="draft.workflowId"
+                  type="text"
+                  autocomplete="off"
+                  autocapitalize="off"
+                  spellcheck="false"
+                  :class="fieldClass"
+                  placeholder="留空则自动生成"
+                  data-testid="new-branch-workflow-id"
+                  :aria-invalid="!!idHint"
+                  :disabled="busy"
+                  @keydown.enter.prevent="submit"
+                />
+                <p v-if="idHint" class="text-[10px] text-destructive leading-normal" data-testid="new-branch-field-error-workflowId">{{ idHint }}</p>
+                <p v-else class="text-[10px] text-muted-foreground leading-normal">
+                  {{ WORKFLOW_ID_MIN }}～{{ WORKFLOW_ID_MAX }} 个字符，字母或数字开头，可含 . _ -。起个好读的名字，比自动生成的一串字符好认；智能体第一次调用时填这个编号接入。
+                </p>
+              </div>
+
+              <div class="space-y-1.5">
                 <label for="new-branch-first-message" :class="labelClass">首条指令</label>
                 <textarea
                   id="new-branch-first-message"
@@ -333,7 +378,9 @@ const labelClass = 'text-[11px] font-bold text-muted-foreground uppercase tracki
                 </datalist>
                 <p v-if="errors.projectDirectory" class="text-[10px] text-destructive leading-normal">{{ errors.projectDirectory }}</p>
                 <p v-else class="text-[10px] text-muted-foreground leading-normal">
-                  默认不绑定：分支的智能体接入后以它自己汇报的目录为准。不要填成和主会话相同的目录——绑定之后，该目录里没带工作流编号的汇报会被并进这个分支。
+                  默认不绑定：分支的智能体接入后以它自己汇报的目录为准。分支默认沿用主会话的任务板：能看到主会话的全部任务，可以新建自己的、接手派给它的，别人建的任务只读；目录没登记进别的项目就不用管它。
+                  要在另一个目录（比如 git worktree）里干活就填它：目录登记在主会话所在的项目里，分支同样在这张项目板上；登记在别的项目里，分支就改用那个项目的板，和主会话不在同一张板上，不能互相派任务。
+                  不要填成和主会话相同的目录——绑定之后，该目录里没带工作流编号的汇报会被并进这个分支。
                 </p>
               </div>
 
@@ -348,7 +395,7 @@ const labelClass = 'text-[11px] font-bold text-muted-foreground uppercase tracki
                   spellcheck="false"
                   list="new-branch-host-list"
                   :class="fieldClass"
-                  placeholder="留空则用默认主机标签"
+                  placeholder="留空则按凭据绑定的主机自动算"
                   data-testid="new-branch-host"
                   :aria-invalid="!!errors.hostName"
                   :disabled="busy"
@@ -358,6 +405,9 @@ const labelClass = 'text-[11px] font-bold text-muted-foreground uppercase tracki
                   <option v-for="h in suggestions.hosts" :key="h" :value="h" />
                 </datalist>
                 <p v-if="errors.hostName" class="text-[10px] text-destructive leading-normal">{{ errors.hostName }}</p>
+                <p v-else class="text-[10px] text-muted-foreground leading-normal">
+                  填了就固定：智能体用哪个凭据汇报都不会再改它（之后可在会话右键菜单的「编辑主机」里改或清除）；不填则按凭据绑定的主机、全局设置等自动算，智能体第一次汇报时会被纠正成它实际所在的主机。
+                </p>
               </div>
             </div>
           </div>

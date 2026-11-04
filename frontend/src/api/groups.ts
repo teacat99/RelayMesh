@@ -45,6 +45,10 @@ export interface GroupSummary {
   preview?: string
   cross_project: boolean
   updated_at: string
+  /** 只在按项目过滤的列表里有（项目页「群聊」页签，#291）：群里有几个（还没退出的）成员属于这个项目。 */
+  project_members?: number
+  /** 同上，只在按项目过滤的列表里有：群里不属于这个项目的智能体成员数（来自别的项目、或不属于任何项目）；没有就不出现。member_count 含「你」，不能拿它减 project_members。 */
+  other_members?: number
 }
 
 export interface GroupCandidate {
@@ -64,6 +68,11 @@ function base(id: string): string {
 export const groupsApi = {
   async list(archived = false): Promise<GroupSummary[]> {
     const { data } = await api.get<{ groups: GroupSummary[] }>('/groups', { params: archived ? { archived: 1 } : {} })
+    return data.groups ?? []
+  },
+  /** 项目页「群聊」页签（#291）：只要有成员属于这个项目的群（不含已归档），每个群多带 project_members；顺序与侧栏一致（最近有动静的在前）。 */
+  async listForProject(projectId: number): Promise<GroupSummary[]> {
+    const { data } = await api.get<{ groups: GroupSummary[] }>('/groups', { params: { project_id: projectId } })
     return data.groups ?? []
   },
   async candidates(): Promise<GroupCandidate[]> {

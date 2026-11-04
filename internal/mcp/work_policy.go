@@ -39,6 +39,15 @@ type workPolicy struct {
 func (s *Server) newWorkPolicy(ctx context.Context, workflowID, sessionID string) *workPolicy {
 	wf := strings.TrimSpace(workflowID)
 	p := &workPolicy{s: s, actor: store.WorkActor{Kind: model.WorkActorAgent, SessionID: strings.TrimSpace(sessionID), WorkflowID: wf}}
+	// 主会话任务板上的「客人」（#284，见 store.BoardGuestOf：沿用主会话任务板的分支，或关系结束后任务仍留在主会话板上的分支）：
+	// 在这张板上对别人建的任务强制只读，先于、也不依赖项目的访问控制档位——它自己的会话目录没登记进项目，caller.Project 是空的，
+	// 不加这道结构性的限制，它就能改借来的那张板（可能是某个项目的板）上的任何任务；结束分支也不能让它的权限反而变大。
+	// 读不出来时不加限制（和下面读不出项目一样回到原来的判定）；写入本身也要查同一个库，读不出来多半写不进去。
+	if wf != "" {
+		if parent, ended, err := s.store.BoardGuestOf(ctx, wf); err == nil && parent != "" {
+			p.actor.InheritedFrom, p.actor.InheritedEnded, p.actor.Policy = parent, ended, store.WorkPolicyEnforce
+		}
+	}
 	caller := aclCallerFrom(ctx)
 	if wf == "" || caller == nil || caller.Project == nil {
 		return p // 没归入项目，或项目在 off 档（闸只在 audit / enforce 档才记下项目）
@@ -60,7 +69,9 @@ func (s *Server) newWorkPolicy(ctx context.Context, workflowID, sessionID string
 	}
 	switch proj.ACLMode {
 	case acl.ModeAudit:
-		p.actor.Policy = store.WorkPolicyAudit
+		if p.actor.Policy == store.WorkPolicyOff { // 沿用板上的分支已经是强制档，不降级
+			p.actor.Policy = store.WorkPolicyAudit
+		}
 	case acl.ModeEnforce:
 		p.actor.Policy = store.WorkPolicyEnforce
 	default:
@@ -77,6 +88,12 @@ func (s *Server) newWorkPolicy(ctx context.Context, workflowID, sessionID string
 		}
 	}
 	return p
+}
+
+// appendOnly 说明规划（task_board plan / batch 的 modules）是不是只能追加：沿用主会话任务板的分支对已有的规划节点只读（#284）。
+// 被用户指定为项目管理 Agent 的不受这条限制——那是用户明确给的授权，与任务级权限里「管理者全部能做」一致。
+func (p *workPolicy) appendOnly() bool {
+	return p != nil && p.actor.InheritedFrom != "" && !p.actor.Manager
 }
 
 // forbiddenText 取任务级权限拒绝里写给智能体看的那句话；不是权限拒绝返回空串。

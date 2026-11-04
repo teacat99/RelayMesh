@@ -82,6 +82,8 @@ func Run(ctx context.Context, args []string, env Env) int {
 		return cmdWebUpgrade(ctx, rest, env)
 	case "auto-upgrade":
 		return cmdAutoUpgrade(ctx, rest, env)
+	case "gui-wake":
+		return cmdGuiWake(ctx, rest, env)
 	case "status":
 		return cmdStatus(ctx, rest, env)
 	case "holder":
@@ -114,11 +116,12 @@ func usage(env Env) {
 
 命令:
   run         前台运行（按 Ctrl+C 退出；没有会话守护进程时终端会话随 Agent 进程结束）
-  install     安装为常驻服务（Linux systemd / macOS launchd / Windows 计划任务），开机或登录后自启；
-              默认同时安装「会话守护进程」，让终端会话挺过 Agent 的升级 / 重启 / 崩溃
+  install     安装为常驻服务（Linux systemd / OpenWrt procd / macOS launchd / Windows 计划任务），开机或登录后自启；
+              默认同时安装「会话守护进程」，让终端会话挺过 Agent 的升级 / 重启 / 崩溃（OpenWrt 路由器上默认不装，要装加 --holder external）
   upgrade     用当前这个（新）程序替换已安装的常驻服务并只重启 Agent：服务配置不改，会话守护进程里的会话不受影响，机器码与启用状态不变（只认 --user）
   web-upgrade 决定是否允许管理员在 Web 上一键升级这台主机的 Agent：on / off / status（默认不允许；只有这台主机的所有者能打开，服务端改不了；仅 Linux 的 systemd 常驻服务）
   auto-upgrade 决定这台主机的 Agent 要不要自己留意新版本：enable --mode notify|silent [--window HH:MM-HH:MM] [--trust-key rmpub1:…] / disable / status / keys（列出这个程序编进去的可信发布公钥）（默认关闭；只有这台主机的所有者能开，服务端改不了；静默模式要验发布签名；仅 Linux 的 systemd 常驻服务）
+  gui-wake    决定是否允许管理员 / 模型经 Hub 唤醒这台主机上的 Cursor 客户端（它须用 --remote-debugging-port 启动）：enable --allow probe,resume,new [--endpoint http://127.0.0.1:9222] / disable / status / probe（本机只读探测，不发送任何内容）（默认关闭；只有这台主机的所有者能开，服务端改不了；每次动作写本机审计日志）
   uninstall   卸载常驻服务（默认保留机器码，--purge 一并删除）
   status      显示本机机器码与服务状态
   holder      管理会话守护进程（status / restart / stop / run），详见 %[1]s holder --help

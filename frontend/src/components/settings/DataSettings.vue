@@ -11,8 +11,9 @@ import {
   Activity
 } from 'lucide-vue-next'
 import { toast } from 'vue-sonner'
+import ArchiveExportCenter from './ArchiveExportCenter.vue'
 
-// backup：配置备份（通用）；sessionData：本地草稿缓存与图片限速（RelayMesh 专属）
+// backup：备份与导出（通用：配置 JSON + 项目归档入口，#306）；sessionData：本地草稿缓存与图片限速（RelayMesh 专属）
 const props = defineProps<{ scope: 'backup' | 'sessionData' }>()
 
 const settingsStore = useSettingsStore()
@@ -84,7 +85,7 @@ function handleClearLocalCache() {
     <div class="flex items-center justify-between pb-1.5 border-b border-border/70">
       <div class="flex items-center gap-1.5">
         <Database class="w-3.5 h-3.5 text-primary" />
-        <span class="text-xs font-bold font-mono text-foreground">{{ props.scope === 'backup' ? '配置备份' : '会话数据与缓存' }}</span>
+        <span class="text-xs font-bold font-mono text-foreground">{{ props.scope === 'backup' ? '备份与导出' : '会话数据与缓存' }}</span>
       </div>
     </div>
 
@@ -98,6 +99,7 @@ function handleClearLocalCache() {
           </div>
           <p class="text-[10px] text-muted-foreground leading-relaxed">
             将当前系统的全部参数、提示词模板及预设标签导出为标准 JSON 备份文件。
+            只含配置；会话、群聊、任务、文档这些项目内容请用下面的「项目归档」导出。
           </p>
         </div>
         <button
@@ -131,6 +133,9 @@ function handleClearLocalCache() {
         </button>
       </div>
     </div>
+
+    <!-- 项目归档导出入口（#306）：整个项目（含各分支会话）的导出在项目页里，这里给入口 -->
+    <ArchiveExportCenter v-if="props.scope === 'backup'" />
 
     <!-- 网络传输与图片限速控制 (QoS 保护) -->
     <div v-if="props.scope === 'sessionData'" class="mt-4 pt-4 border-t border-border/70 space-y-3">

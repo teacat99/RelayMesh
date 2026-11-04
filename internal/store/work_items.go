@@ -33,6 +33,12 @@ type WorkActor struct {
 	// Branches 是这个操作者作为主会话与各个分支的关系（键 = 分支工作流编号；#236 P5，规则见 work_assign.go 的 branchMayAssign）。
 	// 与 Manager 一样由 MCP 层在进入 store 之前现查后填入（事务里不能回头查库）；空 = 没有分支，判定与升级前逐字一致。
 	Branches map[string]WorkBranchScope
+	// InheritedFrom 非空 = 这个操作者是主会话任务板上的「客人」（#284，见 BoardGuestOf）：沿用主会话任务板的分支，或关系结束后任务仍留在主会话板上的分支。
+	// 值是主会话的工作流编号。它在这张板上对别人建的任务强制只读（只能新建自己的、接手指派给它的），与项目的访问控制开没开无关。
+	// 由 MCP 层现查后填入、同时把 Policy 抬到强制档；store 只用它在拒绝文案里把原因说清楚。
+	InheritedFrom string
+	// InheritedEnded 说明 InheritedFrom 那条分支关系已经结束（只影响拒绝文案：结束的分支不会再被派单）。
+	InheritedEnded bool
 }
 
 func (a WorkActor) isAgent() bool { return a.Kind == model.WorkActorAgent }
@@ -1114,8 +1120,8 @@ func (s *Store) ListWorkItems(ctx context.Context, f WorkItemFilter) ([]model.Wo
 		db = db.Where("module_id IN ?", ids)
 	}
 	if q := strings.TrimSpace(f.Query); q != "" {
-		like := "%" + escapeLike(strings.ToLower(q)) + "%"
-		db = db.Where(`(LOWER(title) LIKE ? ESCAPE '\' OR LOWER(labels) LIKE ? ESCAPE '\' OR LOWER(description) LIKE ? ESCAPE '\' OR LOWER(progress) LIKE ? ESCAPE '\' OR LOWER(conclusion) LIKE ? ESCAPE '\')`, like, like, like, like, like)
+		clause, likeArgs := workItemLikeClause(strings.ToLower(q))
+		db = db.Where(clause, likeArgs...)
 	}
 	if as := strings.TrimSpace(f.Assignee); as != "" {
 		if strings.EqualFold(as, "none") {

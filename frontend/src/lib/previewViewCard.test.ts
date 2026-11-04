@@ -92,7 +92,14 @@ describe('预览视图阶段 B：进度通知卡', () => {
   it('没有「已读」标签：通知没有已读 / 未读数据，不画凭空的状态', () => {
     const template = src.slice(src.indexOf('<template>'))
     assert.ok(!/已读|未读/.test(template))
-    assert.ok(!/#status/.test(template), '通知卡不用状态槽')
+    // 状态槽只给「重点」级通知用（#275）：待确认的「重点」徽标 / 已确认的标签，两种都是有真实数据的状态；
+    // 普通通知两个条件都不满足，头部不会出现任何状态标签
+    assert.equal([...template.matchAll(/<template #status>/g)].length, 1, '只有一个状态槽')
+    const start = template.indexOf('<template #status>')
+    const slot = template.slice(start, template.indexOf('</template>', start))
+    assert.match(slot, /v-if="pending"/)
+    assert.match(slot, /v-else-if="acked"/)
+    assert.ok(!/<span(?![^>]*v-(if|else-if))/.test(slot), '槽里每个标签都带条件：没有无条件出现的状态')
   })
 })
 
@@ -120,7 +127,8 @@ describe('预览视图阶段 B：统一消息卡骨架', () => {
 
   it('色调、标签、发送方都来自词汇表（组件里没有写死的颜色）', () => {
     assert.match(src, /CARD_TYPES\[props\.type\]/)
-    assert.match(src, /CARD_TONE_CLASS\[meta\.value\.tone\]/)
+    // 默认取类型的色调；调用方可以覆盖（#275：待确认的重点通知用琥珀），覆盖值仍来自同一份词汇表
+    assert.match(src, /CARD_TONE_CLASS\[props\.tone \?\? meta\.value\.tone\]/)
     assert.match(src, /CARD_SENDERS\[meta\.value\.sender\]/)
     assert.ok(!/#[0-9a-fA-F]{6}/.test(src), '颜色只在 lib/messageCard.ts 里定义')
   })

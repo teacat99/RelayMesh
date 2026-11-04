@@ -50,6 +50,23 @@ export const LAUNCHER_OPTIONS: PermissionOption[] = [
   }
 ]
 
+/**
+ * 项目归档导出（#272）：给智能体 / 脚本做整项目的定时备份（先登记一次导出，再用一次性下载地址取走压缩包）。
+ * 它既不是治理工具也不是终端工具，所以单独成组、用琥珀色标出；授予时与终端权限一样要再次验证密码（服务端强制），
+ * 并且必须同时指定允许导出的项目（令牌只能导出名单里的项目）。
+ */
+export const ARCHIVE_OPTIONS: PermissionOption[] = [
+  {
+    key: 'archive',
+    label: '项目归档导出',
+    tools: 'project_archive',
+    hint: '给定时备份脚本用：登记一次导出后，用一次性下载地址取走整个项目的压缩包（文档、任务、群消息、会话等）；压缩包内容不会出现在对话里。只能导出下面勾选的项目；不需要治理类工具'
+  }
+]
+
+/** 一个令牌最多可以指定的可导出项目数（与服务端 store.CredentialMaxArchiveProjects 一致）。 */
+export const MAX_ARCHIVE_PROJECTS = 50
+
 /** 终端工具的原生名字与 ExecMesh 兼容命名下的名字。 */
 export const TERMINAL_NATIVE_TOOLS = ['terminal_targets', 'terminal_exec', 'terminal_run'] as const
 export const TERMINAL_COMPAT_TOOLS = ['targets_list', 'target_info', 'exec', 'exec_start', 'job_status', 'job_output', 'job_cancel'] as const
@@ -60,11 +77,11 @@ export function terminalToolNames(p: MCPPermissions): readonly string[] {
 }
 
 export function relayMeshPreset(): MCPPermissions {
-  return { feedback: true, sessions: true, system_info: true, skills: true, configure: true, execute: true, terminal: false, terminal_files: false, terminal_compat: false, launcher: false }
+  return { feedback: true, sessions: true, system_info: true, skills: true, configure: true, execute: true, terminal: false, terminal_files: false, terminal_compat: false, launcher: false, archive: false }
 }
 
 export function execMeshPreset(): MCPPermissions {
-  return { feedback: false, sessions: false, system_info: false, skills: false, configure: false, execute: false, terminal: true, terminal_files: false, terminal_compat: false, launcher: false }
+  return { feedback: false, sessions: false, system_info: false, skills: false, configure: false, execute: false, terminal: true, terminal_files: false, terminal_compat: false, launcher: false, archive: false }
 }
 
 function hasTerminal(p: MCPPermissions): boolean {
@@ -80,6 +97,8 @@ export function tierOf(p: MCPPermissions): CredentialTier {
   if (hasTerminal(p) && !hasGovernance(p)) return 'execmesh'
   if (hasTerminal(p) && hasGovernance(p)) return 'hybrid'
   if (hasGovernance(p)) return 'relaymesh'
+  // 只带「项目归档导出」：给定时备份脚本用的独立档位（服务端 TierArchive）。
+  if (p.archive) return 'archive'
   return 'none'
 }
 
@@ -88,6 +107,7 @@ export function tierLabel(tier: CredentialTier | string | undefined): string {
     case 'relaymesh': return 'RelayMesh'
     case 'execmesh': return 'ExecMesh'
     case 'hybrid': return '混合'
+    case 'archive': return '项目归档'
     case 'none': return '无工具'
     default: return ''
   }
@@ -97,7 +117,8 @@ export function tierLabel(tier: CredentialTier | string | undefined): string {
 export function modeOf(p: MCPPermissions): PolicyMode {
   const allGovernance = GOVERNANCE_KEYS.every(k => !!p[k])
   // 带了「运行预设」就不再是任何一个预设档位（档位预设都不含它）：落到自定义，免得档位名与实际权限对不上。
-  if (p.launcher) return 'custom'
+  // 「项目归档导出」同理：任何档位预设都不含它。
+  if (p.launcher || p.archive) return 'custom'
   if (allGovernance && !hasTerminal(p)) return 'relaymesh'
   if (!hasGovernance(p) && !!p.terminal && !p.terminal_files) return 'execmesh'
   return 'custom'
@@ -121,6 +142,8 @@ export interface PolicyForm {
    * 只对文件权限有意义；开启需要刚刚重新验证过密码（服务端强制，见 grantsWholeFs）。
    */
   allowWholeFs: boolean
+  /** 「项目归档导出」允许导出的项目编号；只在开启该权限时有意义（关闭时载荷里会清空）。 */
+  archiveProjects: number[]
   /** <input type="datetime-local"> 的值（本地时间，形如 2026-10-01T12:30）；空串表示不过期。 */
   expiresAtLocal: string
   /** 每行一条 CIDR 或单个 IP；空表示不限来源。 */
@@ -145,6 +168,7 @@ export function defaultPolicyForm(): PolicyForm {
     allowedDirsText: '',
     allowedPathsText: '',
     allowWholeFs: false,
+    archiveProjects: [],
     expiresAtLocal: '',
     allowedCidrsText: '',
     capability: false
@@ -190,7 +214,8 @@ export function formFromCredential(c: MCPCredential): PolicyForm {
       terminal: !!c.permissions.terminal,
       terminal_files: !!c.permissions.terminal_files,
       terminal_compat: !!c.permissions.terminal && !!c.permissions.terminal_compat,
-      launcher: !!c.permissions.launcher
+      launcher: !!c.permissions.launcher,
+      archive: !!c.permissions.archive
     },
     allHosts: hosts.includes('*'),
     terminalHosts: hosts.filter(h => h !== '*'),
@@ -202,6 +227,7 @@ export function formFromCredential(c: MCPCredential): PolicyForm {
     allowedDirsText: (limits.allowed_dirs ?? []).join('\n'),
     allowedPathsText: (limits.allowed_paths ?? []).join('\n'),
     allowWholeFs: !!limits.allow_whole_fs,
+    archiveProjects: [...(c.archive_projects ?? [])],
     expiresAtLocal: isoToLocalInput(c.expires_at),
     allowedCidrsText: (c.allowed_cidrs ?? []).join('\n'),
     capability: !!c.capability
@@ -324,6 +350,16 @@ export function validatePolicyForm(f: PolicyForm): string {
     // 网址一旦泄露就等于口令泄露：不能让拿到网址的人去唤醒别的智能体（服务端同样拒绝）。
     return '能力 URL 凭据只能是 ExecMesh 档，不能带「运行预设」'
   }
+  if (f.permissions.archive && f.capability) {
+    // 网址一旦泄露就等于口令泄露：不能让拿到网址的人去导出整个项目（服务端同样拒绝）。
+    return '能力 URL 凭据只能是 ExecMesh 档，不能带「项目归档导出」'
+  }
+  if (f.permissions.archive && f.archiveProjects.length === 0) {
+    return '已开启「项目归档导出」：请至少选择一个允许导出的项目'
+  }
+  if (f.permissions.archive && f.archiveProjects.length > MAX_ARCHIVE_PROJECTS) {
+    return `允许导出的项目最多 ${MAX_ARCHIVE_PROJECTS} 个`
+  }
   if (f.permissions.launcher && !hasGovernance(f.permissions)) {
     // 项目管理 Agent 要靠治理类工具认出自己、指派任务、向你汇报；单独一个「运行预设」没有用，也不该被当成一个完整的令牌。
     return '「运行预设」需要同时开启治理类工具（例如沟通反馈、会话查询）：项目管理 Agent 要靠它们指派任务、向你汇报'
@@ -368,7 +404,7 @@ export function validatePolicyForm(f: PolicyForm): string {
 /** 表单 → 接口载荷。没有任何终端权限时，终端相关配置一律清空，避免残留配置误导。 */
 export function payloadFromForm(f: PolicyForm, opts: { creating?: boolean } = {}): Pick<
   CredentialInput,
-  'permissions' | 'terminal_hosts' | 'terminal_mode_cap' | 'terminal_limits' | 'expires_at' | 'allowed_cidrs' | 'capability'
+  'permissions' | 'terminal_hosts' | 'terminal_mode_cap' | 'terminal_limits' | 'archive_projects' | 'expires_at' | 'allowed_cidrs' | 'capability'
 > {
   const terminal = hasTerminal(f.permissions)
   const limits: TerminalLimits = {}
@@ -396,6 +432,8 @@ export function payloadFromForm(f: PolicyForm, opts: { creating?: boolean } = {}
     terminal_hosts: terminal ? (f.allHosts ? ['*'] : [...f.terminalHosts]) : [],
     terminal_mode_cap: terminal ? f.modeCap : '',
     terminal_limits: limits,
+    // 没有「项目归档导出」权限时一律清空名单，避免残留名单让人误以为还能导出。
+    archive_projects: f.permissions.archive ? [...f.archiveProjects] : [],
     expires_at: localInputToIso(f.expiresAtLocal),
     allowed_cidrs: splitList(f.allowedCidrsText),
     // 凭据类型只在创建时决定，之后不可更改：更新载荷里不带该字段。
@@ -426,6 +464,40 @@ export function fileScopeSummary(c: Pick<MCPCredential, 'permissions' | 'termina
   if (hasWholeFs(c)) return '文件：整个文件系统'
   return `文件目录 ${c.terminal_limits?.allowed_paths?.length ?? 0} 个`
 }
+
+/**
+ * 令牌列表里「归档导出范围」的一句话摘要；没有该权限时返回空串。
+ * 传入 nameOf 时，项目不多（≤3 个）就把名字写出来，方便一眼看出这把令牌能导出哪些项目。
+ */
+export function archiveScopeSummary(
+  c: Pick<MCPCredential, 'permissions' | 'archive_projects'>,
+  nameOf?: (id: number) => string
+): string {
+  if (!c.permissions.archive) return ''
+  const ids = c.archive_projects ?? []
+  if (ids.length === 0) return '归档导出：未选择项目'
+  const names = nameOf && ids.length <= 3 ? `（${ids.map(nameOf).join('、')}）` : ''
+  return `归档导出：${ids.length} 个项目${names}`
+}
+
+/**
+ * 这次保存有没有改变「令牌能看到的工具」：权限位有增减（兼容命名的切换也算）。
+ * 已经连着的 MCP 客户端不会自动刷新工具列表（Hub 的 MCP 是无状态的，不能主动通知它），所以工具有变化时要提醒人让客户端重连（#306：
+ * 授予「项目归档导出」之后智能体一直看不到 project_archive，被误当成「被拦截」）。任何一边缺省按「全部没有」处理。
+ */
+export function toolSetChanged(before: Partial<MCPPermissions> | null | undefined, after: Partial<MCPPermissions> | null | undefined): boolean {
+  if (!before || !after) return false
+  const a = before as Record<string, unknown>
+  const b = after as Record<string, unknown>
+  for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) {
+    if (!!a[k] !== !!b[k]) return true
+  }
+  return false
+}
+
+/** 保存后若工具有变化就弹这句：说明要在哪里让客户端重连。 */
+export const PERMISSION_RECONNECT_TEXT =
+  '权限已更新。已经连着的客户端不会自动刷新工具列表：请在客户端重新连接 MCP（Cursor：设置 → MCP 里把 relaymesh 关掉再打开，或重新加载窗口），工具的增减才会生效。'
 
 /** 应用某个预设到表单（保留已填的访问控制与终端配置，只改权限位）。 */
 export function applyMode(f: PolicyForm, mode: PolicyMode): PolicyForm {

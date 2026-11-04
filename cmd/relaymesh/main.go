@@ -36,6 +36,7 @@ Available Commands:
   reset-auth    Reset admin web login credentials to environment defaults
   rebind-workflow  Move a workflow to a new project directory / host after migrating a project
   branch-link   Turn an existing session into a branch of another (and "branch-unlink" to undo)
+  archive       Verify and merge project archive packages offline (full + incremental, see "relaymesh archive help")
   version       Print RelayMesh version
   help          Show this help message
 
@@ -47,6 +48,8 @@ Examples:
   relaymesh reset-auth          # Reset authentication credentials
   relaymesh rebind-workflow --list   # Show where each workflow is bound (dry-run by default, see --help)
   relaymesh branch-link --list  # Show main/branch session relations (dry-run by default, see --help)
+  relaymesh archive verify full.zip inc1.zip inc2.zip   # Check a backup chain offline
+  relaymesh archive merge -o ./restored full.zip inc1.zip inc2.zip   # Restore the latest state to a directory
   relaymesh version             # Display version
 `, version)
 }
@@ -113,6 +116,9 @@ func main() {
 
 	case "branch-unlink":
 		os.Exit(runBranchUnlink(args[1:]))
+
+	case "archive":
+		os.Exit(runArchive(args[1:]))
 
 	case "help", "--help", "-h":
 		printUsage()

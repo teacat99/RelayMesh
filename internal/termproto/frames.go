@@ -143,6 +143,11 @@ type Meta struct {
 	// AutoWindow 是主机所有者给静默自动升级限定的时间段（主机本地时间，HH:MM-HH:MM）；空表示不限。
 	// 只用于展示：是否在时间段内由 Agent 自己判断，Hub 不据此做任何决定。
 	AutoWindow string `json:"auto_window,omitempty"`
+	// GuiWake 声明这个 Agent 能处理 GUI 唤醒请求（gui_req，#295）：GuiWakeOn 表示主机所有者已在本机开启，
+	// GuiWakeOff 表示支持但没有开启；空串是不支持（旧版本）。它只是提示——每次请求 Agent 仍重读本机的同意文件。见 gui.go。
+	GuiWake string `json:"gui_wake,omitempty"`
+	// GuiWakeOps 是主机所有者在本机允许的 GUI 动作（逗号分隔，probe / resume / new 的子集，规范顺序）；只在 GuiWake 非空时有意义，用于提前给出提示。
+	GuiWakeOps string `json:"gui_wake_ops,omitempty"`
 }
 
 // Sanitized 返回净化并限长后的副本：控制字符、双向控制符、零宽字符、非法 UTF-8 一律去除；
@@ -175,6 +180,11 @@ func (m Meta) Sanitized() Meta {
 	}
 	if out.AutoUpgrade == AutoUpgradeSilent && ValidAutoWindow(m.AutoWindow) {
 		out.AutoWindow = m.AutoWindow
+	}
+	switch m.GuiWake {
+	case GuiWakeOn, GuiWakeOff:
+		out.GuiWake = m.GuiWake
+		out.GuiWakeOps = CanonGuiOps(m.GuiWakeOps)
 	}
 	switch m.Priv {
 	case PrivRoot, PrivAdmin:

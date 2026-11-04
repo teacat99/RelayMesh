@@ -49,6 +49,9 @@ func (h *Hub) Mount(engine *gin.Engine) {
 		login.POST("/session-run/preview", h.handleSessionRunPreview)
 		login.GET("/session-run/status", h.handleSessionRunStatus)
 		login.POST("/session-enable/preview", h.handleSessionEnablePreview)
+		login.GET("/gui-wake/targets", h.handleGuiWakeTargetsGet)
+		login.POST("/gui-wake/preview", h.handleGuiWakePreview)
+		login.POST("/gui-wake/probe", h.handleGuiWakeProbe)
 	}
 
 	unlocked := g.Group("", h.guard(true))
@@ -74,6 +77,8 @@ func (h *Hub) Mount(engine *gin.Engine) {
 		unlocked.POST("/launchers/:id/run", h.handleLauncherRun)
 		unlocked.POST("/session-run", h.handleSessionRun)
 		unlocked.POST("/session-enable", h.handleSessionEnable)
+		unlocked.PUT("/gui-wake/targets", h.handleGuiWakeTargetsPut)
+		unlocked.POST("/gui-wake/run", h.handleGuiWakeRun)
 		unlocked.POST("/hosts/:code/upgrade-window", h.handleUpgradeWindowOpen)
 		unlocked.DELETE("/hosts/:code/upgrade-window", h.handleUpgradeWindowClose)
 		unlocked.POST("/hosts/:code/web-upgrade", h.handleWebUpgrade)

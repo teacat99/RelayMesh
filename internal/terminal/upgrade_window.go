@@ -267,8 +267,9 @@ func (h *Hub) fillUpgrade(v *HostView, latest, latestRev string, now time.Time) 
 	if latest != "" {
 		v.LatestAgentVersion = latest
 		v.LatestAgentRev = latestRev
-		verdict := judgeUpgrade(v.AgentVersion, v.AgentRev, latest, latestRev)
+		verdict := judgeUpgrade(h.revs, h.hostGOOS(v.MachineCode, v.OS), v.AgentVersion, v.AgentRev, latest, latestRev)
 		v.UpgradeAvailable, v.UpgradeKind, v.UpToDateByRev = verdict.Available, verdict.Kind, verdict.SameCode
+		v.UpToDateByLevel, v.UpgradeNotes = verdict.ConfirmedByLevel, verdict.Notes
 	}
 	v.UpgradeWindow = h.upgrades.view(v.MachineCode, now)
 	v.UpgradeJob = h.webUpgrades.view(v.MachineCode, now)

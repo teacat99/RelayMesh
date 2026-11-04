@@ -64,8 +64,8 @@ describe('docLocation', () => {
     assert.equal((docLocation({ workflowId: 'wf', path: 'a.md', projectId: 3 }, 0) as { name: string }).name, 'docs')
   })
 
-  it('projectKbLocation 指向项目页默认页签', () => {
-    assert.deepEqual(projectKbLocation(5), { name: 'projects', params: { projectId: '5' } })
+  it('projectKbLocation 指向项目页的知识库页签：地址里明确写 tab=kb（知识库不再是默认页签，#291）', () => {
+    assert.deepEqual(projectKbLocation(5), { name: 'projects', params: { projectId: '5' }, query: { tab: 'kb' } })
   })
 
   it('legacyDocsLocation 是老文档页本身（不带文档）：没有项目的工作流留的入口', () => {

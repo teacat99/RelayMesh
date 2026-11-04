@@ -2,6 +2,7 @@
 import { Toaster, type ToasterProps } from 'vue-sonner'
 import { useThemeStore } from '@/stores/theme'
 import { useAppMode } from '@/composables/useAppMode'
+import { toastAnchor, toastAnchorStyle } from '@/lib/toastAnchor'
 import { computed } from 'vue'
 
 const props = withDefaults(
@@ -27,6 +28,11 @@ const resolvedTheme = computed<ToasterProps['theme']>(() =>
 const mode = useAppMode()
 const isExec = computed(() => mode.value === 'exec')
 const position = computed<ToasterProps['position']>(() => (isExec.value ? 'bottom-right' : props.position))
+
+// RelayMesh 里提示条要贴在输入栏上方：globals.css 按 --input-dock-height / --input-dock-floating-offset / --sidebar-current-width 算位置（#296）。
+// 这三个量只写在提示条自己的根元素上（内联样式）：以前写在 <html> 上，每写一次整页重算一遍样式，见 lib/toastAnchor.ts。
+// ExecMesh 的提示条有自己的位置规则（.toaster-exec），不用它们。
+const anchorStyle = computed(() => (isExec.value ? undefined : toastAnchorStyle(toastAnchor)))
 </script>
 
 <template>
@@ -34,6 +40,7 @@ const position = computed<ToasterProps['position']>(() => (isExec.value ? 'botto
     v-bind="props"
     :position="position"
     :class="isExec ? 'toaster-exec' : ''"
+    :style="anchorStyle"
     :theme="resolvedTheme"
     :toast-options="{
       classes: {

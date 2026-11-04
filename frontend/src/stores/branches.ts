@@ -2,12 +2,13 @@ import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { branchesApi, type BranchBrief, type BranchFeed, type BranchFeedItem, type BranchParamEvent, type UpdateBranchRequest, type UpdateBranchResult } from '../api/branches'
 import { registerConnectHook } from '../lib/connectHooks'
-import { indexBranches, reuseFeedItems } from '../lib/branch'
+import { attentionEventNeedsRefresh, indexBranches, reuseFeedItems } from '../lib/branch'
 
-// 分支会话（#236）：全部分支关系（侧栏的分支树、页头的芯片与分支面板用）+ 当前查看的那个会话的分支消息流（时间线用）。
+// 分支会话（#236）：全部分支关系（侧栏的分支树、页头的芯片与分支面板用）+ 当前查看的那个分支会话与主会话之间的消息流（时间线用）。
 //
 // 关系列表在侧栏第一次挂载时取一次，之后靠实时流的 branch_changed / branch_message 校准（防抖，几条事件合并成一次重取）。
-// 消息流只给「有分支关系的会话」取：没有任何关系的会话（绝大多数）切换过去不发任何额外请求。
+// 消息流只给「分支自己的页面」取（#285）：主会话页不再显示分支的消息与事件（它们在分支页上，主会话页头的芯片用「待答 N」提醒你），
+// 所以主会话与没有任何关系的会话切换过去都不发消息流请求。
 
 const COLLAPSED_KEY = 'relaymesh_branch_collapsed'
 const REFRESH_DEBOUNCE_MS = 300
@@ -36,7 +37,7 @@ export const useBranchStore = defineStore('branches', () => {
   /** 侧栏里折叠起来的主会话（它的分支不显示，只在主会话那一行写「N 个分支」）。 */
   const collapsed = ref<Set<string>>(loadCollapsed())
 
-  /** 正在看的那个会话；feed 是它的分支消息流（feedFor 标明这份流属于哪个会话，切换时不会串）。 */
+  /** 正在看的那个会话；feed 是它（作为分支时）与主会话之间的消息流（feedFor 标明这份流属于哪个会话，切换时不会串）。 */
   const viewedWorkflowId = ref('')
   const feed = ref<BranchFeed | null>(null)
   const feedFor = ref('')
@@ -115,7 +116,7 @@ export const useBranchStore = defineStore('branches', () => {
     }
   }
 
-  // ---------- 会话页的消息流 ----------
+  // ---------- 分支页的消息流 ----------
 
   function clearFeed(): void {
     feedSeq++
@@ -137,8 +138,8 @@ export const useBranchStore = defineStore('branches', () => {
   }
 
   /**
-   * 会话页切到一个工作流：它在分支关系里就取消息流，不在就清空（不发请求）。
-   * 关系列表还没到时先等它，免得对每个会话都白取一遍消息流。
+   * 会话页切到一个工作流：它是分支就取它与主会话之间的消息流，不是就清空（不发请求）。
+   * 主会话页不显示分支的消息与事件（#285），所以主会话不取。关系列表还没到时先等它，免得对每个会话都白取一遍消息流。
    */
   async function viewWorkflow(workflowId: string): Promise<void> {
     viewedWorkflowId.value = workflowId
@@ -146,14 +147,14 @@ export const useBranchStore = defineStore('branches', () => {
     if (!workflowId) return
     await ensureLoaded()
     if (viewedWorkflowId.value !== workflowId) return
-    if (!involves(workflowId)) {
+    if (!asBranch(workflowId)) {
       clearFeed()
       return
     }
     await loadFeed(workflowId)
   }
 
-  /** 这个会话页上的分支消息（切走之后旧会话的流不会串到新会话上）。 */
+  /** 这个分支页上的消息（切走之后旧会话的流不会串到新会话上；主会话页恒为空）。 */
   function itemsFor(workflowId: string): BranchFeedItem[] {
     return feedFor.value === workflowId && feed.value ? feed.value.items : EMPTY_ITEMS
   }
@@ -203,7 +204,7 @@ export const useBranchStore = defineStore('branches', () => {
 
   // ---------- 实时流 ----------
 
-  /** 几条事件合并成一次重取：关系列表（未读数、最近活动随之变）与正在看的消息流。 */
+  /** 几条事件合并成一次重取：关系列表（未读数、最近活动、待答数随之变）与正在看的分支页的消息流。 */
   function scheduleRefresh(): void {
     if (refreshTimer) return
     refreshTimer = setTimeout(() => {
@@ -212,11 +213,11 @@ export const useBranchStore = defineStore('branches', () => {
     }, REFRESH_DEBOUNCE_MS)
   }
 
-  /** 先重取关系，再按新的关系决定要不要取正在看的会话的消息流（刚建立的第一个分支也要能带出主会话页上的消息流）。 */
+  /** 先重取关系，再按新的关系决定要不要取正在看的会话的消息流（只有分支页取；刚建立的分支页也要能带出它与主会话之间的消息流）。 */
   async function refreshNow(): Promise<void> {
     if (loaded.value) await loadRelations()
     const wf = viewedWorkflowId.value
-    if (wf && involves(wf)) await loadFeed(wf)
+    if (wf && asBranch(wf)) await loadFeed(wf)
     refreshTick.value++
   }
 
@@ -225,6 +226,17 @@ export const useBranchStore = defineStore('branches', () => {
     const wf = viewedWorkflowId.value
     const touchesViewed = !!wf && (payload?.parent === wf || payload?.branch === wf)
     if (!loaded.value && !touchesViewed) return
+    scheduleRefresh()
+  }
+
+  /**
+   * 分支名下的汇报 / 请示有了变化（会话事件、确认项事件，#285）：主会话页头芯片上的「待答 N」据此校准——
+   * 分支开始等你回答、请示路由给主会话，服务端都不发 branch_changed / branch_message，只有这两类事件会带来变化。
+   * 取舍见 lib/branch.ts 的 attentionEventNeedsRefresh：没用到过分支的页面、与活动分支无关的事件都不为此发请求。
+   */
+  function onAttentionEvent(workflowId?: string | null): void {
+    if (!loaded.value) return
+    if (!attentionEventNeedsRefresh(relations.value, viewedWorkflowId.value, workflowId)) return
     scheduleRefresh()
   }
 
@@ -259,6 +271,7 @@ export const useBranchStore = defineStore('branches', () => {
     revertParamEvent,
     closeBranch,
     onEvent,
+    onAttentionEvent,
     onConnected,
   }
 })

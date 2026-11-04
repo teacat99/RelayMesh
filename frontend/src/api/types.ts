@@ -22,6 +22,25 @@ export interface SessionImage {
   draft_workflow_id?: string
 }
 
+/**
+ * 挂在一条用户消息上的一条「相关线索」（#303 D，Q191 a）：用户发消息时服务端在后台按这条消息的含义找出的可能相关的旧内容
+ * （文档 / 任务 / 确认项 / 会话轮次）。只记它指向什么，不含正文；智能体读到消息时一并看到，只是线索，不是指令。
+ */
+export interface SearchHint {
+  /** doc / task / confirm / session。 */
+  kind: string
+  /** 给人看的引用：文档是路径，任务 #274，确认项 Q151，会话 sess-xxxxxxxx。 */
+  ref: string
+  /** 命中在库里的引用（内部用，界面不显示）。 */
+  raw_ref?: string
+  workflow_id?: string
+  title: string
+  /** 被命中内容最近一次更新的时间（不是线索算出来的时间）。 */
+  at?: string
+  /** 语义相似度（0–1）。 */
+  score: number
+}
+
 export interface FeedbackSession {
   session_id: string
   workflow_id?: string
@@ -37,6 +56,13 @@ export interface FeedbackSession {
   consumed_at?: string
   /** 人类提交这条回复的时刻（历史会话没有，界面回退到 updated_at）；与 consumed_at（智能体取走的时刻）不是一回事。 */
   responded_at?: string
+  /**
+   * 相关线索（#303 D）：用户提交这条回复时，服务端在后台算出的「可能相关的旧内容」；没有线索（绝大多数）、功能关闭或还没算好时没有这个字段。
+   * 写线索不改会话的 updated_at：网页靠「载荷不比本地旧」收下带线索的更新（见 utils/sessionSync.ts 的 CLEARABLE_KEYS）。
+   */
+  reply_hints?: SearchHint[]
+  /** 线索算好的时间；晚于 consumed_at 表示智能体取走回复时线索还没算好（界面标「读取时还没算好」）。 */
+  reply_hints_at?: string
   timeout_seconds?: number
   no_feedback_checks?: number
   max_no_feedback_checks?: number
@@ -62,6 +88,18 @@ export interface FeedbackSession {
    * 不算「轮次」。常规汇报没有这个字段。
    */
   kind?: 'notice'
+  /**
+   * 进度通知的强调级别（#275）：只有 key = 「重点」，网页上要用户滑动确认「已收到」；普通通知 / 常规汇报没有这个字段（服务端不写 normal）。
+   * 注意：简略会话列表（brief）的行不带它，只有工作流整表、单条会话与事件载荷带。
+   */
+  notice_level?: 'key'
+  /** 用户在网页上确认「已收到」这条重点通知的时间；没有 = 还没确认（或不是重点通知）。确认只是网页侧的记录，智能体不会被通知。 */
+  acked_at?: string
+  /**
+   * 工作流级只读聚合（同 pending_confirm_count，#275）：这个工作流里还没确认的重点通知条数（不含已归档）。
+   * 没带 = 旧服务端 / 没算出来；带了为 0 = 确实没有。侧栏的「重点」徽标用它，按工作流存一份（lib/keyNotice.ts）。
+   */
+  unacked_key_notices?: number
   /**
    * 轻量行（#169 第二期）：工作流会话表按 ?light=1 取时，较早的行 summary / response_text 只剩首行预览、user_messages / images 为空，
    * 完整正文要另取（sessionsApi.getWorkflowSessionBodies）。预览不是正文——页面不能把它当正文渲染，要显示骨架并去取正文。
@@ -108,6 +146,10 @@ export interface QueuedFeedback {
   last_notified_at?: string
   receipt_hint_at?: string
   retracted_at?: string
+  /** 相关线索（#303 D）：这条追加发出时服务端在后台算出的「可能相关的旧内容」；没有线索（绝大多数）、功能关闭或还没算好时没有这个字段。 */
+  hints?: SearchHint[]
+  /** 线索算好的时间；晚于 delivered_at 表示智能体读取这条追加时线索还没算好（界面标「读取时还没算好」）。 */
+  hints_at?: string
 }
 
 export interface RevokedFeedbackResult {
@@ -206,7 +248,7 @@ export interface AsyncModeView {
   /** 没生效的原因：disabled 用户已关 / no_hook 没见过 hook / hook_stale hook 太久没出现。 */
   reason?: 'disabled' | 'no_hook' | 'hook_stale'
   reason_text?: string
-  /** 这个工作流至少收到过一次 hook 事件；没收到过就不能开启（编辑器里还没装 hook）。 */
+  /** 开关能不能点：#271 起恒为 true（开启不再要求先收到 hook）；是否收到过 hook 看 hook_last_seen_at。旧服务端仍按「收到过 hook」给值。 */
   can_enable: boolean
   hook_last_seen_at?: string
   hook_fresh_minutes: number

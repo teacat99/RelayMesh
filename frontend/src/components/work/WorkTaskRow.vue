@@ -2,6 +2,8 @@
 import { computed, ref, watch } from 'vue'
 import { ArrowRight, ChevronRight, Layers } from 'lucide-vue-next'
 import WorkTrack from './WorkTrack.vue'
+import WorkHighlight from './WorkHighlight.vue'
+import { snippetFieldLabel, type WorkRowSearch } from '../../lib/workSearch'
 import {
   WORK_KIND_META,
   WORK_STATE_META,
@@ -39,6 +41,10 @@ const props = defineProps<{
   viewer?: string
   /** 这张板被多个工作流共用。 */
   sharedBoard?: boolean
+  /** 检索结果里的一行（#279）：标题 / 编号按检索词高亮，第二行换成命中片段；不传 = 普通的任务清单行。 */
+  search?: WorkRowSearch
+  /** 只读：不画右端的「开始 / 验证 / 完成」快捷操作（项目页「任务」页签只看、只跳转，#291）。 */
+  readonly?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -57,6 +63,9 @@ const kind = computed(() => (isWorkKind(item.value.kind) && item.value.kind !== 
 const batch = computed(() => batchProgress(item.value))
 // 已结束的任务读「结论」，其余读「当前进度」
 const subtext = computed(() => (isClosedState(item.value.state) && item.value.conclusion ? item.value.conclusion : item.value.progress))
+// 检索结果里（#279）：第二行换成命中片段（带上它来自哪一栏），片段里命中的词高亮；没有片段（只有标题 / 编号命中）时仍显示进度 / 结论
+const snippet = computed(() => props.search?.snippet || '')
+const snippetLabel = computed(() => snippetFieldLabel(props.search?.snippetField))
 const primary = computed(() => quickActions(item.value.state).find(a => a.primary) || null)
 // 共享任务板（#175 B2）：承接者 + 接取状态、别的工作流创建的任务标创建者；没有指派、也不是共享板时两个都为空，行与以前一样
 const assignee = computed(() => assigneeView(item.value, props.known || []))
@@ -135,8 +144,12 @@ watch(
 
       <div class="min-w-0 flex-1">
         <div class="flex min-w-0 items-center gap-1.5">
-          <span class="shrink-0 font-mono text-[10px] font-semibold text-foreground/70">{{ workRef(item) }}</span>
-          <h3 class="truncate text-[13px] font-medium leading-snug text-foreground" :title="item.title" data-testid="work-row-title">{{ item.title }}</h3>
+          <span
+            class="shrink-0 font-mono text-[10px] font-semibold text-foreground/70"
+            :class="search?.seqMatch ? 'rounded-xs bg-primary/20 px-0.5 text-foreground' : ''"
+            :data-seq-match="search?.seqMatch ? 'true' : undefined"
+          >{{ workRef(item) }}</span>
+          <h3 class="truncate text-[13px] font-medium leading-snug text-foreground" :title="item.title" data-testid="work-row-title"><WorkHighlight v-if="search" :text="item.title" :terms="search.terms" /><template v-else>{{ item.title }}</template></h3>
           <span
             v-if="kind"
             class="hidden shrink-0 items-center rounded-xs border px-1 py-px text-[10px] leading-none sm:inline-flex"
@@ -148,7 +161,10 @@ watch(
             :title="`批次：${batch.done}/${batch.total} 个子任务已完成`"
           ><Layers class="size-3" />{{ batch.done }}/{{ batch.total }}</span>
         </div>
-        <p v-if="subtext" class="mt-0.5 truncate text-xs text-muted-foreground" :title="subtext">{{ subtext }}</p>
+        <p v-if="snippet" class="mt-0.5 line-clamp-2 break-words text-xs text-muted-foreground" :title="snippet" data-testid="work-row-snippet">
+          <span v-if="snippetLabel" class="mr-1 rounded-xs bg-muted px-1 py-px align-[1px] text-[10px] leading-none text-muted-foreground" data-testid="work-row-snippet-field">{{ snippetLabel }}</span><WorkHighlight :text="snippet" :terms="search?.terms" />
+        </p>
+        <p v-else-if="subtext" class="mt-0.5 truncate text-xs text-muted-foreground" :title="subtext">{{ subtext }}</p>
         <p v-if="item.parent_seq && !row.depth" class="mt-0.5 truncate text-[10px] text-muted-foreground" :title="item.parent_title">属于 #{{ item.parent_seq }} {{ item.parent_title }}</p>
         <p v-if="assignee || creator" class="mt-1 flex min-w-0 flex-wrap items-center gap-1.5 text-[10px]" data-testid="work-row-collab">
           <span
@@ -191,7 +207,7 @@ watch(
       <!-- 双进度条：阶段（评估 → 方案 → 开发 → 改进）+ 状态（待办 → 进行中 → 验证中 → 已完成）；窄屏上下叠放 -->
       <WorkTrack :item="item" class="sm:w-[11.5rem]" />
       <span class="w-[3.75rem] shrink-0 text-right text-[10px] tabular-nums text-muted-foreground" data-testid="work-row-updated" :title="item.updated_at">{{ updatedLabel }}</span>
-      <span class="inline-flex w-[5.25rem] shrink-0 justify-end" @click.stop @keydown.stop>
+      <span v-if="!readonly" class="inline-flex w-[5.25rem] shrink-0 justify-end" @click.stop @keydown.stop>
         <button
           v-if="primary"
           type="button"

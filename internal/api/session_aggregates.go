@@ -10,7 +10,8 @@ import (
 // attachWorkflowAggregates 给会话行补上「整个工作流」的只读聚合（#159、#173）：
 //   - PendingConfirmCount：这个工作流里还没答复的确认项（提问 / 计划 / 决策）条数；
 //   - AgentLastActivityAt：智能体最近一次与 RelayMesh 交互的时间（服务端内存里记，重启后清空，没有记录时不带）；
-//   - WorkflowRounds：这个工作流在库里一共有多少行会话（含已归档）——列表只带最新一批行，侧栏「N 轮」徽标不能拿行数凑。
+//   - WorkflowRounds：这个工作流在库里一共有多少行会话（含已归档）——列表只带最新一批行，侧栏「N 轮」徽标不能拿行数凑；
+//   - UnackedKeyNotices：这个工作流里还没确认的「重点」通知条数（不含已归档，#275）——侧栏的「重点」徽标同样要整个工作流的总数。
 //
 // 侧栏会话卡要显示「会话级状态」（与页头同一套口径），可侧栏拿不到别的工作流的确认项与智能体动静，所以由列表接口顺带给出。
 // 同一个工作流的多行共用同一份数据，所以按工作流去重后只查一次（两条分组查询 + 内存里取最近动作），不随行数线性增长。
@@ -42,6 +43,11 @@ func (h *APIHandler) attachWorkflowAggregates(ctx context.Context, rows []*model
 		log.Printf("会话列表聚合工作流轮数失败（不影响列表本身）: %v", err)
 		rounds = nil
 	}
+	unacked, err := h.store.CountUnackedKeyNoticesByWorkflow(ctx, ids)
+	if err != nil {
+		log.Printf("会话列表聚合待确认重点通知失败（不影响列表本身）: %v", err)
+		unacked = nil
+	}
 
 	for _, r := range rows {
 		if r == nil || r.WorkflowID == "" {
@@ -54,6 +60,10 @@ func (h *APIHandler) attachWorkflowAggregates(ctx context.Context, rows []*model
 		if rounds != nil {
 			n := rounds[r.WorkflowID]
 			r.WorkflowRounds = &n
+		}
+		if unacked != nil {
+			n := unacked[r.WorkflowID]
+			r.UnackedKeyNotices = &n
 		}
 		if t, ok := h.store.AgentLastActivity(r.WorkflowID); ok {
 			at := t

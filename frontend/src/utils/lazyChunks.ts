@@ -13,6 +13,7 @@ export const chunkLoaders = {
   projects: () => import('../components/projects/ProjectsPage.vue'),
   docs: () => import('../components/docs/DocsPage.vue'),
   group: () => import('../components/group/GroupPage.vue'),
+  globalSearch: () => import('../components/search/GlobalSearchDialog.vue'),
   unlock: () => import('../components/terminal/UnlockDialog.vue'),
   presetUpdate: () => import('../components/settings/PresetUpdateDialog.vue'),
   enableAgent: () => import('../components/terminal/EnableAgentDialog.vue'),
@@ -22,8 +23,8 @@ export type ChunkName = keyof typeof chunkLoaders
 
 export const prefetcher = createPrefetcher(chunkLoaders, browserPrefetchEnv())
 
-// 预取顺序 = 用户接下来最可能点开的顺序：设置（齿轮）、任务清单、项目、文档、群聊；三个小弹窗最后。
-const IDLE_ORDER: ChunkName[] = ['settings', 'work', 'workDetail', 'projects', 'docs', 'group', 'enableAgent', 'unlock', 'presetUpdate']
+// 预取顺序 = 用户接下来最可能点开的顺序：设置（齿轮）、任务清单、项目、文档、群聊、全局搜索（Ctrl+K）；三个小弹窗最后。
+const IDLE_ORDER: ChunkName[] = ['settings', 'work', 'workDetail', 'projects', 'docs', 'group', 'globalSearch', 'enableAgent', 'unlock', 'presetUpdate']
 
 /** 等接口请求安静 800 ms（最多等 30 秒，等不到就放弃这次空闲预取），再按顺序空闲预取。只需调用一次。 */
 let idleStarted = false

@@ -8,9 +8,12 @@ import { terminalApi, toApiError, type HostView } from '@/api/terminal'
 import { hostTitle, shortCode } from '@/lib/terminal/format'
 import { supportsModel } from '@/lib/terminal/hosts'
 import { defaultSelection } from '@/lib/terminal/modelAccess'
+import { useProjectStore } from '@/stores/projects'
 import {
+  ARCHIVE_OPTIONS,
   GOVERNANCE_OPTIONS,
   LAUNCHER_OPTIONS,
+  MAX_ARCHIVE_PROJECTS,
   MODE_CAP_OPTIONS,
   TERMINAL_OPTIONS,
   applyCapability,
@@ -30,6 +33,8 @@ const props = defineProps<{
   tokenWeakness?: string
   /** 新建凭据：此时才能选择接入方式（请求头令牌 / 能力 URL）；凭据类型创建后不可更改。 */
   isNew?: boolean
+  /** 编辑的是 OAuth 授权创建的凭据（#286）：不提供「项目归档导出」（服务端也会拒绝），其余权限与普通凭据一致。 */
+  oauth?: boolean
 }>()
 const emit = defineEmits<{ 'update:modelValue': [value: PolicyForm] }>()
 
@@ -53,6 +58,7 @@ const MODES: { value: PolicyMode; title: string; body: string }[] = [
 
 const mode = computed(() => modeOf(props.modelValue.permissions))
 const terminalEnabled = computed(() => !!props.modelValue.permissions.terminal || !!props.modelValue.permissions.terminal_files)
+const archiveEnabled = computed(() => !!props.modelValue.permissions.archive)
 
 function patch(partial: Partial<PolicyForm>) {
   emit('update:modelValue', { ...props.modelValue, ...partial })
@@ -153,6 +159,31 @@ const orphanHosts = computed(() => {
   return props.modelValue.terminalHosts.filter(code => !known.has(code))
 })
 
+// ───── 归档导出的项目名单（#272） ─────
+// 令牌只能导出名单里的项目；列表来自项目页同一个 store（已归档的项目也能备份，只是带个标记）。
+const projectStore = useProjectStore()
+
+function ensureProjects() {
+  if (!projectStore.loaded && !projectStore.loading) void projectStore.loadList()
+}
+
+watch(archiveEnabled, on => {
+  if (on) ensureProjects()
+})
+
+function toggleArchiveProject(id: number, checked: boolean) {
+  const set = new Set(props.modelValue.archiveProjects)
+  if (checked) set.add(id)
+  else set.delete(id)
+  patch({ archiveProjects: [...set].sort((a, b) => a - b) })
+}
+
+// 已保存但项目列表里找不到的编号（项目被删除 / 列表没加载出来）：保留显示，让人能取消勾选，而不是静默丢失。
+const orphanArchiveProjects = computed(() => {
+  const known = new Set(projectStore.list.map(p => p.id))
+  return props.modelValue.archiveProjects.filter(id => !known.has(id))
+})
+
 // ───── 高级限额折叠 ─────
 const showLimits = ref(false)
 const hasAnyLimit = computed(() => {
@@ -186,6 +217,7 @@ watch(() => props.modelValue.permissions, schedulePreview, { deep: true })
 
 onMounted(() => {
   schedulePreview()
+  if (archiveEnabled.value) ensureProjects()
   if (terminalEnabled.value) void loadHosts()
   if (filesOn.value) void loadFilesStatus()
 })
@@ -198,6 +230,7 @@ const instructionsText = computed(() => {
     case 'governance': return 'RelayMesh 治理指引'
     case 'terminal': return '精简的终端指引（不含 RelayMesh 治理文本）'
     case 'governance+terminal': return 'RelayMesh 治理指引 + 终端章节'
+    case 'archive': return '精简的归档导出指引（不含 RelayMesh 治理文本）'
     default: return '无'
   }
 })
@@ -357,6 +390,35 @@ const inputClass =
           </div>
         </label>
       </div>
+      <!-- 项目归档导出（#272）：给定时备份脚本用；能力 URL 凭据不能带，所以那种凭据里整行置灰且不可勾选 -->
+      <p v-if="oauth" class="mt-1.5 text-[10px] text-muted-foreground/80 font-sans leading-relaxed" data-testid="oauth-no-archive-note">
+        OAuth 授权的连接器不能使用「项目归档导出」（它面向定时备份脚本）；需要这项能力请新建一把普通令牌。
+      </p>
+      <div v-else class="grid grid-cols-2 gap-1.5 mt-1.5">
+        <label
+          v-for="p in ARCHIVE_OPTIONS"
+          :key="p.key"
+          class="flex items-start gap-2 p-2 rounded-xs border transition-colors col-span-2"
+          :class="[
+            modelValue.permissions[p.key] ? 'bg-amber-500/5 border-amber-500/40' : 'bg-background border-border/60',
+            isCapability ? 'opacity-50 cursor-not-allowed' : 'hover:border-border cursor-pointer'
+          ]"
+        >
+          <input
+            type="checkbox"
+            class="mt-0.5 accent-primary"
+            :checked="!!modelValue.permissions[p.key]"
+            :disabled="isCapability"
+            :data-testid="`perm-${p.key}`"
+            @change="setPermission(p.key, ($event.target as HTMLInputElement).checked)"
+          />
+          <div>
+            <span class="text-xs font-mono font-medium" :class="modelValue.permissions[p.key] ? 'text-foreground' : 'text-muted-foreground'">{{ p.label }}</span>
+            <p class="text-[9px] text-muted-foreground/70 font-mono mt-0.5">{{ p.tools }}</p>
+            <p v-if="p.hint" class="text-[9px] text-amber-500/80 font-sans mt-0.5">{{ p.hint }}</p>
+          </div>
+        </label>
+      </div>
       <!-- 弱令牌：「运行预设」与终端权限同样要求令牌不可猜（服务端强制）；终端权限块里已有同样的提示时不重复 -->
       <div
         v-if="modelValue.permissions.launcher && tokenWeakness && !terminalEnabled"
@@ -366,6 +428,70 @@ const inputClass =
         <AlertTriangle class="w-3 h-3 shrink-0 mt-0.5" />
         <span>当前令牌强度不足（{{ tokenWeakness }}）。「运行预设」能让这个智能体唤醒项目里别的智能体，请先重新生成令牌，再开启。</span>
       </div>
+    </div>
+
+    <!-- 归档导出授权（#272）：令牌只能导出名单里的项目 -->
+    <div v-if="archiveEnabled" class="p-3 rounded-xs border border-amber-500/30 bg-amber-500/5 space-y-2" data-testid="archive-block">
+      <div class="flex items-center gap-1.5 text-xs font-mono font-bold text-foreground">
+        <ShieldAlert class="w-3.5 h-3.5 text-amber-500" />
+        归档导出授权
+      </div>
+
+      <div
+        v-if="tokenWeakness && !terminalEnabled"
+        class="flex items-start gap-1.5 text-[10px] text-destructive font-mono"
+        data-testid="weak-token-warning-archive"
+      >
+        <AlertTriangle class="w-3 h-3 shrink-0 mt-0.5" />
+        <span>当前令牌强度不足（{{ tokenWeakness }}）。归档导出会把整个项目交给持有令牌的脚本，服务端会拒绝强度不足的令牌，请先重新生成令牌。</span>
+      </div>
+
+      <p class="text-[10px] text-muted-foreground font-sans leading-relaxed">
+        这把令牌只能导出下面勾选的项目。压缩包里有项目的文档、任务、群消息与会话正文，等同把这个项目的全部内容交给持有令牌的脚本：
+        请只勾选需要备份的项目，并尽量设置到期时间与来源白名单。
+      </p>
+
+      <p v-if="projectStore.error" class="text-[10px] text-destructive font-mono" data-testid="archive-projects-error">{{ projectStore.error }}</p>
+      <p v-else-if="projectStore.loading && projectStore.list.length === 0" class="text-[10px] text-muted-foreground font-mono">正在加载项目…</p>
+      <p v-else-if="projectStore.loaded && projectStore.list.length === 0" class="text-[10px] text-muted-foreground font-sans">还没有任何项目；先在「项目」页创建项目，再回来授权。</p>
+
+      <div v-if="projectStore.list.length" class="grid grid-cols-2 gap-1.5 max-h-52 overflow-y-auto pr-0.5" data-testid="archive-project-list">
+        <label
+          v-for="p in projectStore.list"
+          :key="p.id"
+          class="flex items-start gap-2 p-2 rounded-xs border cursor-pointer transition-colors"
+          :class="modelValue.archiveProjects.includes(p.id) ? 'bg-primary/5 border-primary/30' : 'bg-background border-border/60 hover:border-border'"
+        >
+          <input
+            type="checkbox"
+            class="mt-0.5 accent-primary"
+            :checked="modelValue.archiveProjects.includes(p.id)"
+            :data-testid="`archive-project-${p.id}`"
+            @change="toggleArchiveProject(p.id, ($event.target as HTMLInputElement).checked)"
+          />
+          <div class="min-w-0">
+            <span class="text-xs font-mono font-medium text-foreground break-all">{{ p.name }}</span>
+            <span v-if="p.archived_at" class="ml-1 text-[9px] px-1 rounded-full bg-muted text-muted-foreground font-mono">已归档</span>
+            <p class="text-[9px] text-muted-foreground/70 font-mono mt-0.5 break-all">{{ p.slug }}</p>
+          </div>
+        </label>
+      </div>
+
+      <div v-if="orphanArchiveProjects.length" class="space-y-1" data-testid="archive-orphans">
+        <p class="text-[10px] text-amber-600 dark:text-amber-400 font-sans">以下编号已保存，但项目列表里找不到（项目可能已被删除）。取消勾选即可移除：</p>
+        <label
+          v-for="id in orphanArchiveProjects"
+          :key="id"
+          class="flex items-center gap-2 p-1.5 rounded-xs border border-amber-500/40 bg-amber-500/5 cursor-pointer"
+        >
+          <input type="checkbox" class="accent-primary" checked :data-testid="`archive-project-orphan-${id}`" @change="toggleArchiveProject(id, ($event.target as HTMLInputElement).checked)" />
+          <span class="text-xs font-mono text-foreground">项目#{{ id }}</span>
+        </label>
+      </div>
+
+      <p class="text-[10px] font-mono" :class="modelValue.archiveProjects.length === 0 ? 'text-destructive' : 'text-muted-foreground/80'" data-testid="archive-selected-count">
+        已选 {{ modelValue.archiveProjects.length }} 个项目（最多 {{ MAX_ARCHIVE_PROJECTS }} 个）<template v-if="modelValue.archiveProjects.length === 0">：至少选一个才能保存</template>
+      </p>
     </div>
 
     <!-- 终端授权 -->

@@ -226,30 +226,34 @@ func TestNeverEnabledWorkflowCostsNoProfileLookupAndIsSync(t *testing.T) {
 	}
 }
 
-func TestEnableRequiresHookThenFollowsHookFreshness(t *testing.T) {
+func TestEnableBeforeHookThenFollowsHookFreshness(t *testing.T) {
 	st := newConfirmStore(t)
 	ctx := context.Background()
 	now := time.Now()
 
-	// 没见过 hook：不允许开启（环境不允许），且不留下任何行
-	_, err := st.UpdateWorkflowMode(ctx, "wf-a", ModePatch{Enabled: boolPtr(true)}, now)
-	wantKind(t, err, ErrConflict, "没装 hook 时开启")
-	var rows int64
-	st.db.Model(&model.WorkflowMode{}).Count(&rows)
-	if rows != 0 {
-		t.Fatalf("被拒绝的开启不应落库: %d", rows)
-	}
-
-	// 见过 hook：开启成功，生效；EnabledAt 与 EverEnabled 落库
-	st.RecordHookSeen("wf-a", now)
+	// 没见过 hook 也能提前开启（#271）：落库、记下开启时刻与「开启过」；有效模式仍是同步，原因 no_hook
 	info, err := st.UpdateWorkflowMode(ctx, "wf-a", ModePatch{Enabled: boolPtr(true)}, now)
+	if err != nil {
+		t.Fatalf("没装 hook 时提前开启应成功: %v", err)
+	}
+	if info.State.Effective || !info.State.Enabled || !info.State.Ever || info.State.Reason != asyncmode.ReasonNoHook ||
+		!info.Row.AsyncEnabled || !info.Row.EverEnabled || info.Row.EnabledAt == nil {
+		t.Fatalf("提前开启应是「开着、暂未生效（no_hook）」: %+v", info)
+	}
+	if st.IsAsyncEffective(ctx, "wf-a", now) {
+		t.Fatalf("没有 hook 时不应有效")
+	}
+	firstEnabled := *info.Row.EnabledAt
+
+	// hook 一出现就自动生效，开关不用再点；开启时刻不变，原因清空
+	st.RecordHookSeen("wf-a", now)
+	info, err = st.WorkflowModeInfo(ctx, "wf-a", now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !info.State.Effective || !info.Row.AsyncEnabled || !info.Row.EverEnabled || info.Row.EnabledAt == nil || info.Profile == nil {
-		t.Fatalf("开启后应生效: %+v", info)
+	if !info.State.Effective || info.State.Reason != asyncmode.ReasonNone || info.Profile == nil || !info.Row.EnabledAt.Equal(firstEnabled) {
+		t.Fatalf("hook 出现后应自动生效且开启时间不变: %+v", info)
 	}
-	firstEnabled := *info.Row.EnabledAt
 
 	// 重复开启是无操作：EnabledAt 不变
 	later := now.Add(time.Minute)

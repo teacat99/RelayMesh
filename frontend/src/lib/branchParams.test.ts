@@ -93,11 +93,37 @@ describe('分支改参数的界面接线（#236 P3）', () => {
     const dlg = read('components/branch/NewBranchDialog.vue')
     assert.match(dlg, /terminalStore\.unlockOnDemand\(\s*\(\) =>\s*sessionStore\.createWorkflow\(/)
     assert.match(dlg, /NEW_BRANCH_UNLOCK_REASON,\s*\)/, '解锁对话框要带上原因，用户才知道为什么要再输一次密码')
-    assert.match(dlg, /if \(!\(e instanceof UnlockCancelled\)\) error\.value = /)
+    assert.match(dlg, /if \(!\(e instanceof UnlockCancelled\)\) \{/)
     assert.match(dlg, /clampedNotice\(created\.value\?\.clamped\)/)
     assert.match(dlg, /data-testid="new-branch-clamped"/)
     // 仅可见不需要解锁，说明只在协作 / 托管时显示
     assert.match(dlg, /v-if="preset !== 'visible'"[^>]*data-testid="new-branch-unlock-note"/)
+  })
+
+  it('新建分支可以自己起工作流编号（#271）：字段、校验、编号冲突挂在输入框上；409 不是编号冲突时仍走通用错误', () => {
+    const dlg = read('components/branch/NewBranchDialog.vue')
+    assert.match(dlg, /data-testid="new-branch-workflow-id"/)
+    assert.match(dlg, /v-model="draft\.workflowId"/)
+    assert.match(dlg, /data-testid="new-branch-field-error-workflowId"/)
+    // 编号规则复用新建会话的同一份（长度范围写在提示里）
+    assert.match(dlg, /WORKFLOW_ID_MIN[\s\S]*WORKFLOW_ID_MAX/)
+    // 有未处理的编号冲突时不能再提交；改动编号就清掉冲突
+    assert.match(dlg, /!idConflict\.value && !busy\.value/)
+    assert.match(dlg, /watch\(\s*\(\) => draft\.workflowId,\s*\(\) => \{\s*idConflict\.value = ''/)
+    // 409 也可能是分支数量 / 每小时限额：只有原因里点名了自己填的编号才算编号冲突
+    assert.match(dlg, /e\?\.response\?\.status === 409 && wf && String\(msg\)\.includes\(wf\)/)
+    assert.match(dlg, /error\.value = msg/)
+  })
+
+  it('分支面板的就绪度（#264 I-2）：每个进行中的分支行有「消息 / 请示」两枚芯片，与启动 / 派单芯片并列', () => {
+    const panel = read('components/branch/BranchPanel.vue')
+    assert.match(panel, /branch-panel-say-chip-\$\{b\.branch_workflow_id\}/)
+    assert.match(panel, /branch-panel-decide-chip-\$\{b\.branch_workflow_id\}/)
+    assert.match(panel, /branchSayStatus\(b\)/)
+    assert.match(panel, /branchDecideStatus\(b\)/)
+    // 芯片的悬停提示就是「还缺什么 / 怎么打开」
+    assert.match(panel, /:title="sayOf\(b\)\.hint"/)
+    assert.match(panel, /:title="decideOf\(b\)\.hint"/)
   })
 
   it('消息流事件行：小标签由 branchEventChip 给出，参数事件显示「参数」', () => {

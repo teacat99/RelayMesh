@@ -2,6 +2,7 @@ import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { toast } from 'vue-sonner'
 import {
+  TerminalApiError,
   UnlockCancelled,
   setUnlockToken,
   terminalApi,
@@ -14,6 +15,9 @@ import {
   type HostView,
   type LauncherOtherRun,
   type LauncherRunPlan,
+  type GuiWakeConfig,
+  type GuiWakeRequest,
+  type GuiWakeResult,
   type LauncherRunView,
   type PendingView,
   type SessionEnableRequest,
@@ -421,6 +425,35 @@ export const useTerminalStore = defineStore('terminal', () => {
       }
     }
     return r
+  }
+
+  /**
+   * 改 GUI 唤醒的目标配置（#300）：服务端整份覆盖、需要刚刚解锁（目标决定唤醒词会被输进哪台主机上的 Cursor）。
+   * mutate 在「解锁完成、写之前」拿到服务端此刻的整份配置与专属目标条数上限，返回要写的整份新配置——
+   * 这样人输密码的那段时间里别处做的修改不会被盖掉；返回字符串表示拒绝（原因直接展示给人），不写。
+   * 用户取消解锁时抛 UnlockCancelled；写法不对抛带可读原因的错误（400 bad_targets）。返回服务端规整后的整份配置。
+   */
+  async function updateGuiWakeTargets(mutate: (current: GuiWakeConfig, maxTargets: number) => GuiWakeConfig | string): Promise<GuiWakeConfig> {
+    const r = await withUnlock(async () => {
+      const cur = await terminalApi.guiWakeTargets()
+      const next = mutate(cur.config ?? { targets: [] }, cur.limits?.max_targets ?? 0)
+      if (typeof next === 'string') throw new TerminalApiError(next, 0, 'targets_refused')
+      return terminalApi.saveGuiWakeTargets(next)
+    }, '修改 GUI 唤醒的目标会决定唤醒词被输进哪台主机上的 Cursor，需要再次验证密码')
+    return r.config
+  }
+
+  /**
+   * 发送一次 GUI 唤醒（续聊，#300）：需要刚刚解锁；用户取消解锁时抛 UnlockCancelled，什么都没发生。
+   * beforeSend 在「解锁完成、真正发请求之前」执行（每次尝试都执行，解锁后的重试也一样）：它抛错就不发送——
+   * 用来在人输完密码之后、点发送之前最后一次核对预览有没有变（会话、文字、主机）。
+   */
+  async function runGuiWake(body: GuiWakeRequest, beforeSend?: () => Promise<void>): Promise<GuiWakeResult> {
+    const r = await withUnlock(async () => {
+      if (beforeSend) await beforeSend()
+      return terminalApi.guiWakeRun(body)
+    }, '把唤醒词输进 Cursor 窗口会让一条用户消息出现在真实的对话里，需要再次验证密码')
+    return r.result
   }
 
   // ---------- 加载 ----------
@@ -978,6 +1011,8 @@ export const useTerminalStore = defineStore('terminal', () => {
     stopLauncherRunPolling,
     runLauncher,
     enableSessionAgent,
+    updateGuiWakeTargets,
+    runGuiWake,
     hosts,
     pending,
     discovery,

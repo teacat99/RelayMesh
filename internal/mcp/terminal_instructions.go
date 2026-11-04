@@ -13,6 +13,7 @@ const (
 	TierRelayMesh = "relaymesh" // 只有治理类工具（默认）
 	TierExecMesh  = "execmesh"  // 只有终端类工具
 	TierHybrid    = "hybrid"    // 两类都有（自定义）
+	TierArchive   = "archive"   // 只有「项目归档导出」（备份令牌，#272）
 	TierNone      = "none"      // 什么都没有
 )
 
@@ -25,6 +26,8 @@ func TierForPermissions(p model.Permissions) string {
 		return TierHybrid
 	case p.HasGovernanceTools():
 		return TierRelayMesh
+	case p.Archive:
+		return TierArchive
 	}
 	return TierNone
 }
@@ -72,6 +75,28 @@ const launcherInstructionsSection = "\n\n9b. " + launcherInstructionsBody
 
 // launcherInstructionsPlain 追加在 ExecMesh 档令牌指引末尾（那一档没有序号）。
 const launcherInstructionsPlain = "\n\n" + launcherInstructionsBody
+
+// archiveInstructionsBody 是带「项目归档导出」权限位（Permissions.Archive）的令牌指引里的一节正文（#272）：
+// 序号前缀由调用方加（治理档接在运行预设之后写「9c.」，纯备份档与 ExecMesh 档没有序号）。
+const archiveInstructionsBody = `项目归档导出（project_archive）：
+   - 本令牌带「项目归档导出」权限，只能导出用户在权限页勾选过的项目；它把一个项目的过程信息（工作流、群聊、共享任务板、确认项、用户收件箱、会话汇报、文档）打成一份归档包，用于备份与迁移；
+   - 先 action=plan（只读）看会包含什么、各群当前的 last_seq；再 action=export 登记一次导出，返回一次性下载网址与现成的 curl 命令。包的内容绝不放进对话：把 curl 命令交给脚本或终端去取，取完用 status 对照 manifest_sha256；
+   - 下载网址 10 分钟内有效、只能完整取一次，取完即失效；中途断了可在有效期内重试同一个网址。同一时刻只有一个导出在读库，收到 429 就稍后再试；每把令牌每小时最多 6 次导出；
+   - 只想要一部分：include 选类别；群聊消息可用 group + after_seq（取上次备份记下的 last_seq）只导出新增的；
+   - 包里是项目的全部过程信息，可能含敏感内容：只存放到用户指定的位置，不要贴进对话、不要上传到别处；每次导出都会进项目审计（署名为令牌名称与你自报的身份）。`
+
+// archiveInstructionsSection 追加在治理 / 混合令牌指引里（接在运行预设之后）。
+const archiveInstructionsSection = "\n\n9c. " + archiveInstructionsBody
+
+// archiveInstructionsPlain 追加在 ExecMesh 档令牌指引末尾（那一档没有序号）。
+const archiveInstructionsPlain = "\n\n" + archiveInstructionsBody
+
+// DefaultArchiveInstructions 是「纯备份」令牌（只带项目归档导出权限）在 initialize 时收到的精简指引：
+// 它没有 interactive_feedback 等治理工具，因此不会收到 RelayMesh 的人机交互治理文本。
+const DefaultArchiveInstructions = `【RelayMesh · 项目归档导出指引】
+本令牌只开放「项目归档导出」工具 project_archive，用来给用户授权的项目做备份与迁移。
+
+` + archiveInstructionsBody
 
 // DefaultTerminalCompatInstructions 是开启「ExecMesh 兼容命名」的 ExecMesh 档令牌收到的指引：
 // 与 DefaultTerminalInstructions 同样精简、不含治理文本，只是工具名换成 ExecMesh 的名字。
@@ -174,10 +199,16 @@ const usageGuideInstructionsSection = `
 //   - 其他：全局指引（应用设置里的自定义文本优先于内置默认）。
 func (s *Server) InstructionsForPermissions(ctx context.Context, perms model.Permissions) string {
 	tier := TierForPermissions(perms)
+	if tier == TierArchive {
+		return DefaultArchiveInstructions
+	}
 	if tier == TierExecMesh {
 		launcher := ""
 		if perms.Launcher {
 			launcher = launcherInstructionsPlain
+		}
+		if perms.Archive {
+			launcher += archiveInstructionsPlain
 		}
 		switch {
 		case !perms.Terminal:
@@ -211,6 +242,9 @@ func (s *Server) InstructionsForPermissions(ctx context.Context, perms model.Per
 	}
 	if perms.Launcher {
 		section += launcherInstructionsSection
+	}
+	if perms.Archive {
+		section += archiveInstructionsSection
 	}
 	if perms.AllowsTool("task_board") {
 		section += taskBoardInstructionsSection

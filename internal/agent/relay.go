@@ -12,6 +12,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/teacat99/RelayMesh/v2/internal/agent/files"
+	"github.com/teacat99/RelayMesh/v2/internal/agent/guiwake"
 	"github.com/teacat99/RelayMesh/v2/internal/agent/holder"
 	"github.com/teacat99/RelayMesh/v2/internal/termproto"
 )
@@ -69,6 +70,10 @@ type relay struct {
 	files   *files.Service
 	fileSem chan struct{}
 
+	// gui 是 GUI 唤醒（#295）的执行器，nil 表示这台主机不提供；guiSem 限制同时受理的 GUI 请求数。见 relay_gui.go。
+	gui    *guiwake.Executor
+	guiSem chan struct{}
+
 	mu     sync.Mutex
 	hc     *holder.Client // 当前守护进程连接；nil 表示不可用
 	policy *termproto.Policy
@@ -77,7 +82,8 @@ type relay struct {
 
 func newRelay(ctx context.Context, ws *websocket.Conn, src holderSource, enabled bool, logf func(string, ...any)) *relay {
 	r := &relay{ws: ws, src: src, ctx: ctx, logf: logf, chans: make(map[uint32]struct{}),
-		recSem: make(chan struct{}, maxConcurrentRecordReads), fileSem: make(chan struct{}, maxConcurrentFileReqs)}
+		recSem: make(chan struct{}, maxConcurrentRecordReads), fileSem: make(chan struct{}, maxConcurrentFileReqs),
+		guiSem: make(chan struct{}, maxConcurrentGuiReqs)}
 	r.enabled.Store(enabled)
 	return r
 }
@@ -307,6 +313,11 @@ func (r *relay) handleText(data []byte) (code websocket.StatusCode, stop bool) {
 		var m termproto.FileReq
 		if json.Unmarshal(data, &m) == nil {
 			r.handleFileReq(m)
+		}
+	case termproto.TGuiReq:
+		var m termproto.GuiReq
+		if json.Unmarshal(data, &m) == nil {
+			r.handleGuiReq(m)
 		}
 	case termproto.TPolicy:
 		var m termproto.PolicyMsg

@@ -2,6 +2,7 @@
 
 import { api } from './client'
 import { workErrorMessage } from './workItems'
+import { archiveFilename, decodeBlobErrorBody } from '../lib/projectArchive'
 
 export type ACLMode = 'off' | 'audit' | 'enforce'
 
@@ -49,6 +50,34 @@ export interface ProjectDetail {
   dirs: ProjectDir[]
   modules: ProjectModule[]
   workflows: string[]
+}
+
+/** 项目相关的一张任务板（#291，对应 internal/store/project_boards.go 的 ProjectBoardView）。 */
+export interface ProjectBoard {
+  /** 板的键：项目板是 `p<项目编号>`，工作流的独立板是 `w:<工作流编号>`。 */
+  board_key: string
+  kind: 'project' | 'standalone'
+  /** 这是这个项目自己的项目板。 */
+  own: boolean
+  /** 项目板才有；别的项目的板（成员工作流从那边带来的任务）带项目名，页面据此起名。 */
+  project_id?: number
+  project_name?: string
+  /** 代表这张板的工作流（任务接口按它解析到板）；项目板还没有任何任务、成员又都不在这张板上时为空。 */
+  workflow_id: string
+  /** 项目成员里「有任务、且任务在这张板上」的工作流。 */
+  workflows: string[]
+  total: number
+  active: number
+  doing: number
+  review: number
+  updated_at: string
+}
+
+export interface ProjectBoardList {
+  /** 项目自己的板排第一（即使还没有任务），其余按最近有动静排。 */
+  boards: ProjectBoard[]
+  /** 页面默认打开的板（board_key）。 */
+  default_board: string
 }
 
 export interface ProjectSuggestion {
@@ -216,6 +245,11 @@ export const projectsApi = {
     const { data } = await api.get<ProjectDetail>(`/projects/${id}`)
     return data
   },
+  /** 项目页「任务」页签（#291）：项目自己的任务板，加上成员工作流名下任务所在的其它板（只读，对应 GET /projects/:id/boards）。 */
+  async boards(id: number): Promise<ProjectBoardList> {
+    const { data } = await api.get<ProjectBoardList>(`/projects/${id}/boards`)
+    return { boards: data?.boards ?? [], default_board: data?.default_board ?? '' }
+  },
   async create(body: {
     name: string
     slug?: string
@@ -262,6 +296,29 @@ export const projectsApi = {
   async exportZip(id: number): Promise<Blob> {
     const { data } = await api.get<Blob>(`/projects/${id}/docs/export.zip`, { responseType: 'blob' })
     return data
+  },
+  /**
+   * 导出项目归档（#270）：一个 zip，服务端边打包边发送，总长事先不知道，进度只能报「已收到多少字节」。
+   * 请求超时关掉（大项目要几十秒到几分钟，写入端自己有卡死保护）；调用方可用 signal 取消（离开页面时）。
+   * 出错时服务端给的是 JSON，而这里按二进制接收：先把 Blob 里的 JSON 还原回 response.data，projectErrorMessage 才取得到那句话。
+   */
+  async exportArchive(
+    id: number,
+    opts: { signal?: AbortSignal; onProgress?: (bytes: number) => void } = {}
+  ): Promise<{ blob: Blob; filename: string }> {
+    try {
+      const res = await api.get<Blob>(`/projects/${id}/archive`, {
+        responseType: 'blob',
+        timeout: 0,
+        signal: opts.signal,
+        onDownloadProgress: e => opts.onProgress?.(e.loaded),
+      })
+      return { blob: res.data, filename: archiveFilename(res.headers?.['content-disposition'], `project-${id}-archive.zip`) }
+    } catch (err) {
+      const resp = (err as { response?: { data?: unknown } })?.response
+      if (resp) resp.data = await decodeBlobErrorBody(resp.data)
+      throw err
+    }
   },
   async docs(id: number, params?: { module?: string; kind?: string; status?: string; tag?: string; render?: string }): Promise<KbDoc[]> {
     const { data } = await api.get<{ items: KbDoc[] }>(`/projects/${id}/docs`, { params: params ? clean(params) : undefined })

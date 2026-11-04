@@ -2,6 +2,7 @@
 // 这里的「任务」是独立于会话的工作清单（WorkItem），与托管自驾的 tasksApi 无关。
 
 import { api } from './client'
+import { normalizeBoardWhy, type BoardWhy } from '../lib/workItems'
 import type {
   WorkCounts,
   WorkImproveDelivery,
@@ -15,6 +16,7 @@ import type {
   WorkState,
   WorkflowStat,
 } from '../lib/workItems'
+import { normalizeWorkSearchResult, type WorkSearchRequest, type WorkSearchResult } from '../lib/workSearch'
 
 export interface WorkItemListQuery {
   workflow_id?: string
@@ -45,6 +47,8 @@ export interface WorkItemList {
   unassigned: WorkModuleStats | null
   /** 指定了 workflow_id 时才有：这个工作流所在的任务板（同一个项目的工作流共用一张板）。 */
   board_key: string
+  /** 任务被钉在与目录归属不同的板上时才有（服务端平常不带这个字段）；没有时为 null。 */
+  board_why: BoardWhy | null
   /** 清单按最近更新取前 N 条，条数顶到上限时为 true：更早更新的可能被略去了（页面据此如实说明）。 */
   truncated: boolean
   /** 只有 with_links 时才有：这个工作流里哪个会话涉及哪个任务、做了什么。 */
@@ -165,11 +169,27 @@ export const workItemsApi = {
       modules: data.modules || [],
       unassigned: data.unassigned || null,
       board_key: data.board_key || '',
+      board_why: normalizeBoardWhy(data.board_why),
       truncated: data.truncated === true,
       links: data.links || [],
       // 没有待接取的指派时服务端不带这个字段：统一成空数组，调用方不必区分「没带」与「没有」
       offered: Array.isArray(data.offered) ? data.offered : [],
     }
+  },
+
+  /**
+   * 任务页的服务端检索（#279）：搜这张任务板的全部任务（不受清单 500 条 / 已结束近 30 天的限制），
+   * 命中按「编号 > 标题 > 其它」再按最近更新排好，带命中片段、各状态的命中数与下一页的偏移。
+   * signal 用来在连着敲字时取消上一次请求。
+   */
+  async search(q: WorkSearchRequest, signal?: AbortSignal): Promise<WorkSearchResult> {
+    const params: Record<string, string | number> = { workflow_id: q.workflow_id, q: q.q }
+    if (q.state?.length) params.state = q.state.join(',')
+    if (q.kind?.length) params.kind = q.kind.join(',')
+    if (q.limit) params.limit = q.limit
+    if (q.offset) params.offset = q.offset
+    const res = await api.get('/work-items/search', { params, signal })
+    return normalizeWorkSearchResult(res.data)
   },
 
   async get(id: number): Promise<WorkItem> {

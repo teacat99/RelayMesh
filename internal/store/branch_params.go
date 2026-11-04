@@ -410,12 +410,10 @@ func (s *Store) planSessionParams(ctx context.Context, branch string, patch Sess
 		case model.ParamFieldAsync:
 			pl.newVal = onOff(*patch.Async)
 			if pl.newVal == "on" && pl.oldVal == "off" {
-				// 第一次开启（等于启用授权档位的行为）只有用户本人能做；主会话只能恢复用户开启过的，且仍受「见过 hook」限制。
+				// 第一次开启（等于启用授权档位的行为）只有用户本人能做；主会话只能恢复用户开启过的。
+				// 不再要求「见过 hook」（#271）：没有 hook 时它只是「已开启、暂未生效」，hook 出现后自动生效。
 				if !cur.mode.Row.EverEnabled {
 					return nil, NewForbiddenError("async：这个分支的异步对话从没被用户开启过。第一次开启（等同启用授权档位的行为）只有用户本人能做；主会话只能关闭它，或恢复用户开启过的")
-				}
-				if !cur.hookSeen {
-					return nil, NewConflictError("async：还没有收到这个分支的编辑器 hook 事件，不能开启异步对话（先让用户在编辑器里装好 hook，并让分支调用一次工具）", 0)
 				}
 			}
 		}

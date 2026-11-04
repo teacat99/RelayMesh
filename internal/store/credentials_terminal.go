@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -16,12 +17,13 @@ import (
 
 // 凭据终端相关字段的上限。它们只是「防写坏」的结构性边界，不是对模型行为的限制。
 const (
-	CredentialMaxTerminalHosts = 100
-	CredentialMaxCIDRs         = 50
-	CredentialMaxAllowedDirs   = 50
-	CredentialMaxAllowedPaths  = termproto.MaxFileRoots
-	credentialMaxItemLen       = 64
-	credentialMaxDirLen        = 512
+	CredentialMaxTerminalHosts   = 100
+	CredentialMaxCIDRs           = 50
+	CredentialMaxArchiveProjects = 50
+	CredentialMaxAllowedDirs     = 50
+	CredentialMaxAllowedPaths    = termproto.MaxFileRoots
+	credentialMaxItemLen         = 64
+	credentialMaxDirLen          = 512
 
 	credentialLimitMaxConcurrent = 64
 	credentialLimitMaxSeconds    = 24 * 3600
@@ -42,13 +44,16 @@ var credentialUpdatableKeys = map[string]struct{}{
 	"terminal_limits":   {},
 	"expires_at":        {},
 	"allowed_cidrs":     {},
+	"archive_projects":  {},
 }
 
 // 只读字段：客户端把整条记录原样回传时会带上它们，这里静默忽略而不是报错。
+// hidden / oauth_source / oauth_grant_id / oauth 说明凭据的来源（OAuth 授权创建），只能由授权流程决定，不能经这里改写。
 var credentialReadOnlyKeys = map[string]struct{}{
 	"id": {}, "token": {}, "created_at": {}, "updated_at": {},
 	"last_used_at": {}, "last_used_ip": {}, "capability": {},
 	"is_env": {}, "tier": {}, "token_weakness": {},
+	"hidden": {}, "oauth_source": {}, "oauth_grant_id": {}, "oauth": {},
 }
 
 // SanitizeCredentialUpdates 校验并归一化 REST 传入的凭据更新，返回可直接交给 GORM 的 map。
@@ -141,9 +146,63 @@ func SanitizeCredentialUpdates(in map[string]any) (map[string]any, error) {
 				return nil, err
 			}
 			out[key] = cidrs
+		case "archive_projects":
+			ids, err := coerceUintList(raw, "archive_projects")
+			if err != nil {
+				return nil, err
+			}
+			projects, err := NormalizeArchiveProjects(ids)
+			if err != nil {
+				return nil, err
+			}
+			out[key] = projects
 		}
 	}
 	return out, nil
+}
+
+// NormalizeArchiveProjects 校验并归一化凭据允许导出归档的项目编号：必须是正整数，去重、升序，条数有上限。
+// 项目是否真实存在由 API 层在保存时另行校验（这里没有项目表的依赖）；运行时再核一遍项目仍然存在。
+func NormalizeArchiveProjects(in []uint) (model.UintList, error) {
+	seen := make(map[uint]struct{}, len(in))
+	out := make(model.UintList, 0, len(in))
+	for _, id := range in {
+		if id == 0 {
+			return nil, NewInvalidInputError("archive_projects 里的项目编号必须是正整数")
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	if len(out) > CredentialMaxArchiveProjects {
+		return nil, NewInvalidInputError(fmt.Sprintf("archive_projects 最多 %d 个项目", CredentialMaxArchiveProjects))
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out, nil
+}
+
+// ParseArchiveProjects 把更新请求里的 archive_projects（JSON 数组）解析并归一化成项目编号名单。
+// API 层用它在保存前取得名单，核对每个项目是否真实存在（store 一侧没有项目表的依赖，只在运行时再核一遍）。
+func ParseArchiveProjects(raw any) (model.UintList, error) {
+	ids, err := coerceUintList(raw, "archive_projects")
+	if err != nil {
+		return nil, err
+	}
+	return NormalizeArchiveProjects(ids)
+}
+
+// CredentialArchiveError 在凭据打开了「项目归档导出」位却没有任何允许导出的项目时返回错误：
+// 这一位没有「默认全部项目」的含义（那等于把整个 Hub 的过程信息交出去），名单为空就等于没有范围，不允许保存。
+func CredentialArchiveError(c *model.MCPCredential) error {
+	if c.Permissions.Archive && len(c.ArchiveProjects) == 0 {
+		return NewInvalidInputError("「项目归档导出」权限必须同时指定允许导出的项目（archive_projects），不能为空")
+	}
+	return nil
 }
 
 // ValidateTerminalModeCap 校验令牌的执行模式上限。
@@ -329,19 +388,32 @@ func ValidateCredentialTerminal(c *model.MCPCredential) error {
 		return err
 	}
 	c.TerminalLimits = limits
-	return CredentialFilesError(c)
+	projects, err := NormalizeArchiveProjects(c.ArchiveProjects)
+	if err != nil {
+		return err
+	}
+	c.ArchiveProjects = projects
+	if err := CredentialFilesError(c); err != nil {
+		return err
+	}
+	return CredentialArchiveError(c)
 }
 
-// CredentialTerminalTokenError 在凭据带终端权限（或「运行预设」权限）而令牌强度不足时返回错误。
-// 终端权限等价于远程代码执行，「运行预设」让一个智能体去唤醒另一个智能体（#179），令牌都必须不可猜；服务端自动生成的令牌始终合格。
+// CredentialTerminalTokenError 在凭据带终端权限、「运行预设」权限或「项目归档导出」权限而令牌强度不足时返回错误。
+// 终端权限等价于远程代码执行，「运行预设」让一个智能体去唤醒另一个智能体（#179），「项目归档导出」能把整个项目的过程信息一次取走（#272），
+// 令牌都必须不可猜；服务端自动生成的令牌始终合格。
 func CredentialTerminalTokenError(c *model.MCPCredential) error {
-	if !c.Permissions.HasTerminal() && !c.Permissions.Launcher {
+	if !c.Permissions.HasTerminal() && !c.Permissions.Launcher && !c.Permissions.Archive {
 		return nil
 	}
 	if reason := config.MCPTokenWeakness(c.Token); reason != "" {
 		what := "终端权限"
-		if !c.Permissions.HasTerminal() {
+		switch {
+		case c.Permissions.HasTerminal():
+		case c.Permissions.Launcher:
 			what = "「运行预设」权限"
+		default:
+			what = "「项目归档导出」权限"
 		}
 		return NewInvalidInputError("令牌强度不足（" + reason + "），不能授予" + what + "；请重新生成令牌后再开启")
 	}
@@ -399,6 +471,54 @@ func coerceStringList(raw any, field string) ([]string, error) {
 		return out, nil
 	}
 	return nil, NewInvalidInputError(field + " must be an array of strings")
+}
+
+func coerceUintList(raw any, field string) ([]uint, error) {
+	bad := NewInvalidInputError(field + " must be an array of positive integers")
+	switch v := raw.(type) {
+	case nil:
+		return nil, nil
+	case []uint:
+		return v, nil
+	case model.UintList:
+		return []uint(v), nil
+	case []int:
+		out := make([]uint, 0, len(v))
+		for _, n := range v {
+			if n <= 0 {
+				return nil, bad
+			}
+			out = append(out, uint(n))
+		}
+		return out, nil
+	case []any:
+		out := make([]uint, 0, len(v))
+		for _, item := range v {
+			var n float64
+			switch x := item.(type) {
+			case float64:
+				n = x
+			case int:
+				n = float64(x)
+			case uint:
+				n = float64(x)
+			case json.Number:
+				f, err := x.Float64()
+				if err != nil {
+					return nil, bad
+				}
+				n = f
+			default:
+				return nil, bad
+			}
+			if n < 1 || n != float64(uint(n)) || n > 1<<31 {
+				return nil, bad
+			}
+			out = append(out, uint(n))
+		}
+		return out, nil
+	}
+	return nil, bad
 }
 
 func coerceTerminalLimits(raw any) (model.TerminalLimits, error) {

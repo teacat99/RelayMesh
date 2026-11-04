@@ -231,7 +231,8 @@ function pickTab(t: 'resident' | 'wake') {
       <div v-show="tab === 'resident'" class="p-5 space-y-3 text-xs max-h-[78vh] overflow-y-auto" role="tabpanel" data-testid="resident-panel-resident">
         <DialogDescription class="text-[11px] text-muted-foreground leading-relaxed">
           写给这个会话里的智能体看的规则：<b class="text-foreground">每次回执都会带上它</b>（上下文被压缩后的恢复路径也带），
-          不用再靠它自己记。它不能放宽授权档位——冲突时以更严的为准；只有你能在这里改，智能体只读。
+          不用再靠它自己记。它不能放宽授权档位——冲突时以更严的为准；你在这里改，智能体不能改自己这个会话的规则
+          （分支会话例外：你开放了「主会话改参数 → 常驻规则」之后，它的主会话可以代写，回执里会注明来源，你随时能改或撤销）。
         </DialogDescription>
 
         <p

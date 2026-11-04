@@ -687,3 +687,19 @@ html[data-mode-switch]::view-transition-new(root) {
     }
   }
 }
+
+/* 手机软键盘为「底部输入区之外的输入框」（确认卡里的文本框、搜索框……）弹起时，输入区让位、不跟着键盘上顶（#288；判定在 lib/imeGuard.ts，
+   事件与状态机在 composables/useImeFocusGuard.ts，FeedbackView 给输入区加这个类）。
+   - 高度与内边距是组件上的内联样式，只能用 !important 压过；宽度不动，输入区里依赖宽度的测量（芯片条、行内滚动）不会因此失真；
+   - 收成零高度并隐藏（不用 display:none：它会让里面的尺寸观察器读到 0，恢复时再重算一遍、版面闪一下）；
+   - 焦点回到输入区、失焦、键盘收起，类被摘掉，输入区原样回来（草稿 / 光标不动，组件始终挂着）。 */
+[data-testid='feedback-dock'].dock-ime-suspended {
+  height: 0 !important;
+  min-height: 0 !important;
+  padding-top: 0 !important;
+  padding-bottom: 0 !important;
+  border-top-width: 0 !important;
+  overflow: hidden;
+  visibility: hidden;
+  pointer-events: none;
+}

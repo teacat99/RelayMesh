@@ -790,6 +790,81 @@ export function inBoard(item: Pick<WorkItem, 'workflow_id' | 'board_key'>, board
   return item.workflow_id === workflowId
 }
 
+/** 归板原因代码（与服务端 store.BoardWhy* 一致）：工作流现在落在这张任务板的原因。inherited（#284）：分支沿用主会话所在的板。 */
+export type BoardWhyCode = 'project_dir' | 'dir_not_registered' | 'no_session_dir' | 'pinned_by_tasks' | 'pinned_by_modules' | 'inherited'
+
+/**
+ * 任务页的归板提示：
+ * - pinned_*（#280）：工作流名下已有任务 / 规划节点，把它钉在了与「会话目录现在该落的板」不同的板上
+ *   （常见于先建任务、后把目录登记进项目：板不会跟着换，换板要走显式合并）；
+ * - inherited（#284）：这是分支，没有自己的任务、目录也没登记进别的项目，所以沿用主会话所在的板——任务页只写一行说明，不是警告。
+ * 服务端只有这两种情形才带这个字段。
+ */
+export interface BoardWhy {
+  code: 'pinned_by_tasks' | 'pinned_by_modules' | 'inherited'
+  /** 一句话事实说明（含钉住的个数、按目录现在该落的项目）。 */
+  text: string
+  /** 钉住它的任务 / 规划节点个数（inherited 恒为 0）。 */
+  pinned: number
+  /** 现在用的板（被钉住的那张 / 沿用的那张）。 */
+  board_key: string
+  /** 按目录现在该落的板。 */
+  dir_board_key: string
+  /** inherited：主会话的工作流编号与标题（标题读不出来时没有）。 */
+  from?: string
+  from_title?: string
+}
+
+/** 把接口里的 board_why 规整成 BoardWhy：不是对象、代码不认识、没有说明文字都当作没有（旧服务端不带这个字段）。 */
+export function normalizeBoardWhy(raw: unknown): BoardWhy | null {
+  if (!raw || typeof raw !== 'object') return null
+  const r = raw as Record<string, unknown>
+  if (r.code !== 'pinned_by_tasks' && r.code !== 'pinned_by_modules' && r.code !== 'inherited') return null
+  const text = typeof r.text === 'string' ? r.text.trim() : ''
+  if (!text) return null
+  const pinned = typeof r.pinned === 'number' && Number.isFinite(r.pinned) ? Math.max(0, Math.floor(r.pinned)) : 0
+  const out: BoardWhy = {
+    code: r.code,
+    text,
+    pinned,
+    board_key: typeof r.board_key === 'string' ? r.board_key : '',
+    dir_board_key: typeof r.dir_board_key === 'string' ? r.dir_board_key : '',
+  }
+  if (r.code === 'inherited') {
+    const from = typeof r.from === 'string' ? r.from.trim() : ''
+    const fromTitle = typeof r.from_title === 'string' ? r.from_title.trim() : ''
+    if (from) out.from = from
+    if (fromTitle) out.from_title = fromTitle
+  }
+  return out
+}
+
+/** 归板提示的标题：钉住它的是任务还是规划节点。 */
+export function boardWhyTitle(why: Pick<BoardWhy, 'code'>): string {
+  return why.code === 'pinned_by_modules' ? '规划节点还留在原来的任务板上' : '任务还留在原来的任务板上'
+}
+
+/**
+ * 分支沿用主会话任务板的那一行（#284）：「任务板沿用主会话「X」」，X 是主会话的标题，读不出来时退回工作流编号。
+ * 只在 code = inherited 时有意义；别的情形返回空串。
+ */
+export function inheritedBoardLine(why: Pick<BoardWhy, 'code' | 'from' | 'from_title'> | null | undefined): string {
+  if (!why || why.code !== 'inherited') return ''
+  const name = (why.from_title || why.from || '').trim()
+  return name ? `任务板沿用主会话「${name}」` : '任务板沿用主会话'
+}
+
+/** 沿用主会话的板时，这个分支在任务页上能做什么（一句话，写在那一行后面）：只读已有的，可以新建自己的、接手派给它的。 */
+export const INHERITED_BOARD_ASIDE = '主会话和别人建的任务只读；可以新建自己的任务、接手派给你的任务。'
+
+/** 归板提示的补充说明（不影响使用什么、受影响的是什么）：钉在独立板上与钉在项目板上的后果不同。 */
+export function boardWhyAside(why: Pick<BoardWhy, 'board_key'>): string {
+  if (why.board_key.startsWith('w:')) {
+    return '这不影响使用：它的任务照常可看可改；只是它暂时不能和项目里的其他工作流互相派单，任务编号也是独立的，不会出现在项目的任务板里。'
+  }
+  return '这不影响使用：它的任务仍在原来的项目任务板上，照常可看可改；只是它的会话目录已经不在这个项目里了。'
+}
+
 export function filterItems(items: WorkItem[], opts: FilterOptions): WorkItem[] {
   return items.filter(it => {
     if (opts.workflowId && it.workflow_id !== opts.workflowId) return false

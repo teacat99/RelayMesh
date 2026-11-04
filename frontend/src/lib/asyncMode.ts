@@ -11,10 +11,11 @@ export interface AsyncModeSummary {
   label: string
   /** 补充说明：这个状态意味着什么、下一步怎么办。 */
   detail: string
-  /** 开关能不能点：关着时需要这个工作流收到过 hook；开着时永远可以关。 */
+  /**
+   * 开关能不能点：状态加载出来之后永远能点（#271 起，开启不再要求先收到 hook——没收到时开着只是「等待 hook 接入」，
+   * hook 出现后自动生效）；只有还没取到状态时点不了。
+   */
   canToggle: boolean
-  /** 开关点不了的原因（给提示行 / 悬停说明）；能点时为空。 */
-  blockedReason: string
 }
 
 /**
@@ -26,33 +27,32 @@ const ACTIVE_DETAIL =
 
 export function summarizeAsyncMode(view: AsyncModeView | null | undefined): AsyncModeSummary {
   if (!view) {
-    return { state: 'unknown', label: '加载中', detail: '', canToggle: false, blockedReason: '' }
+    return { state: 'unknown', label: '加载中', detail: '', canToggle: false }
   }
-  const canToggle = view.enabled || view.can_enable
-  const blockedReason = canToggle ? '' : '还没收到这个工作流的 hook 事件，先安装 hook（上面的「怎么装？」）'
+  const canToggle = true
   if (view.effective) {
-    return { state: 'active', label: '已生效', detail: ACTIVE_DETAIL, canToggle, blockedReason }
+    return { state: 'active', label: '已生效', detail: ACTIVE_DETAIL, canToggle }
   }
   if (view.enabled) {
+    // 还没见过 hook：用户提前开着，等 hook 接入后自动生效；hook 过期则是暂时降级，hook 回来后同样自动恢复。
+    const waiting = view.reason === 'no_hook'
     return {
       state: 'degraded',
-      label: '已开启，暂未生效',
+      label: waiting ? '已开启，等待 hook 接入' : '已开启，暂未生效',
       detail: view.reason_text || '编辑器 hook 暂未联通，当前按默认的逐条确认模式工作；hook 回来后自动生效。',
       canToggle,
-      blockedReason,
     }
   }
   if (view.ever_enabled) {
-    return { state: 'off', label: '已关闭', detail: '已回到默认的逐条确认模式。', canToggle, blockedReason }
+    return { state: 'off', label: '已关闭', detail: '已回到默认的逐条确认模式。', canToggle }
   }
   return {
     state: 'never',
     label: '未开启',
-    detail: view.can_enable
+    detail: view.hook_last_seen_at
       ? '开启后，智能体发完进度就继续工作，不再停下来等您回复。'
-      : '先安装编辑器 hook：异步对话靠它把您的追加在智能体工作时送达。',
+      : '还没收到这个工作流的 hook：可以先开启，hook 接入后自动生效（它负责把您的追加在智能体工作时送达，装法见上面的「怎么装？」）。',
     canToggle,
-    blockedReason,
   }
 }
 

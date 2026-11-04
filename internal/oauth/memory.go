@@ -19,8 +19,11 @@ type authCodeEntry struct {
 	CodeChallenge       string
 	CodeChallengeMethod string
 	GrantID             uint // 批准后填入
-	ExpiresAt           time.Time
-	Used                bool
+	// Supersede 是批准时勾选的「撤销旧授权」：新授权发出令牌之后才撤销它们（见 previous.go）。只存内存，Hub 在授权码兑换之前重启时
+	// 随授权码一起丢失——结果是旧授权多留一会儿，管理员随时可以手动撤销，不会出现「新旧都没了」。
+	Supersede []uint
+	ExpiresAt time.Time
+	Used      bool
 }
 
 type pendingRequest struct {
@@ -39,6 +42,10 @@ type pendingRequest struct {
 	// IP 是发起这次授权请求的客户端地址：限流器按「IP+客户端」给每个待决请求记了一个名额，
 	// 请求离开待决状态时要凭它把名额还回去（见 memoryStore.release）。
 	IP string
+	// Issuer 是发起授权那一刻对客户端宣称的 issuer（与元数据里的 issuer 同一个值）。
+	// 授权响应里的 iss 必须与它逐字相同（RFC 9207）；批准 / 拒绝来自 Web 的 REST 调用，
+	// 没有可用于推导的原始请求，所以在发起时记下来，决定时直接用。
+	Issuer string
 }
 
 type memoryStore struct {

@@ -94,6 +94,28 @@ describe('懒加载拆包接线（#186）', () => {
     assert.doesNotMatch(read('components/settings/PresetUpdateDialog.vue'), /presetUpgrade/, '弹窗里不该再有「已自动更新」提示（它只在出现冲突时才挂载）')
   })
 
+  it('全局搜索对话框（#266）：App.vue 里懒加载、第一次打开时才挂载；侧栏入口带预取；快捷键在 App.vue 里装一次', () => {
+    const app = read('App.vue')
+    assert.equal(staticallyImports(app, 'search/GlobalSearchDialog.vue'), false)
+    assert.match(app, /const GlobalSearchDialog = lazyDialog\(chunkLoaders\.globalSearch\)/)
+    assert.match(app, /<GlobalSearchDialog v-if="searchMounted" \/>/)
+    assert.match(app, /useGlobalSearchShortcut\(\)/)
+    const sidebar = read('components/AppSidebar.vue')
+    assert.equal(staticallyImports(sidebar, 'search/GlobalSearchDialog.vue'), false)
+    assert.match(sidebar, /data-testid="sidebar-global-search"\s+data-prefetch="globalSearch"/)
+  })
+
+  it('全局搜索对话框（#266）：先关对话框、等它压的历史哨兵弹掉，再跳转（否则回退会把新页面又退回去）', () => {
+    const src = read('components/search/GlobalSearchDialog.vue')
+    assert.match(src, /import \{ settleDialogHistory \} from '\.\.\/\.\.\/composables\/useDialogBackGesture'/)
+    const close = src.indexOf('store.close()\n  // ')
+    const settle = src.indexOf('await settleDialogHistory()')
+    const push = src.indexOf('await router.push(target.href)')
+    const doc = src.indexOf('await openDoc(router')
+    assert.ok(close >= 0 && settle > close, 'store.close() 之后要 await settleDialogHistory()')
+    assert.ok(push > settle && doc > settle, '所有跳转都在 settleDialogHistory() 之后')
+  })
+
   it('「启用 Agent」弹窗：懒加载，只看 armed 不看按钮是否还在（见 newSession.test.ts 的行为断言）', () => {
     const src = read('components/feedback/SessionEnableAgent.vue')
     assert.equal(staticallyImports(src, 'terminal/EnableAgentDialog.vue'), false)

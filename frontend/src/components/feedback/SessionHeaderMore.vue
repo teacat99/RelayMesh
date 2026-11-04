@@ -5,7 +5,7 @@
 // 「项目」放在最上面：它是除了终端和任务以外最常去的地方；工作流归属的项目认出来后，⋯ 上带 data-project-id（与 PC 上的「项目」按钮同一个属性）。
 // 「常驻规则」（#232）：输入区工具条上的小标签在手机上排在最右边、要横向滑才看得到，所以在这里再放一个入口，点开的是同一个弹窗，右侧写着状态。
 import { computed, watch } from 'vue'
-import { FileText, FolderGit2, GitBranch, MoreHorizontal, ScrollText } from 'lucide-vue-next'
+import { FileText, FolderGit2, GitBranch, MoreHorizontal, MousePointerClick, ScrollText, Server } from 'lucide-vue-next'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from '../ui/dropdown-menu'
 import { useConversationNotify } from '../../composables/useConversationNotify'
 import ConversationNotifyItems from './ConversationNotifyItems.vue'
@@ -22,8 +22,10 @@ const props = defineProps<{
   docsCount?: number | null
   /** 这个会话进行中的分支数，大于 0 时在「分支会话」条目右侧显示角标（#236）。 */
   branchCount?: number
+  /** 服务端终端总闸开着时才给「GUI 唤醒」入口（与 PC 页头上的按钮同一个条件，#300）。 */
+  guiWake?: boolean
 }>()
-const emit = defineEmits<{ (e: 'open-sheet'): void; (e: 'open-project'): void; (e: 'open-branch'): void }>()
+const emit = defineEmits<{ (e: 'open-sheet'): void; (e: 'open-project'): void; (e: 'open-branch'): void; (e: 'edit-host'): void; (e: 'gui-wake'): void }>()
 
 const { muted, note } = useConversationNotify(() => props.workflowId)
 
@@ -72,6 +74,18 @@ watch(
           :title="`${props.branchCount} 个进行中的分支`"
           data-testid="session-branch-badge"
         >{{ props.branchCount }}</span>
+      </DropdownMenuItem>
+      <DropdownMenuItem class="text-xs" data-testid="session-edit-host-entry" title="编辑主机：固定这个会话归属的主机（侧栏按它分组，项目成员按「主机 + 目录」认）" @select="emit('edit-host')">
+        <Server class="!size-3.5 text-primary" />编辑主机…
+      </DropdownMenuItem>
+      <DropdownMenuItem
+        v-if="props.guiWake"
+        class="text-xs"
+        data-testid="session-gui-wake-entry"
+        title="GUI 唤醒：把唤醒词输进装着 Cursor 的那台主机上「Agents」窗口里的这个会话（只在你点发送时发生一次）"
+        @select="emit('gui-wake')"
+      >
+        <MousePointerClick class="!size-3.5 text-primary" />GUI 唤醒…
       </DropdownMenuItem>
       <DropdownMenuSeparator />
       <ConversationNotifyItems :workflow-id="props.workflowId" />

@@ -551,7 +551,9 @@ func (s *Server) taskBoardPlan(ctx context.Context, args taskBoardArgs) (any, er
 	if len(args.Modules) == 0 {
 		return nil, fmt.Errorf(`modules is required for task_board plan, e.g. modules=[{"name":"终端","description":"可选","features":[{"name":"历史日志"}]}]`)
 	}
-	res, err := s.store.ApplyWorkPlan(ctx, wf, toPlanNodes(args.Modules), args.Reorder)
+	// 沿用主会话任务板的分支只能往规划树里追加（#284）；其他调用方照旧。
+	appendOnly := s.newWorkPolicy(ctx, wf, args.SessionID).appendOnly()
+	res, err := s.store.ApplyWorkPlanAs(ctx, wf, toPlanNodes(args.Modules), args.Reorder, appendOnly)
 	if err != nil {
 		return nil, workToolError("task_board plan（整份计划都没有生效）", err)
 	}
@@ -677,9 +679,10 @@ func (s *Server) taskBoardBatch(ctx context.Context, args taskBoardArgs) (any, e
 	out := map[string]any{}
 	modulesChanged := false
 	var planWarnings []string
-	// 先规划：整份计划原子生效，失败时一条任务也不会动。
+	pol := s.newWorkPolicy(ctx, wf, args.SessionID)
+	// 先规划：整份计划原子生效，失败时一条任务也不会动。沿用主会话任务板的分支只能往规划树里追加（#284）。
 	if len(args.Modules) > 0 {
-		res, err := s.store.ApplyWorkPlan(ctx, wf, toPlanNodes(args.Modules), args.Reorder)
+		res, err := s.store.ApplyWorkPlanAs(ctx, wf, toPlanNodes(args.Modules), args.Reorder, pol.appendOnly())
 		if err != nil {
 			return nil, workToolError("task_board batch（modules 规划失败，ops 都没有执行）", err)
 		}
@@ -688,7 +691,6 @@ func (s *Server) taskBoardBatch(ctx context.Context, args taskBoardArgs) (any, e
 		planWarnings = newNodeWarnings(res.Created)
 	}
 
-	pol := s.newWorkPolicy(ctx, wf, args.SessionID)
 	actor := pol.actor
 	var policyHints []string // audit 档下被记了违规的写入：在回执里提醒一次（不阻止），去重
 	var branchHints []string // 刚把任务派给自己活动分支的写入：提醒「派单不会叫醒对方」（#236 P5），按分支去重

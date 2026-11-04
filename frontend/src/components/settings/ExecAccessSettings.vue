@@ -348,6 +348,7 @@ const DEFAULT_OPTIONS: { value: HostDefault; label: string }[] = [
                       <span class="max-w-[140px] truncate font-mono text-[11px] text-foreground" :title="t.name">{{ t.name }}</span>
                       <span v-if="t.wildcard" class="rounded-full bg-sky-500/10 px-1.5 text-[9px] font-mono text-sky-600 dark:text-sky-400" title="这个令牌写的是「全部主机」，含以后新增的">全部主机</span>
                       <span v-if="t.capability" class="rounded-full bg-violet-500/10 px-1.5 text-[9px] font-mono text-violet-500" title="能力 URL 令牌：必须逐台授权，也不会被自动授予">能力 URL</span>
+                      <span v-if="t.oauth" class="rounded-full bg-sky-500/10 px-1.5 text-[9px] font-mono text-sky-500" title="OAuth 授权创建的凭据：在这里改主机授权，连接器下一次调用就生效；其余权限在「MCP 与安全」里调整" :data-testid="`access-oauth-${t.id}`">OAuth</span>
                       <span v-if="t.files" class="rounded-full bg-muted px-1.5 text-[9px] font-mono text-muted-foreground">文件</span>
                       <span v-if="!t.active" class="rounded-full bg-muted px-1.5 text-[9px] font-mono text-muted-foreground">已停用</span>
                       <span v-if="t.expired" class="rounded-full bg-muted px-1.5 text-[9px] font-mono text-muted-foreground">已过期</span>

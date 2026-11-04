@@ -224,7 +224,19 @@ const ACTION_LABELS: Record<string, string> = {
   'project.dir_add': '归入目录',
   'project.dir_remove': '移出目录',
   'project.migrate': '迁移文档',
+  'project.export': '导出归档',
+  'archive.grant': '授权归档导出',
+  'archive.revoke': '收回归档导出',
   'module.write': '修改模块',
+  // 智能体检索（MCP search 工具，#274）：只记模式、类型与数量，从不记查询词
+  'search.agent': '智能体检索',
+  'search.agent_throttled': '智能体检索被限流',
+  // 会话回收站（#292）：只记数量与大小，从不记会话正文
+  'session.trash': '删除会话（进回收站）',
+  'session.restore': '恢复会话',
+  'session.purge': '回收站到期清除',
+  // 会话主机固定（#299）：只记旧值 / 新值、改写行数与项目名，从不记会话正文
+  'session.host': '固定会话主机',
 }
 
 export function auditActionLabel(action: string): string {
@@ -324,6 +336,9 @@ export const ASSUMED_HINT = '按推断：这次调用没带 project_directory，
  * 详情里没有 would_deny 的老记录仍按原来的结果显示。
  */
 export function auditResultChip(ev: AuditEvent): AuditChip {
+  if (ev.action === 'search.agent_throttled') {
+    return { label: '被限流', tone: TONE_AMBER, hint: '超过令牌的检索限额，这次检索被挡回；智能体会被告知多久之后能再试。' }
+  }
   if (ev.action === 'acl.denied') {
     const wd = auditDetail(ev).would_deny
     if (wd === true) {
@@ -366,12 +381,136 @@ const LAUNCHER_DENY_REASONS: Record<string, string> = {
   agent_run_concurrency: '它同时在跑的运行太多',
 }
 
+/** 归档导出被拒绝时详情里的 code 对应的白话原因（#272）。 */
+const ARCHIVE_DENY_REASONS: Record<string, string> = {
+  not_allowed: '这把令牌没有「项目归档导出」权限（权限页里没有勾选，或它是环境变量令牌 / 能力 URL 凭据）',
+  weak_token: '令牌强度不足，需要先在权限页重新生成令牌',
+  no_projects: '这把令牌的可导出项目名单是空的',
+  project_required: '令牌的名单里有好几个项目，这次调用没有写要导出哪一个',
+  project_not_allowed: '这个项目不在令牌的可导出名单里（名单被改过，或它想导出别的项目）',
+  ticket_not_yours: '它拿着别的令牌登记的下载网址来取包——下载必须用取得网址的同一把令牌',
+}
+
+/** 字节数的白话写法（只给归档导出的审计解释用）。 */
+function archiveSize(n: number): string {
+  if (!Number.isFinite(n) || n < 0) return ''
+  if (n < 1024) return `${n} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
+  return `${(n / 1024 / 1024).toFixed(1)} MB`
+}
+
+/** 增量导出的 delta（{ 类别: { added, changed, deleted } }）合计成三个数；形状不对返回 null。 */
+function archiveDeltaTotals(delta: unknown): { added: number; changed: number; deleted: number } | null {
+  if (!delta || typeof delta !== 'object') return null
+  const total = { added: 0, changed: 0, deleted: 0 }
+  for (const v of Object.values(delta as Record<string, unknown>)) {
+    if (!v || typeof v !== 'object') continue
+    const c = v as Record<string, unknown>
+    for (const k of ['added', 'changed', 'deleted'] as const) {
+      const n = c[k]
+      if (typeof n === 'number' && Number.isFinite(n) && n > 0) total[k] += n
+    }
+  }
+  return total
+}
+
+const SEARCH_THROTTLE_LABELS: Record<string, string> = {
+  'keyword:token': '全文 · 令牌限额',
+  'semantic:token': '语义 · 令牌限额',
+  'semantic:global': '语义 · 全体令牌合计限额',
+}
+
+const SEARCH_MODE_LABELS: Record<string, string> = { keyword: '关键词', semantic: '语义', both: '关键词 + 语义' }
+const SEARCH_KIND_NAMES: Record<string, string> = { doc: '文档', task: '任务', confirm: '确认项', session: '会话' }
+
+function auditCount(v: unknown): number {
+  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.floor(v) : 0
+}
+
+/** 智能体用 search 工具检索一次（search.agent）：说清用了什么方式、返回多少、有没有因权限隐去；审计里本来就没有查询词。 */
+function searchAgentExplain(ev: AuditEvent, d: Record<string, unknown>): string {
+  const mode = SEARCH_MODE_LABELS[String(d.mode)] ?? String(d.mode ?? '')
+  const kinds = Array.isArray(d.kinds) ? d.kinds.map(k => SEARCH_KIND_NAMES[String(k)] ?? String(k)).join('、') : ''
+  const hits = auditCount(d.hits)
+  const kw = auditCount(d.keyword_hits)
+  const sem = auditCount(d.semantic_hits)
+  const split = d.mode === 'both' ? `（全文 ${kw}、语义 ${sem}）` : ''
+  const parts = [`「${auditActorText(ev)}」用 search 工具检索了这个项目（${[mode, kinds && `范围：${kinds}`].filter(Boolean).join('，')}），返回 ${hits} 条${split}。`]
+  const hidden = auditCount(d.hidden)
+  const would = auditCount(d.would_hide)
+  if (hidden > 0) parts.push(`另有 ${hidden} 条因为它没有读权限被隐去。`)
+  if (would > 0) parts.push(`另有 ${would} 条在强制执行档下会被隐去（项目现在是审计档，已放行）。`)
+  if (d.assumed === true) parts.push('这次调用没带 project_directory，读权限无从判定，按放行处理。')
+  if (typeof d.credential === 'string' && d.credential) parts.push(`令牌：${d.credential}。`)
+  parts.push('审计只记方式、数量、查询词的字数和令牌名，不记查询词本身，也不记命中的内容。')
+  return parts.join('')
+}
+
+/** 会话回收站（session.trash / session.restore / session.purge，#292）的白话解释：范围与保留期；审计里没有会话正文。 */
+function sessionTrashExplain(ev: AuditEvent, d: Record<string, unknown>): string {
+  const name = ev.target ? `「${ev.target}」` : ev.scope_ref ? ` ${ev.scope_ref} ` : ''
+  const rounds = auditCount(d.rounds)
+  const images = auditCount(d.images)
+  const queued = auditCount(d.queued)
+  const bytes = typeof d.size_bytes === 'number' ? archiveSize(d.size_bytes) : ''
+  const scope = [`${rounds} 轮`, images > 0 ? `${images} 张截图` : '', queued > 0 ? `${queued} 条待投递消息` : '', bytes ? `约 ${bytes}` : ''].filter(Boolean).join('、')
+  if (ev.action === 'session.trash') {
+    const until = typeof d.expires_at === 'string' && /^\d{4}-\d{2}-\d{2}/.test(d.expires_at) ? d.expires_at.slice(0, 10) : ''
+    return `你把已归档的会话${name}移进了回收站（${scope}）${until ? `，保留到 ${until}` : ''}，期间可以在「归档库 → 最近删除」里恢复，到期自动彻底清除。这里只记数量与大小，会话内容不会记录。`
+  }
+  if (ev.action === 'session.restore') {
+    return `你把会话${name}从回收站恢复了（${scope}），回到归档库（仍是已归档状态）。`
+  }
+  return `会话${name}在回收站里保留期满，系统已自动彻底清除（${scope}），无法再找回。这里只记数量与大小，会话内容不会记录。`
+}
+
+/**
+ * 会话主机固定（session.host，#299）的白话解释：旧值 / 新值、改写了多少行、项目归属有没有变；审计里没有会话正文。
+ * 清除固定时改后的项目归属取决于下一轮汇报，现在算不出来，所以不下「移出 / 加入」的结论。
+ */
+function sessionHostExplain(ev: AuditEvent, d: Record<string, unknown>): string {
+  const name = ev.target ? `「${ev.target}」` : ev.scope_ref ? ` ${ev.scope_ref} ` : ''
+  const str = (k: string) => (typeof d[k] === 'string' ? (d[k] as string).trim() : '')
+  const fromHost = str('from_host')
+  const fromOverride = str('from_override')
+  const tail = '这里只记主机名、行数与项目名，会话内容不会记录。'
+  if (d.op === 'clear') {
+    return `你清除了会话${name}的主机固定${fromOverride ? `（之前固定为「${fromOverride}」）` : ''}：已有记录保持${fromHost ? `「${fromHost}」` : '现在的'}标签，从下一轮汇报起按凭据绑定、全局设置等自动规则重新计算。${tail}`
+  }
+  const before = str('project_before')
+  const after = str('project_after')
+  let project = ''
+  if (before !== after) {
+    const rule = '（项目成员按「主机 + 目录」认）'
+    if (before && after) project = `项目归属从「${before}」变成了「${after}」${rule}。`
+    else if (before) project = `它因此移出了项目「${before}」${rule}。`
+    else project = `它因此加入了项目「${after}」${rule}。`
+  }
+  const rows = [`${auditCount(d.sessions)} 条会话`, auditCount(d.queued) > 0 ? `${auditCount(d.queued)} 条排队中的追加` : ''].filter(Boolean).join('、')
+  const was = fromHost ? `（改前「${fromHost}」${fromOverride ? `，之前固定的是「${fromOverride}」` : ''}）` : ''
+  return `你把会话${name}的主机固定为「${str('to_host')}」${was}，名下 ${rows}一并改成了它。${project}${tail}`
+}
+
 /**
  * 一条审计记录的白话解释（展开后显示在原始字段上面）。没有需要解释的返回空串。
  * 说清三件事：发生了什么、有没有真的拦下、怎么补。
  */
 export function auditExplain(ev: AuditEvent): string {
   const d = auditDetail(ev)
+  if (ev.action === 'search.agent') return searchAgentExplain(ev, d)
+  if (ev.action === 'session.trash' || ev.action === 'session.restore' || ev.action === 'session.purge') return sessionTrashExplain(ev, d)
+  if (ev.action === 'session.host') return sessionHostExplain(ev, d)
+  if (ev.action === 'search.agent_throttled') {
+    const which = Array.isArray(d.which) ? d.which.map(w => SEARCH_THROTTLE_LABELS[String(w)] ?? String(w)).join('、') : ''
+    return `「${auditActorText(ev)}」的 search 调用超过了限额，被挡回${which ? `（${which}）` : ''}。限额：全文每个令牌每分钟 60 次；语义每个令牌每分钟 6 次、全体令牌合计每分钟 30 次。智能体已被告知多久之后能再试；同一调用方 1 分钟内只记一条。`
+  }
+  if (ev.action === 'acl.denied' && d.via === 'search') {
+    const hidden = auditCount(d.hidden)
+    const would = auditCount(d.would_hide)
+    const fix = '要让它读到，需要它是这个项目的成员身份（带上 project_directory），或给它「只读」授权。'
+    if (hidden > 0) return `「${auditActorText(ev)}」用 search 检索时，有 ${hidden} 条命中因为它没有这个项目的读权限被隐去了（项目是强制执行档）。${fix}`
+    return `「${auditActorText(ev)}」用 search 检索时，有 ${would} 条命中在强制执行档下会被隐去；项目现在是审计档，已放行并记录，没有拦下任何东西。${fix}`
+  }
   if (ev.action === 'acl.denied') {
     const enforced = d.would_deny === false || d.mode === 'enforce'
     const verdict = enforced ? '项目是强制执行档，所以被拒绝了。' : '项目现在是审计档：已放行并记录，没有拦下任何东西；切到强制执行后，这类调用会被拒绝。'
@@ -403,6 +542,34 @@ export function auditExplain(ev: AuditEvent): string {
     }
     const code = typeof d.code === 'string' ? d.code : ''
     return `${who}想运行预设，被拒绝了：${LAUNCHER_DENY_REASONS[code] ?? (code ? `原因代码 ${code}` : '没有写明原因')}。`
+  }
+  if (ev.action === 'project.export') {
+    const who = `「${auditActorText(ev)}」`
+    if (ev.result === 'deny') {
+      const code = typeof d.code === 'string' ? d.code : ''
+      const what = d.stage === 'download' ? '用下载网址取归档' : '登记归档导出'
+      return `${who}想${what}，被拒绝了：${ARCHIVE_DENY_REASONS[code] ?? (code ? `原因代码 ${code}` : '没有写明原因')}。`
+    }
+    // 登录后在网页上点的导出不需要额外解释；这里只说明令牌（脚本 / 智能体）通过 MCP 导出的那种。
+    if (d.via !== 'mcp') return ''
+    const bytes = typeof d.bytes === 'number' ? archiveSize(d.bytes) : ''
+    if (d.complete === false) {
+      const why = typeof d.error === 'string' && d.error ? `（${d.error}）` : ''
+      return `${who}通过 MCP 取这个项目的归档，没有完整取走${why}${bytes ? `，已写出 ${bytes}` : ''}。下载网址在有效期内可以重试。`
+    }
+    if (d.mode === 'incremental') {
+      const since = typeof d.since === 'string' && d.since ? `基线 ${d.since}` : '上一次的基线'
+      const delta = archiveDeltaTotals(d.delta)
+      const counts = delta ? `：新增 ${delta.added}、改动 ${delta.changed}、删除 ${delta.deleted} 条记录` : ''
+      return `${who}通过 MCP 导出了这个项目的增量包（相对${since}${counts}）${bytes ? `，共 ${bytes}` : ''}。它不能单独阅读，要和它基于的完整包一起用 relaymesh archive merge 还原；这里只记录范围、数量与大小，包里的内容不会记录；下载网址只能用一次。`
+    }
+    return `${who}通过 MCP 导出了这个项目的归档${bytes ? `，共 ${bytes}` : ''}。这里只记录范围、数量与大小，包里的内容不会记录；下载网址只能用一次。`
+  }
+  if (ev.action === 'archive.grant') {
+    return `你把这个项目的「归档导出」授权给了令牌「${ev.target || '未命名'}」：它现在可以通过 project_archive 登记导出，并用一次性下载网址取走整个项目的压缩包（只能是它名单里的项目）。`
+  }
+  if (ev.action === 'archive.revoke') {
+    return `令牌「${ev.target || '未命名'}」不能再导出这个项目了：权限被关闭、令牌被停用或删除，或这个项目被移出了它的名单。已经登记但还没取走的下载网址会在下次使用时被拒绝。`
   }
   if (ev.result === 'assumed') {
     return `这次调用没带 project_directory，系统${inferredWho(ev)}；操作本身已经完成。`

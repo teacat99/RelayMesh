@@ -5,6 +5,7 @@ import { authApi, sessionsApi, workflowsApi } from '../api/client'
 import type { CreateWorkflowRequest } from '../api/client'
 import { useNotifyBusStore } from './notifyBus'
 import { useNotifyPrefsStore } from './notifyPrefs'
+import { useSidebarOrderStore } from './sidebarOrder'
 import { useChatStore } from './chat'
 import { useGroupStore } from './groups'
 import { useAuthStore } from './auth'
@@ -13,6 +14,9 @@ import { useWorkItemStore } from './workItems'
 import { useConfirmStore } from './confirms'
 import { useAgentStateStore } from './agentState'
 import { useSettingsStore } from './settings'
+import { useCredentialsStore } from './credentials'
+import { useTrashStore } from './trash'
+import { trashApi, type TrashItem } from '../api/trash'
 import {
   FULL_SYNC_SCOPE,
   classifySessionPayload,
@@ -35,6 +39,7 @@ import { createRequestAnnouncer } from '../lib/requestAnnouncer'
 import { buildSessionHashIndex } from '../lib/replyRef'
 import { mergeWorkflowAggregates, patchPendingCount, type WorkflowAggregates } from '../lib/sidebarStatus'
 import { mergeWorkflowRounds, type WorkflowRounds } from '../lib/workflowRounds'
+import { mergeKeyNoticeCounts, patchKeyNoticeCount, type KeyNoticeCounts } from '../lib/keyNotice'
 import { secondaryGate } from '../lib/secondaryGate'
 import { runConnectHooks } from '../lib/connectHooks'
 
@@ -58,6 +63,9 @@ export const useSessionStore = defineStore('session', () => {
   const workflowAggregates = ref<WorkflowAggregates>({})
   // 各工作流在库里一共有多少轮（含已归档）：侧栏「N 轮」徽标与归档库的轮数用，列表只带最新一批行，不能拿行数凑（#173，见 lib/workflowRounds.ts）。
   const workflowRounds = ref<WorkflowRounds>({})
+  // 各工作流还没确认的「重点」通知条数（#275，见 lib/keyNotice.ts）：侧栏会话卡的「重点」徽标用。会话列表 / 当前会话接口顺带给出，
+  // key_notice_updated 事件（智能体发布了重点通知、或你确认了一条）与确认接口的响应随时校准。
+  const keyNoticeCounts = ref<KeyNoticeCounts>({})
   // 追加指令收件箱：条目（每条带状态：已排队 / Agent 已读取 / Agent 已确认）、概况、智能体最近一次交互、手动开关
   const queuedFeedbacks = ref<QueuedFeedback[]>([])
   const inboxSummary = ref<InboxSummary | null>(null)
@@ -135,6 +143,11 @@ export const useSessionStore = defineStore('session', () => {
    * 只认不带状态过滤的那次（常规取数）；取数失败也算「有结果了」，回到原来的空状态，不会一直转。之后的刷新不再改它。
    */
   const sessionsListSettled = ref(false)
+  /**
+   * 不带状态过滤的「简略会话列表」是否**成功**取到过（#318）。与 sessionsListSettled 的区别：取数失败不算。
+   * 侧栏手动顺序的升级快照要「会话与任务都完整取到」才能做——取到一半就快照，没出现的条目之后会被当成新条目顶到最前面。
+   */
+  const sessionsListLoaded = ref(false)
 
   // —— 同步引擎（D-171 / P1）：以下均为非响应式的同步元数据 ——
   // 工作流完整列表最近一次「开始拉取」的时间，用于判断缓存是否仍可信
@@ -424,6 +437,9 @@ export const useSessionStore = defineStore('session', () => {
   function absorbWorkflowAggregates(rows: readonly FeedbackSession[], requestStartedAt: number) {
     const next = mergeWorkflowAggregates(workflowAggregates.value, rows, requestStartedAt)
     if (next) workflowAggregates.value = next
+    // 同一批行里的「待确认重点通知数」（#275）：与上面的聚合同一个来源、同一个时机，所以一起并进来
+    const keyNext = mergeKeyNoticeCounts(keyNoticeCounts.value, rows, requestStartedAt)
+    if (keyNext) keyNoticeCounts.value = keyNext
   }
 
   /** 把会话行里的「工作流总轮数」并进 workflowRounds（没有变化不替换对象，#173）。 */
@@ -615,6 +631,11 @@ export const useSessionStore = defineStore('session', () => {
     }
   }
 
+  // 分支名下的汇报 / 请示有了变化（#285）：主会话页头芯片上的「待答 N」据此校准（取舍在分支仓库，没用到分支的页面不发请求）
+  function pokeBranchAttention(workflowId: string | undefined | null) {
+    void import('./branches').then(({ useBranchStore }) => useBranchStore().onAttentionEvent(workflowId))
+  }
+
   function handleSessionEvent(kind: SessionEventKind, payload: unknown) {
     const classified = classifySessionPayload(payload)
     // 「等你回答」是由待答复的汇报推导出来的状态，不会有 agent_state 事件：交互请求变化时让 Agent 状态跟着校准一次（#113）
@@ -624,6 +645,7 @@ export const useSessionStore = defineStore('session', () => {
         classified.session?.workflow_id ||
         (classified.sessionId ? sessions.value.find(s => s.session_id === classified.sessionId)?.workflow_id : undefined)
       useAgentStateStore().onSessionEvent(agentWorkflow)
+      if (agentWorkflow) pokeBranchAttention(agentWorkflow)
     }
     if (classified.kind === 'full' && classified.session) {
       // 载荷即权威：只打补丁，不整表重拉（INV-R4）
@@ -636,7 +658,11 @@ export const useSessionStore = defineStore('session', () => {
       // 上面按 session_id 找不到工作流，Agent 状态就不会校准：芯片要等一分钟一次的定时校准才变成「等你回答」（#203）。
       // 会话取回之后列表里有了，按它自带的工作流补一次；上面已经能找到工作流的事件通知过了，不重复。
       if (kind !== 'keepalive' && !agentWorkflow) {
-        void flight.then(() => useAgentStateStore().onSessionEvent(sessions.value.find(s => s.session_id === sessionId)?.workflow_id))
+        void flight.then(() => {
+          const wf = sessions.value.find(s => s.session_id === sessionId)?.workflow_id
+          useAgentStateStore().onSessionEvent(wf)
+          pokeBranchAttention(wf)
+        })
       }
       // 新会话创建需要触发「新反馈请求」通知并同步 currentSession，这些都在 fetchCurrentSession 里
       scheduleSync({ current: true, queued: true })
@@ -665,6 +691,7 @@ export const useSessionStore = defineStore('session', () => {
       absorbWorkflowRounds(res.sessions)
       // 在途期间被本地补丁改动过的会话以本地为准，其余以服务端快照为准
       sessions.value = mergeFetchedList(sessions.value, res.sessions, touched, { localOnlyPosition: 'start' })
+      if (!status) sessionsListLoaded.value = true
       if (!selectedSession.value) {
         if (currentSession.value) {
           selectSession(currentSession.value)
@@ -732,6 +759,23 @@ export const useSessionStore = defineStore('session', () => {
     return res.session
   }
 
+  /**
+   * 确认一条重点通知「已收到」（#275）。成功后把返回的会话补丁进各级缓存（卡片换成「已确认」），并按响应里的总数校准侧栏徽标；
+   * 失败（网络、服务端拒绝）原样抛出，由滑块复位并提示——不乐观更新：确认没成功就不该显示成已确认。
+   * 确认只是网页侧的记录，智能体不会收到任何通知。
+   */
+  async function ackKeyNotice(sessionId: string) {
+    const res = await sessionsApi.ack(sessionId)
+    if (res.session) {
+      applySessionPayload(res.session)
+      const wf = res.session.workflow_id
+      if (wf && typeof res.session.unacked_key_notices === 'number') {
+        keyNoticeCounts.value = patchKeyNoticeCount(keyNoticeCounts.value, wf, res.session.unacked_key_notices, Date.now())
+      }
+    }
+    return res
+  }
+
   async function archiveSession(idOrWorkflow: string) {
     const res = await sessionsApi.archive(idOrWorkflow)
     const targetWId = res.session.workflow_id || res.session.session_id
@@ -784,6 +828,44 @@ export const useSessionStore = defineStore('session', () => {
     return res
   }
 
+  /**
+   * 把一个工作流整条从本地缓存里摘掉（它已被移进回收站，#292）。
+   * 在途的整表 / 列表拉取如果带回的是删除之前的旧快照，也不能让它复活（同 deleteSession 的做法）。
+   */
+  function dropWorkflowLocal(workflowId: string) {
+    if (!workflowId) return
+    const belongs = (s: FeedbackSession | null | undefined) => !!s && (s.workflow_id || s.session_id) === workflowId
+    for (const s of knownWorkflowSessions(workflowId)) noteLocalChange(workflowId, s.session_id)
+    // 「是不是正在看这条」要在清空选中项之前判断（activeWorkflowId 取自选中项）
+    if (activeWorkflowId() === workflowId) currentWorkflowSessions.value = []
+    delete workflowSessionsCache.value[workflowId]
+    workflowSyncedAt.delete(workflowId)
+    sessions.value = sessions.value.filter(s => !belongs(s))
+    if (belongs(selectedSession.value)) selectedSession.value = null
+    if (belongs(currentSession.value)) currentSession.value = null
+    if (workflowId in workflowRounds.value) {
+      const next = { ...workflowRounds.value }
+      delete next[workflowId]
+      workflowRounds.value = next
+    }
+  }
+
+  /**
+   * 已归档的会话移进回收站（#292）：服务端核对名字、整条快照后删除；成功后本地缓存同步摘掉，并刷新回收站列表。
+   * 删除已经成功，之后的整表校准失败不算删除失败（列表会随实时事件稍后校准）。
+   */
+  async function trashWorkflow(workflowId: string, confirmName: string): Promise<TrashItem> {
+    const entry = await trashApi.trash(workflowId, confirmName)
+    dropWorkflowLocal(workflowId)
+    void useTrashStore().fetch()
+    try {
+      await fetchSessions()
+    } catch (err) {
+      console.warn('[trash] 删除后校准会话列表失败，等实时事件校准', err)
+    }
+    return entry
+  }
+
   async function restoreSession(session: FeedbackSession) {
     const res = await sessionsApi.restore(session)
     const wId = session.workflow_id
@@ -796,6 +878,20 @@ export const useSessionStore = defineStore('session', () => {
     selectedSession.value = res.session
     await fetchSessions()
     return res.session
+  }
+
+  // 会话主机固定（#299）：服务端把这个工作流名下的会话行与排队追加的主机一并改了（或清除了固定）——
+  // 本地的轮次缓存作废；正在看的就是它时重新拉一遍，列表整表校准，排队追加的主机标签也跟着重取。
+  // 对话框保存成功后与 SSE 事件 workflow_host_changed 都走这里（另一个标签页 / 设备改的也一样），重复调用只是多一次校准。
+  function onWorkflowHostChanged(workflowId?: string) {
+    const wf = (workflowId ?? '').trim()
+    if (wf) {
+      delete workflowSessionsCache.value[wf]
+      const cur = selectedSession.value?.workflow_id || currentSession.value?.workflow_id || ''
+      if (cur === wf) void loadWorkflowSessions(wf, true)
+    }
+    debouncedRefresh()
+    void fetchQueuedFeedbacks()
   }
 
   async function renameSession(sessionId: string, title: string) {
@@ -1283,6 +1379,35 @@ export const useSessionStore = defineStore('session', () => {
       kickWatchdog()
       debouncedRefresh()
     })
+    // 会话回收站（#292）：别处（另一个标签页 / 设备）把一条已归档会话移进了回收站，或从回收站恢复了——
+    // 本地缓存摘掉 / 整表校准，归档库里的「最近删除」随之刷新（只刷新取过的，没打开过回收站的页面不多发请求）
+    eventSource.addEventListener('workflow_trashed', (e: MessageEvent) => {
+      kickWatchdog()
+      const payload = parseSSEEventData(e)
+      if (typeof payload?.workflow_id === 'string' && payload.workflow_id) dropWorkflowLocal(payload.workflow_id)
+      debouncedRefresh()
+      useTrashStore().onServerEvent()
+    })
+    eventSource.addEventListener('workflow_restored', () => {
+      kickWatchdog()
+      debouncedRefresh()
+      useTrashStore().onServerEvent()
+    })
+    // 群聊回收站（#321）：别处把一个已归档的群聊移进了回收站，或从回收站恢复了——「最近删除」随之刷新（只刷新取过的）；
+    // 群列表与侧栏的群聊由随后的 conversation_updated 事件校准（服务端同时广播了 conversation_changed），这里不重复取
+    eventSource.addEventListener('group_trashed', () => {
+      kickWatchdog()
+      useTrashStore().onServerEvent()
+    })
+    eventSource.addEventListener('group_restored', () => {
+      kickWatchdog()
+      useTrashStore().onServerEvent()
+    })
+    // 会话主机固定（#299）：你在别处（另一个标签页 / 设备）为某个会话固定了主机或清除了固定——名下的会话行已被服务端一并改写
+    eventSource.addEventListener('workflow_host_changed', (e: MessageEvent) => {
+      kickWatchdog()
+      onWorkflowHostChanged(parseSSEEventData(e)?.workflow_id)
+    })
     eventSource.addEventListener('queued_feedback_updated', () => {
       kickWatchdog()
       fetchQueuedFeedbacks()
@@ -1375,6 +1500,17 @@ export const useSessionStore = defineStore('session', () => {
       }
       useConfirmStore().onServerEvent(payload)
       void import('./projectDocs').then(({ useProjectDocStore }) => useProjectDocStore().onConfirmEvent(payload))
+      // 分支里的请示被送出 / 被主会话定夺 / 转交给你：主会话页头芯片上的「待答 N」与分支面板里的请示数随之校准（#285）
+      pokeBranchAttention(typeof evt?.workflow_id === 'string' ? evt.workflow_id : undefined)
+    })
+    // 「重点」通知的待确认条数有变化（#275）：智能体发布了一条，或你（在这个标签页或别的标签页）确认了一条。
+    // 事件带着这个工作流此刻的总数，侧栏徽标直接校准；卡片自己的「已确认」由随后到达的 session_updated 补丁带来
+    eventSource.addEventListener('key_notice_updated', (e: MessageEvent) => {
+      kickWatchdog()
+      const evt = parseSSEEventData(e) as { workflow_id?: unknown; unacked_key_notices?: unknown } | null
+      if (typeof evt?.workflow_id === 'string' && evt.workflow_id && typeof evt.unacked_key_notices === 'number') {
+        keyNoticeCounts.value = patchKeyNoticeCount(keyNoticeCounts.value, evt.workflow_id, evt.unacked_key_notices, Date.now())
+      }
     })
     eventSource.addEventListener('settings_updated', () => {
       kickWatchdog()
@@ -1384,6 +1520,8 @@ export const useSessionStore = defineStore('session', () => {
     eventSource.addEventListener('credentials_updated', () => {
       kickWatchdog()
       debouncedRefresh()
+      // 凭据列表（「MCP 与安全」页、模型访问矩阵）取过的话跟着静默刷新：别的标签页改了凭据、OAuth 授权被批准 / 撤销都走这里（#286）
+      useCredentialsStore().refreshIfLoaded()
     })
     // Agent 状态变化（hook 汇报 / MCP 调用推进状态机）与身份改名：状态徽标、侧栏小圆点据此刷新（#113）
     eventSource.addEventListener('agent_state', (e: MessageEvent) => {
@@ -1403,6 +1541,11 @@ export const useSessionStore = defineStore('session', () => {
     eventSource.addEventListener('notify_prefs_updated', () => {
       kickWatchdog()
       useNotifyPrefsStore().onServerEvent()
+    })
+    // 侧栏手动顺序在别处被改了（#318）：载荷带新版本，不比本地新的是自己写回的回声，仓库里会直接忽略
+    eventSource.addEventListener('sidebar_order_updated', (e: MessageEvent) => {
+      kickWatchdog()
+      useSidebarOrderStore().onServerEvent(parseSSEEventData(e))
     })
     // 聊天消息流有变化（服务端已防抖合并）：群聊窗口刷新最新一页，侧栏刷新未读数
     for (const name of ['conversation_updated', 'conversation_changed']) {
@@ -1536,6 +1679,8 @@ export const useSessionStore = defineStore('session', () => {
     sessions,
     workflowAggregates,
     workflowRounds,
+    keyNoticeCounts,
+    ackKeyNotice,
     queuedFeedbacks,
     inboxSummary,
     agentLastActivityAt,
@@ -1557,6 +1702,7 @@ export const useSessionStore = defineStore('session', () => {
     loadingWorkflowSessions,
     isWorkflowColdLoading,
     sessionsListSettled,
+    sessionsListLoaded,
     loadWorkflowSessions,
     loadWorkflowSessionsList,
     setTimelineActive,
@@ -1583,7 +1729,10 @@ export const useSessionStore = defineStore('session', () => {
     keepalive,
     archiveSession,
     unarchiveSession,
+    trashWorkflow,
+    dropWorkflowLocal,
     renameSession,
+    onWorkflowHostChanged,
     updatePromptWait,
     updateMaxChecks,
     updateWaitCountdown,

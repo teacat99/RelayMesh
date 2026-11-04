@@ -1037,6 +1037,49 @@ func TestCreateWebWorkflow_AsBranchIsAtomic(t *testing.T) {
 	}
 }
 
+// #264：主会话的 Agent 经 branch(create) 建的分支，占位会话开头据实写「由主会话创建」，不再说成「已在网页创建」；
+// 用户在网页上建的（分支或普通会话）文案不变。
+func TestCreateWebWorkflow_SummaryNamesTheCreator(t *testing.T) {
+	st := newBranchStore(t)
+	ctx := context.Background()
+	mkWF(t, st, "wf-main", "主会话")
+
+	const webHead = "已在网页创建，正在等待智能体接入"
+	webBranch, err := st.CreateWebWorkflow(ctx, CreateWebWorkflowInput{Title: "网页建的分支", WorkflowID: "wf-web-h1", Branch: &CreateWebBranchSpec{ParentWorkflowID: "wf-main"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(webBranch.Session.Summary, webHead) {
+		t.Fatalf("网页上建的分支仍说「%s」: %q", webHead, webBranch.Session.Summary)
+	}
+	plain, err := st.CreateWebWorkflow(ctx, CreateWebWorkflowInput{Title: "普通会话", WorkflowID: "wf-web-plain2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(plain.Session.Summary, webHead) {
+		t.Fatalf("普通会话仍说「%s」: %q", webHead, plain.Session.Summary)
+	}
+
+	byAgent, err := st.CreateWebWorkflow(ctx, CreateWebWorkflowInput{Title: "主会话建的分支", WorkflowID: "wf-web-a1",
+		Branch: &CreateWebBranchSpec{ParentWorkflowID: "wf-main", CreatedBy: model.BranchCreatedByAgent("wf-main")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := byAgent.Session.Summary
+	if strings.Contains(s, "已在网页创建") {
+		t.Fatalf("主会话建的分支不该说「已在网页创建」: %q", s)
+	}
+	if !strings.Contains(s, "已由主会话 `wf-main` 创建为分支会话，正在等待分支的智能体接入") {
+		t.Fatalf("应据实写明是主会话建的: %q", s)
+	}
+	// 其余内容不变：工作流编号与启动提示词仍在。
+	for _, want := range []string{"**工作流编号**：`wf-web-a1`", "请接入 RelayMesh 的工作流「主会话建的分支」", "智能体接入之前，您可以先在下方输入框写好第一条指令"} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("占位说明缺少 %q: %q", want, s)
+		}
+	}
+}
+
 func TestBranchBriefs_WaitingMissingAndUnread(t *testing.T) {
 	st := newBranchStore(t)
 	ctx := context.Background()

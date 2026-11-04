@@ -27,6 +27,13 @@ type CreateSessionInput struct {
 	// 交付锚点（可选）：调用方已校验并规整；为空表示本轮没有锚点。
 	GitCommit  string `json:"git_commit,omitempty"`
 	GitSubject string `json:"git_subject,omitempty"`
+
+	// NoticeLevel 只对 CreateNoticeSession 有意义（#275）：key = 要发布成「重点」通知；其余一律按普通处理（库里存空串）。
+	NoticeLevel string `json:"-"`
+	// KeyNoticeLimit / KeyNoticeWindow 是重点通知的限速：同一个工作流在 KeyNoticeWindow 之内最多已有 KeyNoticeLimit 条重点通知时，
+	// 这一条降为普通通知（不报错）。计数与插入在同一个事务里，并发发布不会一起越过上限；0 = 不限。
+	KeyNoticeLimit  int           `json:"-"`
+	KeyNoticeWindow time.Duration `json:"-"`
 }
 
 type SubmitFeedbackInput struct {
@@ -210,9 +217,13 @@ func (s *Store) CreateFeedbackSession(ctx context.Context, input CreateSessionIn
 		globalSettings, _ := s.GetGlobalAppSettingsWithDB(ctx, tx)
 
 		// host_name 优先级链（服务端自主决定，防止 AI 伪装）:
-		// P1: 客户端专属/凭据绑定 > P2: Web UI 全局设置 > P3: 环境变量 > P4: Workflow 继承 > P5: 默认 "hosts"
-		hostName := ""
-		if input.CredentialHostName != "" {
+		// P0: 用户在网页上为这个工作流固定的主机（#299，只有登录用户能设，模型设不了）
+		// > P1: 客户端专属/凭据绑定 > P2: Web UI 全局设置 > P3: 环境变量 > P4: Workflow 继承 > P5: 默认 "hosts"
+		hostName, err := workflowHostOverrideOn(tx, input.WorkflowID)
+		if err != nil {
+			return err
+		}
+		if hostName == "" && input.CredentialHostName != "" {
 			hostName = input.CredentialHostName
 		}
 		if hostName == "" && globalSettings != nil && globalSettings.HostName != "" {
@@ -292,6 +303,8 @@ func (s *Store) CreateFeedbackSession(ctx context.Context, input CreateSessionIn
 		userMsgs := model.StringArray{}
 		imgs := model.SessionImages{}
 		var respondedAt, consumedAt *time.Time
+		var replyHints model.Hints
+		var replyHintsAt *time.Time
 
 		if hasQueued {
 			taken := now // 秒回：智能体此刻创建本轮就同时取走了这些追加
@@ -311,6 +324,8 @@ func (s *Store) CreateFeedbackSession(ctx context.Context, input CreateSessionIn
 			if inbox.Images != nil {
 				imgs = inbox.Images
 			}
+			// 随秒回带走的追加上已经算好的相关线索（#303 D），并进这一轮的回复；没算好的不等（见 inboxMerge）。
+			replyHints, replyHintsAt = inbox.Hints, inbox.HintsAt
 		}
 
 		session = model.FeedbackSession{
@@ -337,6 +352,8 @@ func (s *Store) CreateFeedbackSession(ctx context.Context, input CreateSessionIn
 			DeadlineAt:           &deadline,
 			GitCommit:            input.GitCommit,
 			GitSubject:           input.GitSubject,
+			ReplyHints:           replyHints,
+			ReplyHintsAt:         replyHintsAt,
 			CreatedAt:            now,
 			UpdatedAt:            now,
 		}
@@ -418,9 +435,7 @@ func (s *Store) GetLatestWorkflowFeedbackSession(ctx context.Context, workflowID
 }
 
 func (s *Store) GetSessionsByWorkflow(ctx context.Context, workflowID string, limit int) ([]model.FeedbackSession, error) {
-	if limit <= 0 || limit > 50 {
-		limit = 10
-	}
+	limit = clampWorkflowSessionLimit(limit)
 	var sessions []model.FeedbackSession
 	err := s.db.WithContext(ctx).
 		Where("workflow_id = ?", workflowID).
@@ -430,12 +445,98 @@ func (s *Store) GetSessionsByWorkflow(ctx context.Context, workflowID string, li
 	return sessions, err
 }
 
+const (
+	// DefaultSessionsByWorkflow 是调用方没给条数（≤ 0）时，按工作流读会话一次返回的条数。
+	DefaultSessionsByWorkflow = 10
+	// MaxSessionsByWorkflow 是按工作流读会话一次最多返回的条数；调用方要得更多时按这个数截断。
+	MaxSessionsByWorkflow = 200
+)
+
+// clampWorkflowSessionLimit 规整「按工作流读会话」的条数：不给（≤ 0）用默认，过大按上限截断。
+// 旧版把超过 50 的值悄悄改回默认的 10（#303）：get_session_history 要 100 行，实际只拿到 10 行，
+// 而这 10 行里往往大半是进度通知，真正的汇报几乎看不到。
+func clampWorkflowSessionLimit(limit int) int {
+	switch {
+	case limit <= 0:
+		return DefaultSessionsByWorkflow
+	case limit > MaxSessionsByWorkflow:
+		return MaxSessionsByWorkflow
+	default:
+		return limit
+	}
+}
+
+// SessionKindFilter 选择按工作流读会话时包含哪些行。
+type SessionKindFilter string
+
+const (
+	// SessionsAll 汇报轮次与进度通知都要（默认）。
+	SessionsAll SessionKindFilter = ""
+	// SessionsRounds 只要真正的汇报轮次。
+	SessionsRounds SessionKindFilter = "round"
+	// SessionsNotices 只要异步模式下发布的进度通知。
+	SessionsNotices SessionKindFilter = "notice"
+)
+
+// workflowSessionsBefore 是「某个工作流里、比游标会话更早」的查询基底（beforeID 为空 = 整个工作流）。
+// 同一时刻创建的会话按编号定先后，所以游标翻页既不重复也不遗漏；游标必须是这个工作流里的会话。
+func (s *Store) workflowSessionsBefore(ctx context.Context, workflowID, beforeID string, filter SessionKindFilter) (*gorm.DB, error) {
+	q := s.db.WithContext(ctx).Model(&model.FeedbackSession{}).Where("workflow_id = ?", workflowID)
+	switch filter {
+	case SessionsRounds:
+		q = q.Where(notNoticeSQL)
+	case SessionsNotices:
+		q = q.Where("NOT (" + notNoticeSQL + ")")
+	}
+	if beforeID == "" {
+		return q, nil
+	}
+	var cur model.FeedbackSession
+	if err := s.db.WithContext(ctx).Select("id", "workflow_id", "created_at").Where("id = ?", beforeID).First(&cur).Error; err != nil {
+		if err == gorm.ErrRecordNotFound {
+			return nil, NewInvalidInputError(fmt.Sprintf("before %q 不是已有的会话编号（用上一页返回的 next_before）", beforeID))
+		}
+		return nil, err
+	}
+	if cur.WorkflowID != workflowID {
+		return nil, NewInvalidInputError(fmt.Sprintf("before %q 不属于工作流 %q（游标只能在同一个工作流里翻页）", beforeID, workflowID))
+	}
+	return q.Where("(created_at < ? OR (created_at = ? AND id < ?))", cur.CreatedAt, cur.CreatedAt, cur.ID), nil
+}
+
+// ListWorkflowSessionsBefore 按「创建时间新→旧」读一个工作流的会话，可用游标翻页：
+// beforeID 非空时只给比它更早的；filter 选汇报轮次 / 进度通知 / 都要。条数的规整同 GetSessionsByWorkflow（≤ 0 默认 10，上限 200）。
+// get_session_history 用它按字符预算分批往回翻（#303）。
+func (s *Store) ListWorkflowSessionsBefore(ctx context.Context, workflowID, beforeID string, limit int, filter SessionKindFilter) ([]model.FeedbackSession, error) {
+	q, err := s.workflowSessionsBefore(ctx, workflowID, beforeID, filter)
+	if err != nil {
+		return nil, err
+	}
+	var sessions []model.FeedbackSession
+	err = q.Order("created_at DESC, id DESC").Limit(clampWorkflowSessionLimit(limit)).Find(&sessions).Error
+	return sessions, err
+}
+
+// CountWorkflowSessionsBefore 数一个工作流里比游标更早的会话：rounds 是真正的汇报轮次，notices 是进度通知。
+// beforeID 为空 = 整个工作流。get_session_history 据此告诉智能体「还有多少没列出来」。
+func (s *Store) CountWorkflowSessionsBefore(ctx context.Context, workflowID, beforeID string) (rounds, notices int64, err error) {
+	q, err := s.workflowSessionsBefore(ctx, workflowID, beforeID, SessionsAll)
+	if err != nil {
+		return 0, 0, err
+	}
+	if err := q.Session(&gorm.Session{}).Where(notNoticeSQL).Count(&rounds).Error; err != nil {
+		return 0, 0, err
+	}
+	if err := q.Session(&gorm.Session{}).Where("NOT (" + notNoticeSQL + ")").Count(&notices).Error; err != nil {
+		return 0, 0, err
+	}
+	return rounds, notices, nil
+}
+
 // GetFeedbackRoundsByWorkflow 与 GetSessionsByWorkflow 相同，但不含 notice 进度气泡：
 // 检查点的「之后又多了几轮」「之后的用户反馈」按真正的汇报—回复轮次数，进度通知再多也不该让检查点显得过期。
 func (s *Store) GetFeedbackRoundsByWorkflow(ctx context.Context, workflowID string, limit int) ([]model.FeedbackSession, error) {
-	if limit <= 0 || limit > 50 {
-		limit = 10
-	}
+	limit = clampWorkflowSessionLimit(limit)
 	var sessions []model.FeedbackSession
 	err := s.db.WithContext(ctx).
 		Where("workflow_id = ? AND "+notNoticeSQL, workflowID).
@@ -491,9 +592,15 @@ func (s *Store) CreateNoticeSession(ctx context.Context, input CreateSessionInpu
 			title = customTitle.Value
 		}
 
-		// host_name 的优先级与汇报一致：凭据绑定 > 全局设置 > 环境变量 > 工作流继承 > 默认。
+		// host_name 的优先级与汇报一致：网页上为这个工作流固定的主机（#299）> 凭据绑定 > 全局设置 > 环境变量 > 工作流继承 > 默认。
 		globalSettings, _ := s.GetGlobalAppSettingsWithDB(ctx, tx)
-		hostName := input.CredentialHostName
+		hostName, err := workflowHostOverrideOn(tx, workflowID)
+		if err != nil {
+			return err
+		}
+		if hostName == "" {
+			hostName = input.CredentialHostName
+		}
 		if hostName == "" && globalSettings != nil {
 			hostName = globalSettings.HostName
 		}
@@ -520,10 +627,29 @@ func (s *Store) CreateNoticeSession(ctx context.Context, input CreateSessionInpu
 			hostName = "hosts"
 		}
 
+		// 重点级（#275）：只认 key；超过限速就降为普通（NoticeLevel 留空，调用方对比请求与结果就知道降级了）。
+		level := ""
+		if input.NoticeLevel == model.FeedbackNoticeLevelKey {
+			level = model.FeedbackNoticeLevelKey
+			if input.KeyNoticeLimit > 0 && input.KeyNoticeWindow > 0 {
+				var recent int64
+				if err := tx.Model(&model.FeedbackSession{}).
+					Where("workflow_id = ? AND kind = ? AND notice_level = ? AND created_at >= ?",
+						workflowID, model.FeedbackKindNotice, model.FeedbackNoticeLevelKey, now.Add(-input.KeyNoticeWindow)).
+					Count(&recent).Error; err != nil {
+					return err
+				}
+				if int(recent) >= input.KeyNoticeLimit {
+					level = ""
+				}
+			}
+		}
+
 		session = model.FeedbackSession{
 			ID:               sessionID,
 			WorkflowID:       workflowID,
 			Kind:             model.FeedbackKindNotice,
+			NoticeLevel:      level,
 			CredentialID:     credIDPtr,
 			HostName:         hostName,
 			ProjectDirectory: projDir,
@@ -678,6 +804,7 @@ func (s *Store) RevokeSessionFeedback(ctx context.Context, sessionID string) (*R
 		session.ResponseText = ""
 		session.UserMessages = model.StringArray{}
 		session.Images = model.SessionImages{}
+		session.ReplyHints, session.ReplyHintsAt = nil, nil // 回复没了，挂在它上面的相关线索（#303 D）也跟着清掉
 		session.UpdatedAt = time.Now()
 
 		return tx.Save(&session).Error
@@ -1076,6 +1203,23 @@ func (s *Store) KeepaliveFeedbackSession(ctx context.Context, sessionID string, 
 	return &session, nil
 }
 
+// RefundKeepaliveFeedbackSession 退掉一次 KeepaliveFeedbackSession 的记账（空等次数 -1、累计时长 -extendSec，都不会低于 0）。
+// Hub 退出时的「排空」把一轮挂起的等待提前叫醒（#307）：用户没有来得及发言，这一轮不该算一次空等，
+// 否则每次热更新都会白白用掉一次收尾宽限（默认共 24 轮）。只对还在等待中（pending）的会话生效，其余情况什么都不做；
+// 用单条 UPDATE 带算术表达式，不读出整行再写回，不会盖掉别处刚写入的内容（比如用户恰好提交的回复）。
+func (s *Store) RefundKeepaliveFeedbackSession(ctx context.Context, sessionID string, extendSec int) error {
+	if extendSec <= 0 {
+		extendSec = 300 // 与 KeepaliveFeedbackSession 的缺省一致
+	}
+	return s.db.WithContext(ctx).Model(&model.FeedbackSession{}).
+		Where("id = ? AND status = ?", sessionID, "pending").
+		Updates(map[string]any{
+			"no_feedback_checks": gorm.Expr("MAX(no_feedback_checks - 1, 0)"),
+			"timeout_seconds":    gorm.Expr("MAX(timeout_seconds - ?, 0)", extendSec),
+			"updated_at":         time.Now(),
+		}).Error
+}
+
 func (s *Store) ArchiveFeedbackSession(ctx context.Context, idOrWorkflow string) (*model.FeedbackSession, error) {
 	var session model.FeedbackSession
 	err := s.WithTx(ctx, func(tx *gorm.DB) error {
@@ -1435,6 +1579,7 @@ func (s *Store) DeleteFeedbackSession(ctx context.Context, sessionID string) (*m
 			if remainingCount == 0 {
 				// 若已全部清空，清理该工作流的元数据
 				_ = tx.Where("key = ?", "wf_custom_title:"+session.WorkflowID).Delete(&model.SystemSetting{}).Error
+				_ = tx.Where("key = ?", WorkflowHostOverridePrefix+session.WorkflowID).Delete(&model.SystemSetting{}).Error
 				_ = tx.Where("workflow_id = ?", session.WorkflowID).Delete(&model.WorkflowPhaseState{}).Error
 				_ = tx.Where("workflow_id = ?", session.WorkflowID).Delete(&model.WorkflowCheckpoint{}).Error
 				_ = tx.Where("workflow_id = ?", session.WorkflowID).Delete(&model.WorkflowNote{}).Error

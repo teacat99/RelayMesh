@@ -192,6 +192,22 @@ func (h *APIHandler) ListWorkItems(c *gin.Context) {
 			return
 		}
 		resp["board_key"] = boardKey
+		// board_why：任务钉在了与「目录现在该落的板」不同的板上、或分支沿用主会话的板（#284，带 from = 主会话的工作流编号、from_title = 它的标题）时才带
+		// （任务页据此提示，原因见 store.BoardWhy）；平常的工作流不带，响应与以前一致。它只是个提示，读不出来不拖垮清单。
+		if why, err := h.store.BoardWhyOf(ctx, f.WorkflowID); err == nil && (why.Diverges() || why.Code == store.BoardWhyInherited) {
+			bw := gin.H{
+				"code": why.Code, "text": why.Text("这个工作流"), "pinned": why.Pinned,
+				"board_key": why.Key, "dir_board_key": why.DirKey,
+			}
+			if why.From != "" {
+				bw["from"] = why.From
+				// from_title：主会话的标题，任务页那一行「任务板沿用主会话「X」」用它（页面不一定装载过分支的数据）。
+				if t := h.store.WorkflowTitleOf(ctx, why.From); t != "" {
+					bw["from_title"] = t
+				}
+			}
+			resp["board_why"] = bw
+		}
 		list, err := h.store.ListWorkModules(ctx, f.WorkflowID)
 		if err != nil {
 			respondWorkError(c, err)

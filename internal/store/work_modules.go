@@ -84,6 +84,20 @@ type moduleForest struct {
 	byID  map[uint]*moduleNode
 	// pendingOrder 记录规划调用里各组同级「按计划给出的顺序」，reorder=true 时在末尾统一重排。
 	pendingOrder []orderGroup
+	// appendOnlyFrom 非空 = 这次规划只能追加（#284）：别的工作流建的节点只读——不能改名、移除、改说明；值是调用方的工作流编号
+	// （它自己建的节点照常能改）。规则见 guardPlanNode。
+	appendOnlyFrom string
+}
+
+// guardPlanNode 在只能追加的规划里拦下对「别的工作流建的节点」的改动：改名、移除、改说明。
+// 沿用主会话任务板的分支用它（见 ApplyWorkPlanAppendOnly）：主会话的规划树它只能读、可以往里追加自己的新节点；
+// 同名节点会被直接沿用（不算改动），所以重复提交同一份计划仍然是幂等的。其他情形（appendOnlyFrom 为空）恒放行。
+func (f *moduleForest) guardPlanNode(existing *moduleNode, label, what string) error {
+	if f.appendOnlyFrom == "" || existing == nil || existing.m.WorkflowID == f.appendOnlyFrom {
+		return nil
+	}
+	return NewForbiddenError(fmt.Sprintf("「%s」是%s建的规划节点：你所在的分支沿用主会话的任务板（关系结束后任务仍留在这张板上的也一样），对已有的规划节点只读，"+
+		"只能追加新的节点，不能%s；要改请让它的创建者改（把这一项从计划里去掉重试，同名节点会被直接沿用）", label, workWho(existing.m.WorkflowID), what))
 }
 
 // orderGroup 是一组同级节点按计划给出的顺序。
@@ -750,6 +764,9 @@ func (f *moduleForest) applyPlanNode(tx *gorm.DB, workflowID string, parent *mod
 			res.Unchanged++
 			return nil, nil
 		}
+		if err := f.guardPlanNode(existing, label, "移除"); err != nil {
+			return nil, err
+		}
 		for _, cpn := range pn.Features {
 			if _, err := f.applyPlanNode(tx, workflowID, existing, cpn, res); err != nil {
 				return nil, err
@@ -796,6 +813,9 @@ func (f *moduleForest) applyPlanNode(tx *gorm.DB, workflowID string, parent *mod
 		}
 		switch {
 		case existing != nil && existing.m.Name != newName:
+			if err := f.guardPlanNode(existing, label, "改名"); err != nil {
+				return nil, err
+			}
 			if err := f.renameCheck(existing, newName); err != nil {
 				return nil, err
 			}
@@ -825,6 +845,9 @@ func (f *moduleForest) applyPlanNode(tx *gorm.DB, workflowID string, parent *mod
 		created, touched = true, true
 	}
 	if pn.Description != nil && !created && desc != node.m.Description {
+		if err := f.guardPlanNode(node, label, "改说明"); err != nil {
+			return nil, err
+		}
 		if err := tx.Model(&model.WorkModule{}).Where("id = ?", node.m.ID).Update("description", desc).Error; err != nil {
 			return nil, err
 		}
@@ -861,6 +884,14 @@ func (f *moduleForest) applyPlanNode(tx *gorm.DB, workflowID string, parent *mod
 //   - reorder=true 时，计划里列出的同级节点按给定顺序排到前面（没列出的保持原有相对顺序，跟在后面）；
 //   - 整个调用在一个事务里：任何一个节点不合法，整份计划都不生效。
 func (s *Store) ApplyWorkPlan(ctx context.Context, workflowID string, plan []WorkPlanNode, reorder bool) (*WorkPlanResult, error) {
+	return s.ApplyWorkPlanAs(ctx, workflowID, plan, reorder, false)
+}
+
+// ApplyWorkPlanAs 是 ApplyWorkPlan 的完整形态：appendOnly 为真时这次规划只能追加（#284）——
+// 别的工作流建的节点只读（改名、移除、改说明都被拒绝，同名节点直接沿用），也不能 reorder（同级顺序是整棵树共有的）；
+// 自己建的节点照常能改。MCP 层对「沿用主会话任务板的分支」传 true：它能往主会话的规划树里追加自己的模块 / 功能，但不能动已有的。
+// 人在网页上改规划树走的是节点级的增删改接口，不经这里。
+func (s *Store) ApplyWorkPlanAs(ctx context.Context, workflowID string, plan []WorkPlanNode, reorder, appendOnly bool) (*WorkPlanResult, error) {
 	workflowID = strings.TrimSpace(workflowID)
 	if workflowID == "" {
 		return nil, NewInvalidInputError("workflow_id 不能为空")
@@ -870,6 +901,10 @@ func (s *Store) ApplyWorkPlan(ctx context.Context, workflowID string, plan []Wor
 	}
 	if len(plan) == 0 {
 		return nil, NewInvalidInputError("modules 不能为空：至少给出一个模块，例如 [{name:\"终端\",features:[{name:\"历史日志\"}]}]")
+	}
+	if appendOnly && reorder {
+		return nil, NewForbiddenError("你所在的分支沿用主会话的任务板（关系结束后任务仍留在这张板上的也一样），规划树的同级顺序是整棵树共有的，分支不能调整（reorder）；" +
+			"去掉 reorder 重试，新追加的节点会排在同级末尾")
 	}
 	res := &WorkPlanResult{}
 	err := s.WithTx(ctx, func(tx *gorm.DB) error {
@@ -881,6 +916,9 @@ func (s *Store) ApplyWorkPlan(ctx context.Context, workflowID string, plan []Wor
 		f, err := loadModuleForest(tx, boardKey)
 		if err != nil {
 			return err
+		}
+		if appendOnly {
+			f.appendOnlyFrom = workflowID
 		}
 		var mentionedTops []*moduleNode
 		for _, pn := range plan {

@@ -77,6 +77,7 @@ import { isTouchPrimaryInput, moveCaretToEnd } from '../../utils/textareaCaret'
 import { VoiceRecorderStreamer } from '../../utils/voiceStream'
 import { usePreviewStore } from '../../stores/preview'
 import { showPhaseSlider } from '../../lib/asyncMode'
+import { setToastAnchor } from '../../lib/toastAnchor'
 import { toast, toastDestructive } from '@/components/ui/sonner'
 
 const props = withDefaults(defineProps<{
@@ -171,14 +172,15 @@ function loadSavedDockHeight() {
       lastEmittedHeight = inputDockHeight.value
     }
   } catch (_) {}
-  document.documentElement.style.setProperty('--input-dock-height', `${inputDockHeight.value}px`)
+  // 提示条要贴在输入栏上方，需要知道它的高度：写在提示条自己身上，不再写到 <html>（整页重算样式，见 lib/toastAnchor.ts，#296）
+  setToastAnchor({ dockHeight: inputDockHeight.value })
 }
 
 function saveDockHeight(h: number) {
   try {
     localStorage.setItem(DOCK_HEIGHT_STORAGE_KEY, String(h))
-    document.documentElement.style.setProperty('--input-dock-height', `${h}px`)
   } catch (_) {}
+  setToastAnchor({ dockHeight: h })
 }
 
 function startResizeDrag(e: PointerEvent) {
@@ -197,8 +199,8 @@ function startResizeDrag(e: PointerEvent) {
   window.addEventListener('pointermove', handleResizePointerMove)
   window.addEventListener('pointerup', handleResizePointerUp)
   window.addEventListener('pointercancel', handleResizePointerUp)
-  document.body.style.userSelect = 'none'
-  document.body.style.cursor = 'row-resize'
+  // 拖动期间全页光标是 row-resize、不选中文字：由模板里的透明遮罩（dock-drag-shield）承担，不再往 <body> 上写
+  // user-select / cursor——cursor 是继承属性，body 是整页的祖先，写一次整页重算一遍样式，松手再来一遍（#296）。
 }
 
 function handleResizePointerMove(e: PointerEvent) {
@@ -227,11 +229,13 @@ function handleResizePointerUp(e: PointerEvent) {
     } catch (_) {}
   }
 
+  detachResizeDragListeners()
+}
+
+function detachResizeDragListeners() {
   window.removeEventListener('pointermove', handleResizePointerMove)
   window.removeEventListener('pointerup', handleResizePointerUp)
   window.removeEventListener('pointercancel', handleResizePointerUp)
-  document.body.style.userSelect = ''
-  document.body.style.cursor = ''
 }
 
 function resetInputHeight() {
@@ -1686,7 +1690,7 @@ function handleWindowResize() {
   if (target === inputDockHeight.value) return
   inputDockHeight.value = target
   lastEmittedHeight = target
-  document.documentElement.style.setProperty('--input-dock-height', `${target}px`)
+  setToastAnchor({ dockHeight: target })
 }
 
 onMounted(() => {
@@ -1715,6 +1719,8 @@ onUnmounted(() => {
   stopVoiceRecognition()
   unsubscribeDraftImageCloud?.()
   unsubscribeDraftImageCloud = null
+  // 拖动到一半组件被卸载（切走会话页）：别让窗口上的拖动监听留下来
+  detachResizeDragListeners()
   window.removeEventListener('paste', handlePaste)
   window.removeEventListener('resize', handleWindowResize)
   document.removeEventListener('visibilitychange', handleDraftVisibilityChange)
@@ -1747,8 +1753,8 @@ onUnmounted(() => {
     const entry = entries[0]
     if (entry) {
       const h = entry.contentRect.height
-      // 真实 DOM 高度 + 8px 安全间距
-      document.documentElement.style.setProperty('--input-dock-floating-offset', `${Math.ceil(h + 8)}px`)
+      // 真实 DOM 高度 + 8px 安全间距（只写在提示条自己身上，见 lib/toastAnchor.ts，#296）
+      setToastAnchor({ floatingOffset: Math.ceil(h + 8) })
     }
   })
 
@@ -1854,19 +1860,33 @@ onUnmounted(() => {
 <template>
   <!-- Full-Width Bottom-Flush Feedback Submission Dock (支持顶部横线拖拽与双击重置高度) -->
   <!-- data-session-id / data-session-status：输入区此刻绑定的会话（模式看它：待答复 → 回复；否则追加）。e2e 与只读实测直接读它，不靠占位文字去猜 -->
+  <!-- 输入栏高度不做过渡动画（#296）：过渡期间每一帧都要重排整列（会话列表是 flex-1 的兄弟），夹高 / 复位时与别的样式失效叠在一起；
+       手机输入法逐帧缩视口时尤其明显。要的是「立刻到位」，不是「滑过去」。 -->
   <div
     data-testid="feedback-dock"
     :data-session-id="activeSession?.session_id ?? ''"
     :data-session-status="activeSession?.status ?? ''"
     class="relative w-full bg-background/95 backdrop-blur-xs px-3 sm:px-6 pt-3 shrink-0 z-30 flex flex-col justify-between"
     :class="isDraggingResize
-      ? 'select-none transition-none border-t-2 border-primary/80 shadow-[0_-4px_20px_rgba(0,0,0,0.15)] dark:shadow-[0_-4px_25px_rgba(0,0,0,0.4)]'
-      : 'border-t border-border/70 transition-[height] duration-150'"
+      ? 'select-none border-t-2 border-primary/80 shadow-[0_-4px_20px_rgba(0,0,0,0.15)] dark:shadow-[0_-4px_25px_rgba(0,0,0,0.4)]'
+      : 'border-t border-border/70'"
     :style="{
       height: `${inputDockHeight}px`,
       paddingBottom: 'calc(0.75rem + env(safe-area-inset-bottom, 0px))'
     }"
   >
+    <!-- 拖动调高期间的透明遮罩（#296）：承担「全页光标是 row-resize」与「拖动时不选中文字」。
+         以前这两件事靠往 <body> 上写 user-select / cursor，cursor 是继承属性、body 是整页的祖先，写一次整页（生产约 3 万个元素）重算一遍样式，松手再来一遍；
+         现在只在拖动期间插入这一个元素。Teleport 到 body：输入栏自带 backdrop-filter，会成为 fixed 子元素的包含块，遮罩留在这里就盖不满全屏。
+         指针事件仍由手柄上的 setPointerCapture 与窗口监听接管，遮罩不参与逻辑。 -->
+    <Teleport to="body">
+      <div
+        v-if="isDraggingResize"
+        data-testid="dock-drag-shield"
+        aria-hidden="true"
+        class="fixed inset-0 z-[100] cursor-row-resize select-none touch-none"
+      ></div>
+    </Teleport>
     <!-- Top Border Drag Handle Bar (仅在居中手柄区域响应拖拽与 hover，24px 触控热区 + 4px 居中指示条，双击重置) -->
     <div
       class="absolute top-0 left-0 right-0 h-6 -translate-y-1/2 flex items-center justify-center z-50 pointer-events-none select-none"

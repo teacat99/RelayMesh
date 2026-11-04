@@ -98,6 +98,9 @@ func cmdRun(ctx context.Context, args []string, env Env) int {
 		// 管理员在 Web 上点「一键升级」时的本机升级能力（同样只有装成服务运行的 Agent 才有；是否真的允许由主机所有者的
 		// 本地开关 `web-upgrade on` 决定，默认关闭）
 		opts.SelfUpgrade = selfUpgrader(env, c, cfg)
+		// 管理员 / 模型经 Hub 唤醒本机 Cursor 客户端的能力（#295）：握手里声明 off，只有所有者在本机执行过 `gui-wake enable`
+		// （写下同意文件）才会变成 on；每次请求 Agent 仍重读同意文件。临时身份没有这个能力。
+		opts.GuiWake = &agent.GuiWakeOptions{DataDir: cfg.dataDir}
 	}
 	a, err := agent.New(opts)
 	if err != nil {

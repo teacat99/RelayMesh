@@ -162,6 +162,36 @@ describe('mergeSessionPatch', () => {
     mergeSessionPatch(base, sess('a', T2))
     assert.equal(base.last_keepalive_at, T1)
   })
+
+  // 相关线索（#303 D）：写线索不改会话的 updated_at，所以「只多了线索」的载荷与本地副本的 updated_at 相同。
+  // 它必须被当成新数据收下（不是「更旧」），撤回之后载荷里没有线索就要把本地的旧线索清掉。
+  describe('相关线索（reply_hints）', () => {
+    const hint = { kind: 'doc', ref: 'design/login.md', title: '登录页设计', score: 0.83 }
+
+    it('只多了线索、updated_at 相同的载荷不算过期，补丁之后本地副本带上线索', () => {
+      const local = sess('a', T2, { status: 'completed', response_text: '回复' })
+      const incoming = sess('a', T2, { status: 'completed', response_text: '回复', reply_hints: [hint], reply_hints_at: T2 })
+      assert.equal(isStaleIncoming(local, incoming), false)
+      const merged = mergeSessionPatch(local, incoming)
+      assert.deepEqual(merged.reply_hints, [hint])
+      assert.equal(merged.reply_hints_at, T2)
+      assert.equal(isSameSessionData(local, merged), false, '线索变了就是数据变了，下游要刷新')
+    })
+
+    it('撤回之后的载荷没有线索字段：本地副本上的旧线索被清掉', () => {
+      const local = sess('a', T1, { reply_hints: [hint], reply_hints_at: T1 })
+      const merged = mergeSessionPatch(local, sess('a', T2, { status: 'pending' }))
+      assert.equal('reply_hints' in merged, false)
+      assert.equal('reply_hints_at' in merged, false)
+    })
+
+    it('载荷带着新线索时以载荷为准（整组替换，不与旧线索拼接）', () => {
+      const other = { kind: 'task', ref: '#274', title: '修复首屏闪烁', score: 0.7 }
+      const merged = mergeSessionPatch(sess('a', T1, { reply_hints: [hint], reply_hints_at: T1 }), sess('a', T2, { reply_hints: [other], reply_hints_at: T2 }))
+      assert.deepEqual(merged.reply_hints, [other])
+      assert.equal(merged.reply_hints_at, T2)
+    })
+  })
 })
 
 describe('isSameSessionData', () => {

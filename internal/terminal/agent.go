@@ -109,6 +109,9 @@ type agentConn struct {
 	fileWaits   map[uint32]*fileWaiter // 在途的文件请求
 	nextFileReq uint32
 
+	guiWaits   map[uint32]*guiWaiter // 在途的 GUI 唤醒请求（#295）
+	nextGuiReq uint32
+
 	sshWaits       map[string]chan sshWaitResult // 在途的网关一次性操作（ssh_op）
 	sshExecPending int                           // 其中 exec 代理的数量（sshWaits 里其余的是管理类操作）
 	credSynced     bool                          // 本连接的网关凭据是否已与 Hub 对账过（守护进程就绪后做一次）
@@ -399,6 +402,10 @@ func (a *agentConn) handleFrame(typ websocket.MessageType, data []byte) {
 	case termproto.TFileRes:
 		if m, ok := decodeJSON[termproto.FileRes](data); ok {
 			a.onFileRes(m.Sanitized())
+		}
+	case termproto.TGuiRes:
+		if m, ok := decodeJSON[termproto.GuiRes](data); ok {
+			a.onGuiRes(m.Sanitized())
 		}
 	case termproto.TSSHResult:
 		if m, ok := decodeJSON[termproto.SSHResult](data); ok {

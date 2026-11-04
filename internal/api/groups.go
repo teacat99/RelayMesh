@@ -65,9 +65,37 @@ func (h *APIHandler) touchGroup(groupID string) {
 	}
 }
 
-// ListGroups GET /api/v1/groups?archived=1
+// ListGroups GET /api/v1/groups?archived=1[&project_id=<项目编号>]
+//
+// project_id（#291，项目页的「群聊」页签）：只要「有成员属于这个项目」的群，每个群多带 project_members；
+// 项目不存在返回 404，编号不合法返回 400。不带时与以前一字不差。
 func (h *APIHandler) ListGroups(c *gin.Context) {
-	list, err := h.chatService().GroupSummaries(c.Request.Context(), c.Query("archived") == "1")
+	ctx := c.Request.Context()
+	archived := c.Query("archived") == "1"
+	if raw := strings.TrimSpace(c.Query("project_id")); raw != "" {
+		n, err := strconv.ParseUint(raw, 10, 32)
+		if err != nil || n == 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "无效的 project_id"})
+			return
+		}
+		if _, err := h.store.GetProject(ctx, uint(n)); err != nil {
+			respondDocError(c, err)
+			return
+		}
+		wfs, err := h.store.ProjectWorkflowIDs(ctx, uint(n))
+		if err != nil {
+			respondDocError(c, err)
+			return
+		}
+		list, err := h.chatService().ProjectGroupSummaries(ctx, wfs, archived)
+		if err != nil {
+			writeGroupAPIError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"groups": list})
+		return
+	}
+	list, err := h.chatService().GroupSummaries(ctx, archived)
 	if err != nil {
 		writeGroupAPIError(c, err)
 		return

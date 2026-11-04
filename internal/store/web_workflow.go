@@ -225,18 +225,62 @@ func WebWorkflowStartPrompt(title, workflowID, projectDir string) string {
 
 // webWorkflowSummary 是占位会话里那条 AI 气泡（Markdown）：说明现状，并把启动提示词原样放进代码块，
 // 这样用户关掉弹窗之后，随时能在这个会话的第一条消息里再找到它。绑定了项目目录时多一行说明（智能体必须在这个目录接入）。
-func webWorkflowSummary(title, workflowID, projectDir, prompt string) string {
+// creatorWorkflow 非空 = 这个分支是该主会话的 Agent 经 branch(create) 建的：开头据实写「由主会话创建」，
+// 不再说成「已在网页创建」（用户并没有在网页上点过创建，读到的人会以为是自己建的）；空串 = 用户在网页上建的。
+func webWorkflowSummary(title, workflowID, projectDir, prompt, creatorWorkflow string) string {
 	dirLine := ""
 	if projectDir != "" {
 		dirLine = fmt.Sprintf("**项目目录**：`%s`（已绑定：智能体第一次汇报必须带这个目录，换目录会被拒绝）\n\n", projectDir)
 	}
-	return fmt.Sprintf("「%s」已在网页创建，正在等待智能体接入。\n\n"+
+	head := fmt.Sprintf("「%s」已在网页创建，正在等待智能体接入。", title)
+	if creatorWorkflow != "" {
+		head = fmt.Sprintf("「%s」已由主会话 `%s` 创建为分支会话，正在等待分支的智能体接入。", title, creatorWorkflow)
+	}
+	return fmt.Sprintf("%s\n\n"+
 		"**工作流编号**：`%s`\n\n"+
 		"%s"+
 		"把下面这段**启动提示词**发给要使用的智能体（整段复制即可）；它第一次调用 RelayMesh 时带上这个工作流编号，就会接进这个会话：\n\n"+
 		"```text\n%s\n```\n\n"+
 		"智能体接入之前，您可以先在下方输入框写好第一条指令，它接入后会在收件箱里读到。",
-		title, workflowID, dirLine, prompt)
+		head, workflowID, dirLine, prompt)
+}
+
+// checkAgentBranchDirTx 校验主会话的 Agent 给分支指定的项目目录：这个目录没有登记给任何（未归档的）项目（分支落独立板），
+// 或登记的项目都是主会话所在的那个，才放行；只要有一个别的项目登记了它就拒绝——目录决定板，落进别的项目就等于让这个分支读写那个项目的任务（越权）。
+//
+// 这里按「路径」判断、不看主机：分支的智能体真正汇报时带的主机不一定等于占位会话用的主机，
+// 只按占位会话的主机去匹配，换一台主机汇报就能绕过这道检查。代价是同一个路径在别的主机上登记给了别的项目也会被拒绝（宁紧勿松）。
+// 网页上用户自己建的分支不受这条限制（用户本来就能管所有项目）。
+func checkAgentBranchDirTx(ctx context.Context, tx *gorm.DB, creator, dir string) error {
+	var rows []model.ProjectDir
+	if err := tx.WithContext(ctx).Where("project_directory = ?", normalizeProjectDir(dir)).Order("id ASC").Find(&rows).Error; err != nil {
+		return err
+	}
+	if len(rows) == 0 {
+		return nil
+	}
+	mainKey, err := boardKeyOn(ctx, tx, creator)
+	if err != nil {
+		return err
+	}
+	seen := map[uint]bool{}
+	for _, r := range rows {
+		if seen[r.ProjectID] {
+			continue
+		}
+		seen[r.ProjectID] = true
+		var p model.Project
+		if err := tx.WithContext(ctx).Where("archived_at IS NULL").First(&p, r.ProjectID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				continue // 已归档的项目：不参与板的解析
+			}
+			return err
+		}
+		if mainKey != ProjectBoardKey(p.ID) {
+			return NewForbiddenError(fmt.Sprintf("branch_directory %q 登记在项目「%s」名下，而你不在这个项目的任务板上：Agent 不能把分支建到别的项目的目录里（要这样做请用户在网页里新建分支）", dir, p.Slug))
+		}
+	}
+	return nil
 }
 
 // CreateWebWorkflowInput 是网页新建会话的入参。
@@ -321,7 +365,28 @@ func (s *Store) CreateWebWorkflow(ctx context.Context, input CreateWebWorkflowIn
 			}
 			in.Expose = &p
 		}
+		// 主会话的 Agent 自己建分支只能收窄开放范围（不能比「协作」预设更宽）；放宽只有用户能在网页上做（#264 I-3）。
+		if _, byAgent := model.BranchCreatorOfAgent(createdBy); byAgent {
+			ceiling, _ := model.BranchExposePreset(model.ExposePresetCollab)
+			want := ceiling
+			if in.Expose != nil {
+				if err := in.Expose.Validate(); err != nil {
+					return nil, NewInvalidInputError(err.Error())
+				}
+				want = *in.Expose
+			}
+			if over := want.ExceedsCeiling(ceiling); len(over) > 0 {
+				return nil, NewForbiddenError("Agent 建分支时只能收窄开放范围、不能比「协作」预设更宽：" + strings.Join(over, "；") + "。要放宽请用户在网页的分支面板里改")
+			}
+		}
 		branchIn = &in
+	}
+	// 谁建的：主会话的 Agent 经 branch(create) 建的，占位会话的开头要据实说明（见 webWorkflowSummary）。
+	creatorWorkflow := ""
+	if branchIn != nil {
+		if wf, ok := model.BranchCreatorOfAgent(branchIn.CreatedBy); ok {
+			creatorWorkflow = wf
+		}
 	}
 
 	sessionID := WebPlaceholderSessionPrefix + uuid.New().String()[:8]
@@ -351,6 +416,12 @@ func (s *Store) CreateWebWorkflow(ctx context.Context, input CreateWebWorkflowIn
 		if hostName == "" {
 			hostName = "hosts"
 		}
+		// 主会话的 Agent 自己建分支时，目录不能落在别的项目里：否则分支会进到那个项目的任务板，看到别人的任务（#271）。
+		if creatorWorkflow != "" && projectDir != "" {
+			if err := checkAgentBranchDirTx(ctx, tx, creatorWorkflow, projectDir); err != nil {
+				return err
+			}
+		}
 
 		session = model.FeedbackSession{
 			ID:               sessionID,
@@ -359,7 +430,7 @@ func (s *Store) CreateWebWorkflow(ctx context.Context, input CreateWebWorkflowIn
 			HostName:         hostName,
 			ProjectDirectory: projectDir,
 			Title:            title,
-			Summary:          webWorkflowSummary(title, workflowID, projectDir, prompt),
+			Summary:          webWorkflowSummary(title, workflowID, projectDir, prompt, creatorWorkflow),
 			Status:           "completed",
 			UserMessages:     model.StringArray{},
 			Images:           model.SessionImages{},
@@ -374,6 +445,13 @@ func (s *Store) CreateWebWorkflow(ctx context.Context, input CreateWebWorkflowIn
 		// 用户起的名字固定下来：智能体以后汇报里带的 title 不会覆盖它（与重命名同一机制）。
 		if err := tx.Save(&model.SystemSetting{Key: "wf_custom_title:" + workflowID, Value: title, UpdatedAt: now}).Error; err != nil {
 			return err
+		}
+		// 用户明确填了主机的，同时固定为这个工作流的主机覆盖（#299）：之后每一轮汇报都沿用它，不会被凭据绑定 / 全局设置盖回去。
+		// 只有用户自己填的才算；留空时的全局默认、服务环境变量与主会话 Agent 建分支时带的主机（EnvHostName）只是兜底，不写覆盖。
+		if userHost != "" {
+			if err := tx.Save(&model.SystemSetting{Key: WorkflowHostOverridePrefix + workflowID, Value: userHost, UpdatedAt: now}).Error; err != nil {
+				return err
+			}
 		}
 		if branchIn == nil {
 			return nil

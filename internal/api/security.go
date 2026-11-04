@@ -118,13 +118,19 @@ var sensitiveQueryKeys = map[string]struct{}{
 	"password":     {},
 }
 
+// API 约定里 ?q= 是用户在搜索框 / 筛选框里敲的原文（全文检索、语义检索、项目文档、任务、会话消息……）。
+// 人们常常是为了「这个令牌 / 口令用在哪」才去搜，会把密钥本身粘进搜索框，所以 /api/ 下的 q 和凭据一样不能原样进访问日志。
+const apiPathPrefix = "/api/"
+
 // RedactRequestURI 把访问日志里的凭据脱敏：
 //   - 查询参数 token / ticket / access_token / key / api_key / password 的值
+//   - /api/ 下的查询参数 q：用户敲的搜索原文
 //   - MCP 路径中内嵌的令牌：/mcp/token/<令牌>、/mcp/<令牌> 与能力 URL /mcp/c/<令牌>
 //   - 文件拉取票据：/files/dl/<票据>
 //   - Agent 安装源的窗口票据：/i/<票据>/<文件名>
 func RedactRequestURI(uri string) string {
 	path, rawQuery, hasQuery := strings.Cut(uri, "?")
+	isAPI := strings.HasPrefix(path, apiPathPrefix)
 
 	if strings.HasPrefix(path, "/mcp/") {
 		rest := strings.Trim(strings.TrimPrefix(path, "/mcp/"), "/")
@@ -167,7 +173,8 @@ func RedactRequestURI(uri string) string {
 		if err != nil {
 			decoded = key
 		}
-		if _, sensitive := sensitiveQueryKeys[strings.ToLower(decoded)]; sensitive {
+		lowered := strings.ToLower(decoded)
+		if _, sensitive := sensitiveQueryKeys[lowered]; sensitive || (isAPI && lowered == "q") {
 			parts[i] = key + "=***"
 		}
 	}

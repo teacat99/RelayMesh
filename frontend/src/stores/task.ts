@@ -11,6 +11,8 @@ export const useTaskStore = defineStore('task', () => {
   const feedbacks = ref<Feedback[]>([])
   const activeTab = ref<'dashboard' | 'conversation'>('dashboard')
   const loading = ref(false)
+  /** 任务清单是否**成功**完整取到过（#318）：侧栏手动顺序的升级快照要会话与任务都取全了才能做；取数失败不算。 */
+  const tasksLoaded = ref(false)
 
   let fetchTasksSeq = 0
   let refreshTimer: any = null
@@ -47,6 +49,8 @@ export const useTaskStore = defineStore('task', () => {
       )
       if (all === null) return
       tasks.value = all
+      // updates_only 只取有更新的子集，不是完整清单
+      if (!updatesOnly) tasksLoaded.value = true
     } catch (err) {
       console.error('Failed to list tasks', err)
     } finally {
@@ -115,6 +119,7 @@ export const useTaskStore = defineStore('task', () => {
     feedbacks,
     activeTab,
     loading,
+    tasksLoaded,
     debouncedRefresh,
     onConnected,
     fetchTasks,

@@ -295,7 +295,8 @@ describe('预览视图阶段 E-d1：统一消息卡骨架的具名扩展（Previ
   })
 
   it('有成员色相：色调取成员色（--card-hue 内联变量），否则按类型取色调；颜色只来自词汇表', () => {
-    assert.match(srcCode, /hued\.value \? CARD_HUE_TONE_CLASS : CARD_TONE_CLASS\[meta\.value\.tone\]/)
+    // 成员色优先于一切；没有成员色时取调用方覆盖的色调（#275），再没有就按类型
+    assert.match(srcCode, /hued\.value \? CARD_HUE_TONE_CLASS : CARD_TONE_CLASS\[props\.tone \?\? meta\.value\.tone\]/)
     assert.match(srcCode, /'--card-hue': String\(props\.hue\)/)
     assert.match(srcCode, /:style="hueStyle"/)
     assert.match(read('lib/messageCard.ts'), /CARD_HUE_TONE_CLASS = '\[--card-tone:hsl\(var\(--card-hue\)_55%_36%\)\] dark:\[--card-tone:hsl\(var\(--card-hue\)_70%_68%\)\]'/)
@@ -343,7 +344,8 @@ describe('群聊输入框（GroupComposer）：只留群聊需要的', () => {
     const dock = read('components/feedback/FeedbackInputDock.vue')
     // 基准：会话页输入区的底面 / 留白 / 分隔线 / 快捷键提示（它们变了，这里要跟着改，这条测试就是提醒）
     assert.ok(dock.includes('bg-background/95 backdrop-blur-xs px-3 sm:px-6'), '会话页输入区的底面与留白变了：群聊输入框要跟着对齐')
-    assert.ok(dock.includes("'border-t border-border/70 transition-[height] duration-150'"), '会话页输入区的分隔线变了')
+    // 分隔线（border-t border-border/70）；#296 去掉了 150 ms 的高度过渡（transition-[height] duration-150），这里只认分隔线本身
+    assert.ok(dock.includes("'border-t border-border/70'"), '会话页输入区的分隔线变了')
     assert.ok(dock.includes('hidden lg:inline text-muted-foreground/80 text-[11px]">按 <kbd class="px-1.5 py-0.5 rounded-xs bg-muted border border-border font-mono text-[10px]">'), '会话页输入区的快捷键提示变了')
     assert.ok(dock.includes('h-7 px-3 sm:px-3.5 text-xs rounded-sm gap-1'), '会话页输入区的发送按钮变了')
 

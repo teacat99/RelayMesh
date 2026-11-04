@@ -51,9 +51,9 @@ export function docLocation(t: DocTarget, projectId?: number): RouteLocationRaw 
   return { name: 'docs', params: { workflowId: t.workflowId, docRef: t.path }, hash }
 }
 
-/** 项目的知识库页（项目页默认页签）。 */
+/** 项目的知识库页。知识库不是项目页的默认页签了（#291 起默认落在「会话」），所以地址里要明确写 ?tab=kb。 */
 export function projectKbLocation(projectId: number): RouteLocationRaw {
-  return { name: 'projects', params: { projectId: String(projectId) } }
+  return { name: 'projects', params: { projectId: String(projectId) }, query: { tab: 'kb' } }
 }
 
 /** 老文档页本身（不指定文档）：给还没归入项目的工作流留的入口，会话页头「项目」在没有项目时落到这里。 */

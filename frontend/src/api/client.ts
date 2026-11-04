@@ -192,6 +192,15 @@ export const sessionsApi = {
     return res.data
   },
 
+  /**
+   * 确认「已收到」一条重点级进度通知（#275）。幂等：重复确认 changed = false、时间不变；只对重点通知有效（其余 400 not_key_notice）。
+   * 返回的会话带 acked_at 与整个工作流此刻待确认的条数（unacked_key_notices）。确认只是网页侧的记录，智能体不会收到任何通知。
+   */
+  async ack(id: string): Promise<{ status: string; changed: boolean; session: FeedbackSession }> {
+    const res = await api.post(`/sessions/${encodeURIComponent(id)}/ack`)
+    return res.data
+  },
+
   async rename(id: string, title: string): Promise<{ status: string; session: FeedbackSession }> {
     const res = await api.post(`/sessions/${encodeURIComponent(id)}/rename`, { title })
     return res.data
@@ -403,6 +412,46 @@ export const settingsApi = {
   }
 }
 
+// 网页诊断上报（#290，诊断设施：用户复测稳定后决定保留，与 lib/pageDiag.ts、DiagBadge.vue 同去留）
+export interface DiagConfig {
+  /** 浏览器自报崩溃（Reporting API，匿名只写入口）：开关、已收条数、最近一条的时间。 */
+  browser_reports: { enabled: boolean; count: number; keep: number; endpoint: string; last_at?: string }
+  /** 页面自己交来的上报（crash-suspect / manual / record）。 */
+  page_reports: { count: number; keep: number; last_at?: string }
+}
+
+export interface DiagReportRow {
+  id: number
+  created_at: string
+  kind: string
+  flags: string[]
+  user_agent: string
+  payload: Record<string, unknown>
+}
+
+export const diagApi = {
+  async reportPage(body: { kind: 'crash-suspect' | 'manual' | 'record'; flags: string[]; payload: unknown }): Promise<{ status: string; id: number }> {
+    const res = await api.post('/diag/page-reports', body)
+    return res.data
+  },
+  /** 最近的上报，最新在前；不写 kind = 页面自己交来的与浏览器自报的混在一起。 */
+  async listReports(params: { limit?: number; kind?: string } = {}): Promise<{ items: DiagReportRow[]; keep: number; browser_keep: number }> {
+    const res = await api.get('/diag/page-reports', { params })
+    const data = res.data as { items?: DiagReportRow[]; keep?: number; browser_keep?: number }
+    return { items: Array.isArray(data?.items) ? data.items : [], keep: data?.keep ?? 0, browser_keep: data?.browser_keep ?? 0 }
+  },
+  /** 服务端状态：浏览器自报崩溃的开关与已收条数。 */
+  async getConfig(): Promise<DiagConfig> {
+    const res = await api.get('/diag/config')
+    return res.data
+  },
+  /** 开关「接收浏览器自报崩溃」（关掉后首页不再带上报地址，入口也不再入库）。 */
+  async setBrowserReports(enabled: boolean): Promise<DiagConfig> {
+    const res = await api.put('/diag/config', { browser_reports_enabled: enabled })
+    return res.data
+  }
+}
+
 export interface UserNorm {
   name: string
   summary: string
@@ -462,10 +511,19 @@ export interface MCPPermissions {
    * 调用方还必须是所在项目的管理 Agent（项目页「任务管理」里勾选）。授予它与授予终端权限一样要再次验证密码。
    */
   launcher?: boolean
+  /**
+   * 项目归档导出（#272）：project_archive 工具——给智能体 / 脚本做整项目的定时备份（先登记一次导出，再用一次性下载地址取走压缩包）。
+   * 缺省关闭，需人在权限页显式授予，并同时在 archive_projects 里指定允许导出的项目；授予它要再次验证密码。
+   * 环境变量令牌、stdio、开放模式与能力 URL 凭据永远不带它。
+   */
+  archive?: boolean
 }
 
-/** 令牌档位，由权限推导：relaymesh 只有治理工具 / execmesh 只有终端工具 / hybrid 两类都有 / none 什么都没有。 */
-export type CredentialTier = 'relaymesh' | 'execmesh' | 'hybrid' | 'none'
+/**
+ * 令牌档位，由权限推导：relaymesh 只有治理工具 / execmesh 只有终端工具 / hybrid 两类都有 /
+ * archive 只有项目归档导出（给定时备份脚本用）/ none 什么都没有。
+ */
+export type CredentialTier = 'relaymesh' | 'execmesh' | 'hybrid' | 'archive' | 'none'
 
 /** 令牌的执行模式上限：空串跟随主机设置，只能比主机更严。 */
 export type TerminalModeCap = '' | 'auto' | 'approve' | 'readonly'
@@ -486,9 +544,23 @@ export interface TerminalLimits {
   allow_whole_fs?: boolean
 }
 
+/** OAuth 授权创建的凭据所带的来源信息（#286）：哪个连接器、何时授权、刷新令牌何时到期。 */
+export interface OAuthCredentialInfo {
+  grant_id: number
+  client_name: string
+  /** 「同一个应用」的不透明分组键（#294）：凭据列表据此把同一个应用的多条授权归到一起；旧后端没有。 */
+  client_key?: string
+  scopes: string[]
+  granted_at: string
+  /** 刷新令牌的闲置到期 / 绝对到期；为空表示不限。到期后连接器需要重新授权。 */
+  refresh_expires_at: string | null
+  absolute_expires_at: string | null
+}
+
 export interface MCPCredential {
   id: number
   name: string
+  /** OAuth 授权创建的凭据没有可显示的令牌（连接器持有的是它自己的访问令牌），此时为空串。 */
   token: string
   host_name: string
   is_active: boolean
@@ -506,6 +578,8 @@ export interface MCPCredential {
   terminal_limits?: TerminalLimits
   expires_at?: string | null
   allowed_cidrs?: string[]
+  /** 允许这把令牌导出的项目编号（带「项目归档导出」权限的令牌必须非空；其它令牌为空）。 */
+  archive_projects?: number[]
   last_used_at?: string | null
   last_used_ip?: string
   /**
@@ -513,6 +587,11 @@ export interface MCPCredential {
    * 只能是 ExecMesh 档、必须逐台授权主机；创建后不可改成普通凭据，反之亦然。
    */
   capability?: boolean
+  /**
+   * OAuth 授权创建的凭据（#286）：带授权来源；没有令牌可看 / 可复制 / 可重新生成，权限与启停在这里改、连接器下一次调用就生效，
+   * 「删除」的含义是撤销授权。普通令牌为 null / 缺省。
+   */
+  oauth?: OAuthCredentialInfo | null
 }
 
 /** 创建 / 更新凭据时可提交的字段（令牌本身由服务端生成，不可提交）。 */
@@ -527,6 +606,8 @@ export interface CredentialInput {
   terminal_limits?: TerminalLimits
   expires_at?: string | null
   allowed_cidrs?: string[]
+  /** 允许导出的项目编号；开启「项目归档导出」时必须非空，关闭时传空数组即可清掉。 */
+  archive_projects?: number[]
   /** 仅创建时有效：创建能力 URL 凭据。更新时服务端会忽略该字段。 */
   capability?: boolean
 }
@@ -535,7 +616,7 @@ export interface CredentialPreview {
   tier: CredentialTier
   tools: { name: string; summary: string }[]
   /** 该令牌 initialize 时收到的指引版本。 */
-  instructions: 'governance' | 'terminal' | 'governance+terminal' | 'none'
+  instructions: 'governance' | 'terminal' | 'governance+terminal' | 'archive' | 'none'
   /** 混合令牌调用终端执行时必须带 workflow_id 与 description。 */
   terminal_requires_workflow: boolean
   /** 是否使用 ExecMesh 兼容命名（此时 tools 里是 ExecMesh 的工具名）。 */
@@ -566,7 +647,7 @@ export const credentialsApi = {
     const res = await api.post('/credentials', {
       ...data,
       // 新令牌默认是 RelayMesh 档：全部治理工具、不含终端；终端权限必须由调用方显式传入。
-      permissions: { feedback: true, sessions: true, system_info: true, skills: true, configure: true, execute: true, terminal: false, terminal_files: false, terminal_compat: false, launcher: false, ...(data.permissions || {}) }
+      permissions: { feedback: true, sessions: true, system_info: true, skills: true, configure: true, execute: true, terminal: false, terminal_files: false, terminal_compat: false, launcher: false, archive: false, ...(data.permissions || {}) }
     })
     return res.data
   },
@@ -582,7 +663,8 @@ export const credentialsApi = {
     return res.data
   },
 
-  async remove(id: number): Promise<{ status: string }> {
+  /** 删除凭据；对 OAuth 授权创建的凭据，含义是撤销授权（响应里带 revoked_grant）。 */
+  async remove(id: number): Promise<{ status: string; revoked_grant?: number }> {
     const res = await api.delete(`/credentials/${id}`)
     return res.data
   },
@@ -788,12 +870,21 @@ export const authApi = {
 export interface OAuthGrantRow {
   id: number
   client_name: string
+  /** 「同一个应用」的不透明分组键（#294）；旧后端没有。 */
+  client_key?: string
+  /** 下面的主机 / 模式上限 / 权限都是这条授权对应凭据「现在」的值（在「MCP 与安全」的凭据列表里改），不是批准时的快照。 */
   terminal_hosts?: string[]
   terminal_mode_cap?: string
   revoked: boolean
   last_used_at?: string | null
   last_used_ip?: string
   created_at: string
+  /** 这条授权对应的凭据编号（#286）：权限以它为准，在凭据管理里逐项修改。旧后端没有。 */
+  credential_id?: number
+  is_active?: boolean
+  /** 连接器已经用授权码换过令牌、且没有被撤销（半成品授权为 false）。 */
+  live?: boolean
+  permissions?: MCPPermissions | null
 }
 
 export interface OAuthPolicy {
@@ -859,12 +950,50 @@ export interface OAuthEffective {
   dcr?: OAuthDcrStatus
 }
 
+/**
+ * 授权页上「你之前授权过这个应用」的一条（#294）：同一个应用（client_id）名下还没撤销的旧授权，
+ * 设置是它对应凭据「现在」的值（不是批准时的快照）。
+ */
+export interface OAuthPreviousGrant {
+  grant_id: number
+  credential_id: number
+  created_at: string
+  last_used_at: string | null
+  /** 连接器已经用授权码换过令牌；false 是批准了却没来取令牌的半成品授权（设置只是批准页的默认值）。 */
+  live: boolean
+  is_active: boolean
+  terminal_hosts: string[]
+  terminal_mode_cap: string
+  permissions: MCPPermissions
+  expires_at: string | null
+  has_limits: boolean
+  allowed_cidr_count: number
+  /** 这条旧授权现在开着「允许整个文件系统」：它不会被沿用（开启它要重新验证密码）。 */
+  whole_fs: boolean
+}
+
 export const oauthApi = {
   async getRequest(id: string) {
     const res = await api.get(`/oauth/requests/${encodeURIComponent(id)}`)
-    return res.data as { request: { client_name: string; redirect_host: string; scopes: string[]; warn_untrusted: boolean; warn_loopback: boolean } }
+    return res.data as {
+      request: { client_name: string; redirect_host: string; scopes: string[]; warn_untrusted: boolean; warn_loopback: boolean }
+      /** 旧后端没有这个字段。 */
+      previous?: OAuthPreviousGrant[]
+    }
   },
-  async decision(id: string, body: { approve: boolean; nonce: string; terminal_hosts?: string[]; terminal_mode_cap?: string }) {
+  async decision(
+    id: string,
+    body: {
+      approve: boolean
+      nonce: string
+      terminal_hosts?: string[]
+      terminal_mode_cap?: string
+      /** 沿用哪一条旧授权的设置（#294）；有它时不要再发 terminal_hosts / terminal_mode_cap（沿用的就是旧的）。 */
+      inherit_from?: number
+      /** 新授权发出令牌之后要撤销的旧授权（#294）。 */
+      supersede?: number[]
+    }
+  ) {
     const res = await api.post(`/oauth/requests/${encodeURIComponent(id)}/decision`, body)
     return res.data as { redirect_url: string }
   },

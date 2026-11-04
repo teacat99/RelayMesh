@@ -110,6 +110,9 @@ var (
 func (s sysOps) systemScope() (serviceScope, bool) {
 	switch s.goos {
 	case "linux":
+		if s.onProcdHost() {
+			return procdSystemScope(), true
+		}
 		return serviceScope{
 			binDir:         "/usr/local/bin",
 			unitPath:       "/etc/systemd/system/" + systemdUnitName,
@@ -131,6 +134,15 @@ func (s sysOps) systemScope() (serviceScope, bool) {
 func (s sysOps) scopeFor(wantUser bool) (serviceScope, error) {
 	switch s.goos {
 	case "linux":
+		if s.onProcdHost() {
+			if wantUser {
+				return serviceScope{}, errProcdNoUser
+			}
+			if s.euid != 0 {
+				return serviceScope{}, errNeedRoot
+			}
+			return procdSystemScope(), nil
+		}
 		if s.euid == 0 && !wantUser {
 			sc, _ := s.systemScope()
 			return sc, nil
@@ -185,6 +197,8 @@ type installResult struct {
 	UnitPath    string
 	User        bool
 	Commands    []string
+	// DataDir 是 Agent 使用的数据目录（身份文件在这里）。
+	DataDir string
 
 	// WithHolder 表示装了独立的会话守护进程服务（会话能挺过 Agent 的升级 / 重启 / 崩溃）。
 	WithHolder     bool
@@ -208,18 +222,20 @@ type svcCmd struct {
 // unitBackup 记录一份服务配置文件安装前的状态，任何一步失败都据此回滚，不留下半成品。
 type unitBackup struct {
 	path  string // 未加 root 前缀的绝对路径
+	perm  os.FileMode
 	prev  []byte
 	had   bool
 	wrote bool
 }
 
-func newUnitBackup(s sysOps, path string) unitBackup {
+// newUnitBackup 的 perm 是写入（以及还原）时用的文件权限：systemd / launchd 的配置是普通文件，procd 的 init 脚本必须可执行。
+func newUnitBackup(s sysOps, path string, perm os.FileMode) unitBackup {
 	prev, err := os.ReadFile(s.p(path))
-	return unitBackup{path: path, prev: prev, had: err == nil}
+	return unitBackup{path: path, perm: perm, prev: prev, had: err == nil}
 }
 
 func (b *unitBackup) write(s sysOps, content string) error {
-	if err := writeFileAtomic(s.p(b.path), []byte(content), 0o644); err != nil {
+	if err := writeFileAtomic(s.p(b.path), []byte(content), b.perm); err != nil {
 		return err
 	}
 	b.wrote = true
@@ -230,7 +246,7 @@ func (b *unitBackup) write(s sysOps, content string) error {
 func (b unitBackup) restore(s sysOps) error {
 	switch {
 	case b.had && b.wrote:
-		return writeFileAtomic(s.p(b.path), b.prev, 0o644)
+		return writeFileAtomic(s.p(b.path), b.prev, b.perm)
 	case !b.had && b.wrote:
 		_ = os.Remove(s.p(b.path))
 	}
@@ -253,22 +269,27 @@ func doInstall(env Env, c common, cfg resolved, s sysOps) (installResult, error)
 	if err != nil {
 		return res, err
 	}
-	res.User, res.UnitPath = scope.user, scope.unitPath
+	mgr := s.manager()
+	if mgr == nil {
+		return res, errNoSystem
+	}
+	res.User, res.UnitPath, res.DataDir = scope.user, scope.unitPath, cfg.dataDir
+
+	agentB := newUnitBackup(s, scope.unitPath, mgr.fileMode())
+	holderB := newUnitBackup(s, scope.holderUnitPath, mgr.fileMode())
 	withHolder := cfg.holderMode != agent.HolderEmbedded
+	if strings.TrimSpace(c.holderMode) == "" && !mgr.defaultsToHolder() {
+		// 没有显式指定、而且这个平台默认不带守护进程（路由器）：已经装过守护进程的沿用它，没装过的就不装。
+		withHolder = holderB.had
+	}
 	res.WithHolder = withHolder
 	if withHolder {
 		res.HolderUnitPath = scope.holderUnitPath
 	}
 
-	if s.goos == "linux" && !scope.user {
-		if _, err := os.Stat(s.p("/run/systemd/system")); err != nil {
-			return res, errors.New("未检测到正在运行的 systemd。容器 / 未启用 systemd 的 WSL 里请改用前台运行（参数与安装时相同）：" +
-				cmdLine(env.Prog+" run …") + "\n或自行用 supervisor / nohup 托管")
-		}
+	if err := mgr.preflight(env, s, scope, cfg); err != nil {
+		return res, err
 	}
-
-	agentB := newUnitBackup(s, scope.unitPath)
-	holderB := newUnitBackup(s, scope.holderUnitPath)
 	if !withHolder && holderB.had {
 		return res, errors.New("这台机器上已经安装了会话守护进程服务；改成内嵌模式会让它里面的会话失去托管。" +
 			"请先卸载（会结束守护进程里的会话和模型正在运行的命令）：" + cmdLine(env.Prog+" uninstall") + "\n然后再重新安装；或者保持默认的守护进程模式")
@@ -291,23 +312,7 @@ func doInstall(env Env, c common, cfg resolved, s sysOps) (installResult, error)
 	holderArgv := append([]string{res.BinPath}, env.ServiceArgs...)
 	holderArgv = append(holderArgv, c.holderServiceArgs()...)
 
-	var agentContent, holderContent string
-	switch s.goos {
-	case "linux":
-		if withHolder {
-			agentContent, err = renderSystemdAgentUnit(agentArgv, scope.user)
-			if err == nil {
-				holderContent, err = renderSystemdHolderUnit(holderArgv, scope.user)
-			}
-		} else {
-			agentContent, err = renderSystemdUnit(agentArgv, scope.user)
-		}
-	case "darwin":
-		agentContent, err = renderLaunchdPlist(agentArgv, scope.logPath)
-		if err == nil && withHolder {
-			holderContent, err = renderLaunchdHolderPlist(holderArgv, scope.holderLogPath)
-		}
-	}
+	agentContent, holderContent, err := mgr.render(agentArgv, holderArgv, scope, withHolder)
 	if err != nil {
 		return res, err
 	}
@@ -334,45 +339,8 @@ func doInstall(env Env, c common, cfg resolved, s sysOps) (installResult, error)
 			"已写入的新配置会在它下次启动时使用；想让新配置立刻生效时，在合适的时机" + iv.restartAction(env, res.BinPath, ""))
 	}
 
-	var cmds []svcCmd
-	switch s.goos {
-	case "linux":
-		base := []string{"systemctl"}
-		if scope.user {
-			base = append(base, "--user")
-		}
-		sc := func(tag string, args ...string) svcCmd {
-			return svcCmd{argv: append(append([]string(nil), base...), args...), tag: tag}
-		}
-		cmds = append(cmds, sc("reload", "daemon-reload"))
-		if withHolder {
-			cmds = append(cmds, sc("holder-enable", "enable", systemdHolderUnitName))
-			// start 对已在运行的守护进程是空操作——升级不会动它，会话因此得以保留。
-			cmds = append(cmds, sc("holder-start", "start", systemdHolderUnitName))
-		}
-		cmds = append(cmds, sc("agent-enable", "enable", systemdUnitName), sc("agent-restart", "restart", systemdUnitName))
-	case "darwin":
-		domain, target := launchdDomainTarget(s, scope, launchdLabel)
-		if withHolder {
-			_, holderTarget := launchdDomainTarget(s, scope, launchdHolderLabel)
-			// 已经载入的守护进程保持不动：bootout / kickstart -k 都会结束它的会话。
-			if _, err := s.run("launchctl", "print", holderTarget); err != nil {
-				cmds = append(cmds,
-					svcCmd{argv: []string{"launchctl", "bootstrap", domain, scope.holderUnitPath}, tag: "holder-bootstrap"},
-					svcCmd{argv: []string{"launchctl", "enable", holderTarget}, tag: "holder-enable"},
-					svcCmd{argv: []string{"launchctl", "kickstart", holderTarget}, tag: "holder-start"},
-				)
-			}
-		}
-		cmds = append(cmds,
-			svcCmd{argv: []string{"launchctl", "bootout", target}, tag: "agent-bootout", ignoreErr: true}, // 未加载时会报错，属正常
-			svcCmd{argv: []string{"launchctl", "bootstrap", domain, scope.unitPath}, tag: "agent-bootstrap"},
-			svcCmd{argv: []string{"launchctl", "enable", target}, tag: "agent-enable"},
-			svcCmd{argv: []string{"launchctl", "kickstart", "-k", target}, tag: "agent-restart"},
-		)
-	}
 	var done []string
-	for _, cmd := range cmds {
+	for _, cmd := range mgr.installCmds(s, scope, withHolder) {
 		res.Commands = append(res.Commands, strings.Join(cmd.argv, " "))
 		out, err := s.run(cmd.argv[0], cmd.argv[1:]...)
 		if err == nil {
@@ -382,7 +350,7 @@ func doInstall(env Env, c common, cfg resolved, s sysOps) (installResult, error)
 		if cmd.ignoreErr {
 			continue
 		}
-		note := rollbackInstall(s, scope, agentB, holderB, done)
+		note := rollbackInstall(s, scope, agentB, holderB, withHolder, done)
 		msg := fmt.Sprintf("下面这条命令执行失败：%s\n失败原因: %v\n%s", cmdLine(strings.Join(cmd.argv, " ")), err, strings.TrimSpace(out))
 		if hint := serviceFailureHint(env.Prog, s.goos, scope.user, out); hint != "" {
 			msg += "\n\n" + hint
@@ -394,27 +362,10 @@ func doInstall(env Env, c common, cfg resolved, s sysOps) (installResult, error)
 	return res, nil
 }
 
-// launchdDomainTarget 返回 launchctl 的域与服务目标（系统级 system，用户级 gui/<uid>）。
-func launchdDomainTarget(s sysOps, scope serviceScope, label string) (domain, target string) {
-	domain = "system"
-	if scope.user {
-		domain = fmt.Sprintf("gui/%d", s.euid)
-	}
-	return domain, domain + "/" + label
-}
-
 // rollbackInstall 在服务管理命令失败后撤销本次对单元文件的改动，并尽力让服务管理器回到安装前的状态，
 // 避免「安装失败却留下一份指向不可用配置的单元」。done 是已经成功执行的步骤标记。返回一句给管理员看的说明。
 // 已复制到位的可执行文件不回滚：它无害，而且重试安装时可以直接复用。
-func rollbackInstall(s sysOps, scope serviceScope, agentB, holderB unitBackup, done []string) string {
-	has := func(tag string) bool {
-		for _, d := range done {
-			if d == tag {
-				return true
-			}
-		}
-		return false
-	}
+func rollbackInstall(s sysOps, scope serviceScope, agentB, holderB unitBackup, withHolder bool, done []string) string {
 	note := "本次安装未生效，已撤销写入的服务配置（可执行文件已保留，可直接重试）。"
 	if agentB.had {
 		note = "本次安装未生效，已恢复安装前的服务配置（服务本身可能需要手动重启）。"
@@ -425,31 +376,8 @@ func rollbackInstall(s sysOps, scope serviceScope, agentB, holderB unitBackup, d
 	if err := holderB.restore(s); err != nil {
 		return fmt.Sprintf("本次安装未生效，但无法恢复原有的守护进程服务配置 %s：%v", scope.holderUnitPath, err)
 	}
-	switch s.goos {
-	case "linux":
-		if len(done) > 0 { // 第一条命令就失败说明服务管理器根本没联上，没有需要撤销的载入
-			base := []string{}
-			if scope.user {
-				base = append(base, "--user")
-			}
-			// 本次新装的守护进程（此前没有）已经被启动：它里面不可能有用户的会话，停用并清理。
-			if has("holder-start") && !holderB.had {
-				_, _ = s.run("systemctl", append(append([]string(nil), base...), "disable", "--now", systemdHolderUnitName)...)
-			}
-			_, _ = s.run("systemctl", append(append([]string(nil), base...), "daemon-reload")...)
-		}
-	case "darwin":
-		domain, target := launchdDomainTarget(s, scope, launchdLabel)
-		_, holderTarget := launchdDomainTarget(s, scope, launchdHolderLabel)
-		if has("holder-bootstrap") && !holderB.had {
-			_, _ = s.run("launchctl", "bootout", holderTarget)
-		}
-		if has("agent-bootstrap") { // bootstrap 已成功：先卸掉刚载入的新任务
-			_, _ = s.run("launchctl", "bootout", target)
-		}
-		if agentB.had { // 旧任务在 bootout 时已被卸载，重新载入以恢复原有服务
-			_, _ = s.run("launchctl", "bootstrap", domain, scope.unitPath)
-		}
+	if mgr := s.manager(); mgr != nil {
+		mgr.rollback(s, scope, rollbackInfo{agentHad: agentB.had, holderHad: holderB.had, withHolder: withHolder, done: done})
 	}
 	return note
 }
@@ -602,32 +530,11 @@ func doUninstallCore(env Env, c common, purge bool, cfg resolved, s sysOps) (uni
 	agentFound, holderFound := exists(scope.unitPath), exists(scope.holderUnitPath)
 	res.Found = agentFound || holderFound
 
-	var cmds [][]string
-	switch s.goos {
-	case "linux":
-		base := []string{"systemctl"}
-		if scope.user {
-			base = append(base, "--user")
-		}
-		if agentFound {
-			cmds = append(cmds, append(append([]string(nil), base...), "disable", "--now", systemdUnitName))
-		}
-		if holderFound {
-			cmds = append(cmds, append(append([]string(nil), base...), "disable", "--now", systemdHolderUnitName))
-		}
-	case "darwin":
-		domain := "system"
-		if scope.user {
-			domain = fmt.Sprintf("gui/%d", s.euid)
-		}
-		if agentFound {
-			cmds = append(cmds, []string{"launchctl", "bootout", domain + "/" + launchdLabel})
-		}
-		if holderFound {
-			cmds = append(cmds, []string{"launchctl", "bootout", domain + "/" + launchdHolderLabel})
-		}
+	mgr := s.manager()
+	if mgr == nil {
+		return res, errNoSystem
 	}
-	for _, argv := range cmds {
+	for _, argv := range mgr.uninstallCmds(s, scope, agentFound, holderFound) {
 		res.Commands = append(res.Commands, strings.Join(argv, " "))
 		// 服务可能本来就没在运行：停止失败不应阻止清理文件。
 		_, _ = s.run(argv[0], argv[1:]...)
@@ -645,14 +552,11 @@ func doUninstallCore(env Env, c common, purge bool, cfg resolved, s sysOps) (uni
 		}
 		res.Removed = append(res.Removed, found.path)
 	}
-	if res.Found && s.goos == "linux" {
-		base := []string{"systemctl"}
-		if scope.user {
-			base = append(base, "--user")
+	if res.Found {
+		for _, argv := range mgr.afterUninstallCmds(scope) {
+			res.Commands = append(res.Commands, strings.Join(argv, " "))
+			_, _ = s.run(argv[0], argv[1:]...)
 		}
-		argv := append(base, "daemon-reload")
-		res.Commands = append(res.Commands, strings.Join(argv, " "))
-		_, _ = s.run(argv[0], argv[1:]...)
 	}
 
 	bin := filepath.Join(scope.binDir, installedName(env))
@@ -756,29 +660,9 @@ func cmdInstall(ctx context.Context, args []string, env Env) int {
 		autoFailed = !enableAutoUpgradeAfterInstall(env, s, autoOpts, cfg.dataDir, c.user)
 	}
 	env.printf("\n下一步：在 RelayMesh Web 的「接入主机」里核对上面的机器码，确认后点击「启用」。这台主机之前已经启用过的话（升级、重装都沿用同一个机器码），不需要再启用。\n")
-	switch s.goos {
-	case "linux":
-		if res.User {
-			env.printf("查看日志: journalctl --user -u %s -f", systemdUnitName)
-			if res.WithHolder {
-				env.printf("（守护进程: -u %s）", systemdHolderUnitName)
-			}
-			env.printf("\n")
-			reportLinger(env, res)
-		} else {
-			env.printf("查看日志: journalctl -u %s -f", systemdUnitName)
-			if res.WithHolder {
-				env.printf("（守护进程: -u %s）", systemdHolderUnitName)
-			}
-			env.printf("\n")
-		}
-	case "darwin":
+	if mgr := s.manager(); mgr != nil {
 		scope, _ := s.scopeFor(c.user)
-		env.printf("查看日志: tail -f %s", scope.logPath)
-		if res.WithHolder {
-			env.printf("（守护进程: %s）", scope.holderLogPath)
-		}
-		env.printf("\n")
+		mgr.installFooter(env, res, scope)
 	}
 	if autoFailed {
 		return 1 // 服务已经装好并在运行；只是请求的自动升级没能开启——用非零退出码让脚本与使用者都注意到
@@ -787,10 +671,17 @@ func cmdInstall(ctx context.Context, args []string, env Env) int {
 }
 
 // enableAutoUpgradeAfterInstall 在服务装好之后开启自动升级（同意文件写在服务使用的数据目录里）。
-// 失败不回滚已装好的服务：打印原因与可以直接执行的补救命令，成功返回 true。
+// 失败不回滚已装好的服务：打印原因与可以直接执行的补救命令。返回 false 表示调用方应以非零退出码结束
+// （请求的自动升级没能开启，而且装好之后重试有意义）。
 func enableAutoUpgradeAfterInstall(env Env, s sysOps, opts autoUpgradeOpts, dataDir string, wantUser bool) bool {
 	res, err := doAutoUpgradeWith(s, "enable", opts, dataDir, wantUser)
 	if err != nil {
+		if errors.Is(err, errProcdNoSelf) {
+			// 这是平台的限制，不是临时故障：没有「装好之后重试」这回事，所以只提示，不算安装失败——
+			// Web 生成的安装命令默认就带 --auto-upgrade，OpenWrt 上每次都以非零退出码收场只会让人白白担心服务没装好。
+			env.printf("\n⚠ 服务已经装好并在运行，但没有开启自动升级：%v\n", err)
+			return true
+		}
 		retry := env.Prog + " auto-upgrade enable --mode " + opts.Mode
 		if opts.Window != "" {
 			retry += " --window " + opts.Window
@@ -996,47 +887,15 @@ func reportService(env Env, s sysOps) {
 		if scope.user {
 			label = "用户服务"
 		}
-		state := "未知"
-		switch s.goos {
-		case "linux":
-			args := []string{"is-active", systemdUnitName}
-			if scope.user {
-				args = append([]string{"--user"}, args...)
-			}
-			out, _ := s.run("systemctl", args...)
-			state = describeSystemdState(out)
-		case "darwin":
-			domain := "system"
-			if scope.user {
-				domain = fmt.Sprintf("gui/%d", s.euid)
-			}
-			if _, err := s.run("launchctl", "print", domain+"/"+launchdLabel); err == nil {
-				state = "已加载"
-			} else {
-				state = "未加载"
-			}
+		state, hstate := "未知", "未知"
+		mgr := s.manager()
+		if mgr != nil {
+			state = mgr.state(s, scope, false)
 		}
 		env.printf("  %s : 已安装（%s），状态 %s\n", label, scope.unitPath, state)
 		if _, err := os.Stat(s.p(scope.holderUnitPath)); err == nil {
-			hstate := "未知"
-			switch s.goos {
-			case "linux":
-				args := []string{"is-active", systemdHolderUnitName}
-				if scope.user {
-					args = append([]string{"--user"}, args...)
-				}
-				out, _ := s.run("systemctl", args...)
-				hstate = describeSystemdState(out)
-			case "darwin":
-				domain := "system"
-				if scope.user {
-					domain = fmt.Sprintf("gui/%d", s.euid)
-				}
-				if _, err := s.run("launchctl", "print", domain+"/"+launchdHolderLabel); err == nil {
-					hstate = "已加载"
-				} else {
-					hstate = "未加载"
-				}
+			if mgr != nil {
+				hstate = mgr.state(s, scope, true)
 			}
 			env.printf("  会话守护进程 : 已安装（%s），状态 %s\n", scope.holderUnitPath, hstate)
 		}

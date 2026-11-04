@@ -4,12 +4,16 @@ import { useSettingsStore } from '../../stores/settings'
 import { useAuthStore } from '../../stores/auth'
 import { useCredentialsStore } from '../../stores/credentials'
 import { useSettingsUiStore } from '../../stores/settingsUi'
+import { useProjectStore } from '../../stores/projects'
 import type { MCPCredential, MCPPermissions } from '../../api/client'
 import CredentialPolicyEditor from './CredentialPolicyEditor.vue'
 import {
+  ARCHIVE_OPTIONS,
   GOVERNANCE_OPTIONS,
   LAUNCHER_OPTIONS,
+  PERMISSION_RECONNECT_TEXT,
   TERMINAL_OPTIONS,
+  archiveScopeSummary,
   capabilityUrl,
   defaultPolicyForm,
   fileScopeSummary,
@@ -19,9 +23,28 @@ import {
   modeCapLabel,
   payloadFromForm,
   tierLabel,
+  toolSetChanged,
   validatePolicyForm,
   type PolicyForm
 } from '../../lib/credentialPolicy'
+import {
+  OAUTH_EDIT_NOTICE,
+  credentialUpdatePayload,
+  isOAuthCredential,
+  oauthRenewalText,
+  oauthRevokeConfirmText,
+  oauthRevokedToast,
+  oauthSourceText
+} from '../../lib/oauthCredential'
+import {
+  groupBarText,
+  idleBadgeText,
+  olderBadgeText,
+  planCredentialRows,
+  revokeOlderConfirmText,
+  revokeOlderResultText,
+  type OAuthGroup
+} from '../../lib/oauthGrantGroups'
 import {
   Shield,
   Key,
@@ -49,6 +72,7 @@ import {
   Plus,
   Pencil,
   Trash2,
+  Ban,
   X,
   ToggleLeft,
   ToggleRight,
@@ -67,6 +91,7 @@ const settingsStore = useSettingsStore()
 const authStore = useAuthStore()
 const credStore = useCredentialsStore()
 const settingsUi = useSettingsUiStore()
+const projectStore = useProjectStore()
 const terminalStore = useTerminalStore()
 const router = useRouter()
 
@@ -96,6 +121,8 @@ const isResettingCredentials = ref(false)
 const credIsEditing = ref(false)
 const credEditTarget = ref<number | null>(null)
 const credTargetIsEnv = ref<boolean>(false)
+// 正在编辑的是 OAuth 授权创建的凭据（#286）：没有令牌与主机名、不能开归档导出，「删除」是撤销授权。
+const credTargetIsOAuth = ref<boolean>(false)
 const credForm = ref({
   name: '',
   host_name: '',
@@ -318,14 +345,64 @@ onMounted(() => {
     authStore.checkAuthStatus()
     void terminalStore.loadStatus()
   }
-  credStore.fetchCredentials()
+  void credStore.fetchCredentials().then(credConsumeFocus)
 })
+
+// ─── 同一个应用的多条 OAuth 授权归拢（#294）：较早的授权默认折叠在当前行下面 ───
+const credExpandedGroups = ref<ReadonlySet<string>>(new Set())
+const credListRows = computed(() => planCredentialRows(credStore.credentials, credExpandedGroups.value))
+function credSetGroupExpanded(key: string, expanded: boolean) {
+  const next = new Set(credExpandedGroups.value)
+  if (expanded) next.add(key)
+  else next.delete(key)
+  credExpandedGroups.value = next
+}
+const credGroupBusy = ref('')
+async function credRevokeOlder(group: OAuthGroup) {
+  if (credGroupBusy.value) return
+  if (!confirm(revokeOlderConfirmText(group))) return
+  credGroupBusy.value = group.key
+  try {
+    const { done, failed } = await credStore.removeMany(group.older.map(c => c.id))
+    const text = revokeOlderResultText(group.clientName, done.length, failed.length)
+    if (failed.length === 0) toast.success(text, { duration: 2500 })
+    else toast.error(`${text}（${failed[0].message}）`, { duration: 4000 })
+  } finally {
+    credGroupBusy.value = ''
+  }
+}
+
+// 从「OAuth 授权」页的授权行跳过来：列表（重新）加载出来后滚到那一条并短暂高亮（#286）。
+// 目标凭据已经不在了（授权刚被撤销）就只清掉请求，不滚动。
+const credFlashId = ref<number | null>(null)
+let credFlashTimer: ReturnType<typeof setTimeout> | null = null
+async function credConsumeFocus() {
+  const id = settingsUi.focusCredentialId
+  if (id === null) return
+  settingsUi.clearFocusCredential()
+  const target = credStore.credentials.find(c => c.id === id)
+  if (!target) return
+  // 目标是折叠起来的较早授权（#294）：它在凭据里、却不在渲染的行里——先展开它所在的应用，行才会出现在页面上。
+  const groupKey = target.oauth?.client_key
+  if (groupKey && !credListRows.value.some(r => r.cred.id === id)) credSetGroupExpanded(groupKey, true)
+  await nextTick()
+  document.querySelector(`[data-testid="cred-row-${id}"]`)?.scrollIntoView({ block: 'center', behavior: 'smooth' })
+  credFlashId.value = id
+  if (credFlashTimer) clearTimeout(credFlashTimer)
+  credFlashTimer = setTimeout(() => { credFlashId.value = null }, 2500)
+}
+// 这个页签已经挂着（没有重新挂载）时收到定位请求：重新取一次列表再定位。
+watch(() => settingsUi.focusCredentialId, id => {
+  if (id !== null) void credStore.fetchCredentials().then(credConsumeFocus)
+})
+onBeforeUnmount(() => { if (credFlashTimer) clearTimeout(credFlashTimer) })
 
 // ─── 凭据管理 ───
 
 function credOpenCreate() {
   credEditTarget.value = null
   credTargetIsEnv.value = false
+  credTargetIsOAuth.value = false
   credForm.value = {
     name: '',
     host_name: '',
@@ -343,6 +420,7 @@ function credOpenCreate() {
 function credOpenEdit(cred: MCPCredential) {
   credEditTarget.value = cred.id
   credTargetIsEnv.value = !!cred.is_env
+  credTargetIsOAuth.value = isOAuthCredential(cred)
   credForm.value = {
     name: cred.name,
     host_name: cred.host_name || '',
@@ -361,6 +439,7 @@ function credCloseEditor() {
   credIsEditing.value = false
   credEditTarget.value = null
   credTargetIsEnv.value = false
+  credTargetIsOAuth.value = false
   credFormError.value = ''
   credClearRevealed()
 }
@@ -376,6 +455,8 @@ async function credHandleSave() {
   // 「允许整个文件系统」是高风险授权：这次保存若是把它从无效变成有效，必须刚刚重新输入过密码（服务端强制），
   // 已经解锁并不够——所以这里在发请求之前就强制弹出密码框，不白挨一次 403。
   const before = credEditTarget.value === null ? null : credStore.credentials.find(c => c.id === credEditTarget.value)
+  // 保存前先拷一份权限位：store 之后可能原地更新这个对象，事后再读就看不出变化了
+  const permsBefore = before ? { ...before.permissions } : null
   const wholeFsGrant = grantsWholeFs(before, policy)
   const freshOpts = { force: wholeFsGrant }
   const freshReason = '开启「允许整个文件系统」会让这把令牌读写主机上的任意文件，请重新输入登录密码确认'
@@ -384,17 +465,24 @@ async function credHandleSave() {
     // 授予或放宽终端能力等同于授予远程执行权限：服务端要求再次验证密码时才弹出解锁，不涉及终端的令牌不受影响。
     if (credEditTarget.value !== null) {
       const id = credEditTarget.value
+      // OAuth 凭据不带 host_name（连接器不属于某台机器）；其余与普通凭据一致。
+      const payload = credentialUpdatePayload({ oauth: credTargetIsOAuth.value }, { name, host_name, note, is_active }, policyPayload)
       await terminalStore.freshUnlock(
-        () => credStore.updateCredential(id, { name, host_name, note, is_active, ...policyPayload }),
-        wholeFsGrant ? freshReason : '修改令牌的终端或「运行预设」授权需要再次验证密码',
+        () => credStore.updateCredential(id, payload),
+        wholeFsGrant ? freshReason : '修改令牌的终端、「运行预设」或「项目归档导出」授权需要再次验证密码',
         freshOpts
       )
       credCloseEditor()
-      toast.success('凭据已更新', { duration: 2000 })
+      // 工具有增减时，已连着的客户端不会自动刷新工具列表：当场告诉人要重连（#306）。其它修改只弹短提示。
+      if (toolSetChanged(permsBefore, policyPayload.permissions)) {
+        toast.success(PERMISSION_RECONNECT_TEXT, { duration: 12000 })
+      } else {
+        toast.success('凭据已更新', { duration: 2000 })
+      }
     } else {
       const res = await terminalStore.freshUnlock(
         () => credStore.createCredential({ name: name.trim(), host_name, note, is_active, ...policyPayload }),
-        wholeFsGrant ? freshReason : '创建带终端或「运行预设」权限的令牌需要再次验证密码',
+        wholeFsGrant ? freshReason : '创建带终端、「运行预设」或「项目归档导出」权限的令牌需要再次验证密码',
         freshOpts
       )
       credRevealedToken.value = res.token
@@ -410,20 +498,22 @@ async function credHandleSave() {
   }
 }
 
-async function credHandleDelete(id: number, name: string) {
-  if (!confirm(`确认删除凭据「${name}」？此操作不可撤销。`)) return
+async function credHandleDelete(cred: MCPCredential) {
+  // OAuth 授权创建的凭据：「删除」就是撤销授权，确认文案要把后果说清（令牌立即失效、连接器需要重新授权）。
+  const oauth = isOAuthCredential(cred)
+  if (!confirm(oauth ? oauthRevokeConfirmText(cred) : `确认删除凭据「${cred.name}」？此操作不可撤销。`)) return
   try {
-    await credStore.deleteCredential(id)
-    toast.success(`凭据「${name}」已删除`, { duration: 2000 })
+    await credStore.deleteCredential(cred.id)
+    toast.success(oauth ? oauthRevokedToast(cred) : `凭据「${cred.name}」已删除`, { duration: 2000 })
   } catch (e: any) {
-    toast.error(e?.response?.data?.error || '删除失败', { duration: 3000 })
+    toast.error(e?.response?.data?.error || (oauth ? '撤销失败' : '删除失败'), { duration: 3000 })
   }
 }
 
 async function credHandleToggle(cred: MCPCredential) {
   try {
     // 停用只需登录（刹车）；重新启用一个带终端能力的令牌等同于放开，服务端会要求再次验证密码。
-    await terminalStore.unlockOnDemand(() => credStore.toggleActive(cred.id, !cred.is_active), '启用带终端或「运行预设」权限的令牌需要再次验证密码')
+    await terminalStore.unlockOnDemand(() => credStore.toggleActive(cred.id, !cred.is_active), '启用带终端、「运行预设」或「项目归档导出」权限的令牌需要再次验证密码')
   } catch (e: any) {
     if (e instanceof UnlockCancelled) return
     toast.error(e?.response?.data?.error || '操作失败', { duration: 3000 })
@@ -437,7 +527,7 @@ async function credHandleRegenerate(id: number) {
     : '确认重新生成 Token？旧 Token 将立即失效，使用旧 Token 的 MCP 客户端需要更新配置。'
   if (!confirm(prompt)) return
   try {
-    const res = await terminalStore.unlockOnDemand(() => credStore.regenerateToken(id), '重新生成带终端或「运行预设」权限的令牌需要再次验证密码')
+    const res = await terminalStore.unlockOnDemand(() => credStore.regenerateToken(id), '重新生成带终端、「运行预设」或「项目归档导出」权限的令牌需要再次验证密码')
     credClearRevealed()
     credRevealedToken.value = res.token
     credRevealedUrl.value = res.capabilityPath ? capabilityUrl(window.location.origin, res.capabilityPath) : null
@@ -517,13 +607,29 @@ function credPermSummary(perms: MCPPermissions): string {
   const governance = GOVERNANCE_OPTIONS.filter(p => perms[p.key])
   const terminal = TERMINAL_OPTIONS.filter(p => perms[p.key])
   const launcher = LAUNCHER_OPTIONS.filter(p => perms[p.key])
+  const archive = ARCHIVE_OPTIONS.filter(p => perms[p.key])
   const parts: string[] = []
   if (governance.length === GOVERNANCE_OPTIONS.length) parts.push('全部治理工具')
   else if (governance.length) parts.push(governance.map(p => p.label).join('、'))
   if (terminal.length) parts.push(terminal.map(p => p.label).join('、'))
   if (launcher.length) parts.push(launcher.map(p => p.label).join('、'))
+  if (archive.length) parts.push(archive.map(p => p.label).join('、'))
   return parts.length ? parts.join(' + ') : '无权限'
 }
+
+// 「项目归档导出」令牌的范围摘要：项目名来自项目页同一个 store（没加载出来时退回「项目#编号」）。
+function credArchiveSummary(cred: MCPCredential): string {
+  return archiveScopeSummary(cred, id => projectStore.list.find(p => p.id === id)?.name ?? `项目#${id}`)
+}
+
+// 有令牌带着「项目归档导出」时才去拉项目列表（只为把编号显示成名字），不带的话设置页不多发一个请求。
+watch(
+  () => credStore.credentials.some(c => !!c.permissions.archive),
+  has => {
+    if (has && !projectStore.loaded && !projectStore.loading) void projectStore.loadList()
+  },
+  { immediate: true }
+)
 
 function credExpiryInfo(cred: MCPCredential): { text: string; expired: boolean } | null {
   if (!cred.expires_at) return null
@@ -997,6 +1103,7 @@ function credTerminalSummary(cred: MCPCredential): string {
             <p class="text-[10px] text-muted-foreground font-sans mt-0.5" data-testid="security-to-oauth-note">
               用 ChatGPT / Claude 的「添加自定义连接器」接入、不想手动复制令牌？去
               <button type="button" class="underline underline-offset-2 hover:text-foreground cursor-pointer" data-testid="security-to-oauth" @click="settingsUi.select('oauth')">「OAuth 授权」页</button>。
+              通过 OAuth 授权的连接器也会列在下面（带「OAuth」标记）：它们的权限、主机、有效期、来源限制和启停都在这里改，连接器下一次调用就生效；它们没有令牌可看，「撤销授权」代替删除。
             </p>
           </div>
         </div>
@@ -1055,6 +1162,11 @@ function credTerminalSummary(cred: MCPCredential): string {
             <span>此凭据来自环境变量 RELAYMESH_MCP_TOKEN。可在此自定义名称、主机名、权限及启停状态；Token 自身受环境只读保护。</span>
           </div>
 
+          <div v-if="credTargetIsOAuth" class="p-2.5 rounded-xs bg-primary/10 border border-primary/30 text-[11px] font-sans text-primary flex items-start gap-2" data-testid="cred-oauth-notice">
+            <KeyRound class="w-3.5 h-3.5 mt-0.5 shrink-0" />
+            <span>{{ OAUTH_EDIT_NOTICE }}</span>
+          </div>
+
           <div class="grid gap-2.5">
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               <div>
@@ -1067,7 +1179,7 @@ function credTerminalSummary(cred: MCPCredential): string {
                   maxlength="128"
                 />
               </div>
-              <div>
+              <div v-if="!credTargetIsOAuth">
                 <label class="block text-[10px] text-muted-foreground font-mono mb-1">绑定主机名 <span class="text-muted-foreground/60">(可选, P2)</span></label>
                 <input
                   v-model="credForm.host_name"
@@ -1089,7 +1201,7 @@ function credTerminalSummary(cred: MCPCredential): string {
               />
             </div>
 
-            <CredentialPolicyEditor v-model="credForm.policy" :token-weakness="credTokenWeakness" :is-new="credEditTarget === null" />
+            <CredentialPolicyEditor v-model="credForm.policy" :token-weakness="credTokenWeakness" :is-new="credEditTarget === null" :oauth="credTargetIsOAuth" />
 
             <div class="flex items-center gap-2">
               <button type="button" class="p-0.5 rounded-sm cursor-pointer" @click="credForm.is_active = !credForm.is_active">
@@ -1139,11 +1251,12 @@ function credTerminalSummary(cred: MCPCredential): string {
           暂无凭据，所有 MCP 请求以开放模式运行
         </div>
 
-        <div v-else-if="!credIsEditing || (credIsEditing && credRevealedToken)" class="divide-y divide-border/60 border border-border/70 rounded-xs bg-card/60 overflow-hidden">
+        <div v-else-if="!credIsEditing || (credIsEditing && credRevealedToken)" class="divide-y divide-border/60 border border-border/70 rounded-xs bg-card/60 overflow-hidden" data-testid="cred-list">
+          <!-- #294：同一个应用的多条 OAuth 授权归拢——当前行带一条说明条，较早的授权默认折叠、展开后缩进显示；外层 div 让 divide-y 仍按「一项」分隔 -->
+          <div v-for="{ cred, role, group, expanded } in credListRows" :key="cred.id" :data-testid="`cred-item-${cred.id}`" :data-role="role">
           <div
-            v-for="cred in credStore.credentials"
-            :key="cred.id"
             class="flex items-start gap-3 p-2.5 hover:bg-card/80 transition-colors group"
+            :class="[credFlashId === cred.id ? 'bg-primary/10 ring-1 ring-inset ring-primary/40' : '', role === 'older' ? 'border-l-2 border-l-sky-500/40 bg-muted/20 pl-5' : '']"
             :data-testid="`cred-row-${cred.id}`"
           >
             <button
@@ -1179,6 +1292,24 @@ function credTerminalSummary(cred: MCPCredential): string {
                   class="text-[9px] px-1.5 py-0.5 rounded-xs bg-primary/10 text-primary border border-primary/20 font-mono font-medium shrink-0"
                 >ENV</span>
                 <span
+                  v-if="cred.oauth"
+                  class="text-[9px] px-1.5 py-0.5 rounded-xs bg-sky-500/10 text-sky-400 border border-sky-500/30 font-mono font-medium shrink-0"
+                  title="连接器经 OAuth 授权创建的凭据：权限、主机、有效期、来源限制和启停在这里改，连接器下一次调用就生效；令牌由连接器自己持有"
+                  :data-testid="`oauth-badge-${cred.id}`"
+                >OAuth</span>
+                <span
+                  v-if="role === 'older' && group"
+                  class="text-[9px] px-1.5 py-0.5 rounded-xs bg-muted text-muted-foreground border border-border/60 font-mono font-medium shrink-0"
+                  title="同一个应用后来又有了新的授权；连接器现在用的是当前那一条，这一条留着没撤销"
+                  :data-testid="`oauth-older-badge-${cred.id}`"
+                >{{ olderBadgeText(group) }}</span>
+                <span
+                  v-if="group && idleBadgeText(cred)"
+                  class="text-[9px] px-1.5 py-0.5 rounded-full bg-amber-500/10 text-amber-500 font-mono shrink-0"
+                  title="这条授权最近没有被使用过"
+                  :data-testid="`oauth-idle-badge-${cred.id}`"
+                >{{ idleBadgeText(cred) }}</span>
+                <span
                   v-if="cred.host_name"
                   class="text-[9px] px-1.5 py-0.5 rounded-full bg-blue-500/10 text-blue-400 font-mono font-medium"
                 >{{ cred.host_name }}</span>
@@ -1187,11 +1318,19 @@ function credTerminalSummary(cred: MCPCredential): string {
                   class="text-[9px] px-1.5 py-0.5 rounded-full bg-destructive/10 text-destructive font-mono font-medium"
                 >disabled</span>
               </div>
-              <div class="flex items-center gap-2 mt-0.5">
+              <div v-if="cred.oauth" class="mt-0.5 space-y-0.5" :data-testid="`oauth-source-${cred.id}`">
+                <p class="text-[10px] font-sans text-muted-foreground">{{ oauthSourceText(cred.oauth) }}</p>
+                <p v-if="oauthRenewalText(cred.oauth)" class="text-[10px] font-sans text-muted-foreground/70">{{ oauthRenewalText(cred.oauth) }}</p>
+                <p v-if="!cred.is_active" class="text-[10px] font-sans text-amber-500/80" :data-testid="`oauth-disabled-note-${cred.id}`">
+                  已停用：连接器的调用会被拒绝，授权仍然保留；重新启用后连接器无需重新授权即可继续使用。
+                </p>
+              </div>
+              <div v-else class="flex items-center gap-2 mt-0.5">
                 <code class="text-[10px] font-mono text-muted-foreground">{{ cred.token }}</code>
               </div>
               <p class="text-[10px] text-muted-foreground/70 font-mono mt-0.5">{{ credPermSummary(cred.permissions) }}</p>
               <p v-if="credTerminalSummary(cred)" class="text-[10px] text-amber-500/80 font-mono mt-0.5">终端：{{ credTerminalSummary(cred) }}</p>
+              <p v-if="credArchiveSummary(cred)" class="text-[10px] text-amber-500/80 font-mono mt-0.5" data-testid="cred-archive-note">{{ credArchiveSummary(cred) }}</p>
               <p v-if="cred.permissions.launcher" class="text-[10px] text-amber-500/80 font-mono mt-0.5" data-testid="cred-launcher-note">
                 运行预设：只对项目页「任务管理」里勾选的管理 Agent 生效，只能运行本项目已有的预设
               </p>
@@ -1203,7 +1342,7 @@ function credTerminalSummary(cred: MCPCredential): string {
                   data-testid="cred-whole-fs-badge"
                 ><AlertTriangle class="w-2.5 h-2.5" />整个文件系统</span>
                 <span
-                  v-if="cred.token_weakness && (cred.permissions.terminal || cred.permissions.terminal_files || cred.permissions.launcher)"
+                  v-if="cred.token_weakness && (cred.permissions.terminal || cred.permissions.terminal_files || cred.permissions.launcher || cred.permissions.archive)"
                   class="text-[9px] px-1.5 py-0.5 rounded-full bg-destructive/10 text-destructive font-mono"
                   :title="`令牌强度不足：${cred.token_weakness}`"
                 >令牌过弱</span>
@@ -1225,7 +1364,9 @@ function credTerminalSummary(cred: MCPCredential): string {
             </div>
 
             <div class="flex items-center gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity shrink-0">
+              <!-- OAuth 凭据的令牌由连接器自己持有：没有「查看 / 重新生成」，「删除」换成「撤销授权」 -->
               <button
+                v-if="!cred.oauth"
                 type="button"
                 class="p-1.5 rounded-sm hover:bg-muted cursor-pointer"
                 :title="cred.capability ? '查看能力 URL（需再次验证 Web 密码）' : '查看 Token（需再次验证 Web 密码）'"
@@ -1234,16 +1375,49 @@ function credTerminalSummary(cred: MCPCredential): string {
               >
                 <Eye class="w-3 h-3 text-muted-foreground" />
               </button>
-              <button v-if="!cred.is_env" type="button" class="p-1.5 rounded-sm hover:bg-muted cursor-pointer" title="重新生成 Token" @click="credHandleRegenerate(cred.id)">
+              <button v-if="!cred.is_env && !cred.oauth" type="button" class="p-1.5 rounded-sm hover:bg-muted cursor-pointer" title="重新生成 Token" @click="credHandleRegenerate(cred.id)">
                 <RefreshCw class="w-3 h-3 text-muted-foreground" />
               </button>
-              <button type="button" class="p-1.5 rounded-sm hover:bg-muted cursor-pointer" title="编辑" @click="credOpenEdit(cred)">
+              <button type="button" class="p-1.5 rounded-sm hover:bg-muted cursor-pointer" title="编辑" :data-testid="`cred-edit-${cred.id}`" @click="credOpenEdit(cred)">
                 <Pencil class="w-3 h-3 text-muted-foreground" />
               </button>
-              <button v-if="!cred.is_env" type="button" class="p-1.5 rounded-sm hover:bg-destructive/10 cursor-pointer" title="删除" @click="credHandleDelete(cred.id, cred.name)">
+              <button
+                v-if="cred.oauth"
+                type="button"
+                class="p-1.5 rounded-sm hover:bg-destructive/10 cursor-pointer"
+                title="撤销授权（连接器需要重新授权才能继续使用）"
+                :data-testid="`cred-revoke-${cred.id}`"
+                @click="credHandleDelete(cred)"
+              >
+                <Ban class="w-3 h-3 text-muted-foreground hover:text-destructive" />
+              </button>
+              <button v-else-if="!cred.is_env" type="button" class="p-1.5 rounded-sm hover:bg-destructive/10 cursor-pointer" title="删除" :data-testid="`cred-delete-${cred.id}`" @click="credHandleDelete(cred)">
                 <Trash2 class="w-3 h-3 text-muted-foreground hover:text-destructive" />
               </button>
             </div>
+          </div>
+          <!-- 当前授权下面的说明条：有几条较早的授权、展开 / 收起、一键撤销其余的（撤销前有确认，点名撤销哪几条） -->
+          <div
+            v-if="role === 'current' && group"
+            class="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-dashed border-border/60 bg-sky-500/5 px-3 py-1.5 text-[10px]"
+            :data-testid="`oauth-group-${group.key}`"
+            :data-expanded="expanded ? 'true' : 'false'"
+          >
+            <span class="text-muted-foreground" :data-testid="`oauth-group-text-${group.key}`">{{ groupBarText(group) }}</span>
+            <button
+              type="button"
+              class="text-sky-400 cursor-pointer hover:underline underline-offset-2"
+              :data-testid="`oauth-group-toggle-${group.key}`"
+              @click="credSetGroupExpanded(group.key, !expanded)"
+            >{{ expanded ? '收起' : '展开' }}</button>
+            <button
+              type="button"
+              class="text-destructive cursor-pointer hover:underline underline-offset-2 disabled:opacity-50 disabled:cursor-not-allowed"
+              :disabled="credGroupBusy !== ''"
+              :data-testid="`oauth-group-revoke-${group.key}`"
+              @click="credRevokeOlder(group)"
+            >撤销其余旧授权</button>
+          </div>
           </div>
         </div>
 

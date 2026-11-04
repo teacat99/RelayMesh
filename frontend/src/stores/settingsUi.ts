@@ -38,5 +38,20 @@ export const useSettingsUiStore = defineStore('settingsUi', () => {
     select(wanted ?? (sameModule ? category.value : lastOwn[next]))
   }
 
-  return { module, category, select, enter }
+  /**
+   * 从别处（例如「OAuth 授权」页的授权行）跳到「MCP 与安全」并定位到某条凭据（#286）：
+   * 凭据列表加载出来之后由 SecurityMcpTab 消费并清掉（滚到那一行并短暂高亮）。
+   */
+  const focusCredentialId = ref<number | null>(null)
+
+  function focusCredential(id: number) {
+    focusCredentialId.value = id
+    select('security')
+  }
+
+  function clearFocusCredential() {
+    focusCredentialId.value = null
+  }
+
+  return { module, category, select, enter, focusCredentialId, focusCredential, clearFocusCredential }
 })

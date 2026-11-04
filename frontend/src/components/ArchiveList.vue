@@ -1,11 +1,15 @@
 <script setup lang="ts">
-import { ref, computed } from 'vue'
+import { ref, computed, onMounted } from 'vue'
 import dayjs from 'dayjs'
+import { toast } from 'vue-sonner'
 import { useSessionStore } from '../stores/session'
+import { useTrashStore } from '../stores/trash'
 import { displayRounds } from '../lib/workflowRounds'
 import Button from './ui/button/Button.vue'
 import Badge from './ui/badge/Badge.vue'
 import PageState from './shell/PageState.vue'
+import TrashWorkflowDialog from './archive/TrashWorkflowDialog.vue'
+import TrashBinList from './archive/TrashBinList.vue'
 import {
   Search,
   FolderGit2,
@@ -15,16 +19,25 @@ import {
   ExternalLink,
   Sparkles,
   Layers,
-  FileText
+  FileText,
+  Trash2
 } from 'lucide-vue-next'
 import type { FeedbackSession } from '../api/types'
+import type { TrashItem } from '../api/trash'
 
 const emit = defineEmits<{
   (e: 'selectSession', session: FeedbackSession): void
 }>()
 
 const sessionStore = useSessionStore()
+const trashStore = useTrashStore()
 const searchQuery = ref('')
+
+// 两个页签：已归档 / 最近删除（回收站，#292）。「最近删除」的数量要先取一次回收站列表才知道
+const view = ref<'archived' | 'trash'>('archived')
+onMounted(() => {
+  void trashStore.fetch()
+})
 
 export interface ArchivedGroup {
   key: string
@@ -97,10 +110,60 @@ async function handleUnarchive(group: ArchivedGroup) {
 function handleView(group: ArchivedGroup) {
   emit('selectSession', group.latest)
 }
+
+// 删除（#292）：不是立刻永久删除，而是先开确认框（预览范围 + 输入会话名），确认后整条移进回收站
+const trashTarget = ref<ArchivedGroup | null>(null)
+const trashOpen = computed({
+  get: () => trashTarget.value !== null,
+  set: (v: boolean) => {
+    if (!v) trashTarget.value = null
+  }
+})
+
+function handleDelete(group: ArchivedGroup) {
+  trashTarget.value = group
+}
+
+function onTrashed(entry: TrashItem) {
+  const name = entry.title.trim() || entry.workflow_id
+  toast.success(`已移进回收站：「${name}」保留 ${trashStore.retentionDays} 天，可在「最近删除」里恢复`)
+}
 </script>
 
 <template>
   <div class="flex flex-col h-full space-y-4">
+    <!-- 页签：已归档 / 最近删除（回收站）。手机上触控高度 ≥ 44px -->
+    <div class="flex items-end gap-1 border-b border-border/70" role="tablist" aria-label="归档库分类" data-testid="archive-tabs">
+      <button
+        type="button"
+        role="tab"
+        :aria-selected="view === 'archived'"
+        class="-mb-px inline-flex h-9 items-center gap-1.5 border-b-2 px-3 font-mono text-xs transition-colors max-md:min-h-11"
+        :class="view === 'archived' ? 'border-primary font-semibold text-foreground' : 'border-transparent text-muted-foreground hover:text-foreground'"
+        data-testid="archive-tab-archived"
+        @click="view = 'archived'"
+      >
+        <span>已归档</span>
+        <span class="text-[10px] text-muted-foreground">{{ archivedGroups.length }}</span>
+      </button>
+      <button
+        type="button"
+        role="tab"
+        :aria-selected="view === 'trash'"
+        class="-mb-px inline-flex h-9 items-center gap-1.5 border-b-2 px-3 font-mono text-xs transition-colors max-md:min-h-11"
+        :class="view === 'trash' ? 'border-primary font-semibold text-foreground' : 'border-transparent text-muted-foreground hover:text-foreground'"
+        data-testid="archive-tab-trash"
+        @click="view = 'trash'"
+      >
+        <Trash2 class="h-3 w-3" aria-hidden="true" />
+        <span>最近删除</span>
+        <span v-if="trashStore.loaded" class="text-[10px] text-muted-foreground" data-testid="archive-trash-count">{{ trashStore.count }}</span>
+      </button>
+    </div>
+
+    <TrashBinList v-if="view === 'trash'" class="flex-1" />
+
+    <template v-else>
     <!-- Top Search and Filter Bar -->
     <div class="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 pb-3 border-b border-border/70">
       <div class="relative flex-1">
@@ -178,6 +241,17 @@ function handleView(group: ArchivedGroup) {
               <ExternalLink class="w-3 h-3 mr-1" />
               <span>查看</span>
             </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              class="h-6.5 px-2.5 text-xs font-mono rounded-xs text-muted-foreground hover:text-destructive hover:bg-destructive/10 cursor-pointer"
+              data-testid="archive-delete"
+              @click="handleDelete(g)"
+              title="删除这条会话：先移进回收站，保留期内可以恢复"
+            >
+              <Trash2 class="w-3 h-3 mr-1" />
+              <span>删除</span>
+            </Button>
           </div>
         </div>
 
@@ -210,5 +284,14 @@ function handleView(group: ArchivedGroup) {
         </div>
       </div>
     </div>
+    </template>
+
+    <TrashWorkflowDialog
+      v-if="trashTarget"
+      v-model:open="trashOpen"
+      :workflow-id="trashTarget.key"
+      :title="trashTarget.latest.title || ''"
+      @trashed="onTrashed"
+    />
   </div>
 </template>

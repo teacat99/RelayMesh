@@ -53,19 +53,22 @@ EOF
 }
 
 # ---------- 平台与下载 ----------
+# 注意：这里不用 `tr '[:upper:]' '[:lower:]'` 转小写。BusyBox（OpenWrt 系路由器固件等）的 tr 常常没编译字符类支持，
+# 会把 [:upper:] 当成普通字符序列逐位对应（u→l、p→o…），于是「Linux」被转成「Linlx」，直接报「不支持的操作系统」
+# （用户 #2797，QWRT）。uname 的取值是固定的几种，在 case 里按常见写法直接匹配，不依赖任何外部命令。
 detect_platform() {
-    _os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+    _os="$(uname -s)"
     _arch="$(uname -m)"
     case "${_os}" in
-        linux*) OS="linux" ;;
-        darwin*) OS="darwin" ;;
-        msys* | mingw* | cygwin*) OS="windows" ;;
-        *) die "不支持的操作系统: ${_os}" ;;
+        Linux* | linux* | LINUX*) OS="linux" ;;
+        Darwin* | darwin* | DARWIN*) OS="darwin" ;;
+        MSYS* | MINGW* | CYGWIN* | msys* | mingw* | cygwin*) OS="windows" ;;
+        *) die "不支持的操作系统: ${_os}（CPU: ${_arch}）。目前提供 Linux / macOS / Windows 的 amd64 与 arm64 预编译文件。" ;;
     esac
     case "${_arch}" in
         x86_64 | amd64) ARCH="amd64" ;;
         arm64 | aarch64) ARCH="arm64" ;;
-        *) die "不支持的 CPU 架构: ${_arch}" ;;
+        *) die "不支持的 CPU 架构: ${_arch}（系统: ${_os}）。目前只提供 amd64 与 arm64 的预编译文件。" ;;
     esac
 }
 

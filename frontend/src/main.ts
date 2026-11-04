@@ -8,10 +8,16 @@ import { installPerfProbe } from './utils/perf'
 import { installChunkFailureHandling } from './utils/chunkFailure'
 import { pruneBrowserDrafts } from './lib/localDraft'
 import { dropLegacyStorageKeys } from './lib/legacyKeys'
+import { diag } from './lib/pageDiag'
+import { applyViewportMode } from './lib/viewportMode'
 import './assets/globals.css'
 
 // 已经删掉的功能留在本机存储里的开关键（旧聊天视图、预览视图的「经典」开关）：启动时清一次，选过经典的设备从此直接看预览视图（#166）
 dropLegacyStorageKeys()
+
+// 灰度开关 ?rm_diag=vv（诊断模式 #290 的设施，#296 / P2；默认关，生产行为不变）：软键盘弹起时只缩可视视口、不缩布局视口
+// （viewport meta 追加 interactive-widget=resizes-visual，见 lib/viewportMode.ts）。越早越好：趁应用还没挂载、没有第一帧时就改。
+if (diag.on('vv')) applyViewportMode(document, 'resizes-visual')
 
 const app = createApp(App)
 const pinia = createPinia()

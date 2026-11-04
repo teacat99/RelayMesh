@@ -25,7 +25,8 @@ type asyncModeView struct {
 	// Reason 在开关开着 / 开过却没生效时给出原因：disabled | no_hook | hook_stale。
 	Reason     string `json:"reason,omitempty"`
 	ReasonText string `json:"reason_text,omitempty"`
-	// CanEnable：这个工作流至少收到过一次 hook 事件。从没收到过说明编辑器里没装 hook，开启没有意义（接口会拒绝）。
+	// CanEnable：开关能不能点。字段留着是为了兼容旧页面；#271 起开启不再要求先见过 hook（没见过 hook 时开着只是「暂未生效」，
+	// hook 出现后自动生效），所以恒为 true。有没有见过 hook 看 HookLastSeenAt（没见过就没有这个字段）。
 	CanEnable        bool       `json:"can_enable"`
 	HookLastSeenAt   *time.Time `json:"hook_last_seen_at,omitempty"`
 	HookFreshMinutes int        `json:"hook_fresh_minutes"`
@@ -72,7 +73,7 @@ func (h *APIHandler) asyncModeViewFor(c *gin.Context, workflowID string) (asyncM
 		Mode:             info.State.Mode(),
 		Reason:           string(info.State.Reason),
 		ReasonText:       asyncmode.ReasonText(info.State.Reason),
-		CanEnable:        !info.HookSeen.IsZero(),
+		CanEnable:        true,
 		HookFreshMinutes: int(asyncmode.HookFreshness / time.Minute),
 		EnabledAt:        info.Row.EnabledAt,
 		ProfileID:        info.Row.ProfileID,
@@ -126,7 +127,7 @@ func (h *APIHandler) GetAsyncMode(c *gin.Context) {
 }
 
 // UpdateAsyncMode PUT /api/v1/workflows/:workflow_id/async-mode  { "enabled"?: bool, "profile_id"?: number, "strict_wrapup"?: bool }
-// 开启需要这个工作流收到过 hook 事件，否则 409 并说明怎么办；关闭永远允许。
+// 开启不要求先见过 hook（#271）：没见过 hook 时开着只是「已开启、暂未生效」，hook 出现后自动生效；关闭永远允许。
 // strict_wrapup 开关「严格收尾门」（默认开；关掉后回复窗口回到老口径），见 asyncModeView 的说明。
 func (h *APIHandler) UpdateAsyncMode(c *gin.Context) {
 	wf := c.Param("workflow_id")

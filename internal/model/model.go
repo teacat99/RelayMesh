@@ -259,15 +259,24 @@ func (s *SessionImages) Scan(value interface{}) error {
 type FeedbackSession struct {
 	ID string `gorm:"primaryKey;size:128" json:"session_id"`
 	// WorkflowID 另有一个与 CreatedAt 的复合索引：聊天消息流按「工作流 + 时间」分页取（设计稿 03），不走它就是全表排序。
-	WorkflowID string `gorm:"index;index:idx_fs_wf_created,priority:1;size:128" json:"workflow_id"`
+	// 与 UpdatedAt / ProjectDirectory / HostName 还有一个覆盖索引 idx_fs_wf_proj：项目成员解析（ProjectWorkflowIDs，每个工作流取「最近一条带目录的会话」）
+	// 要读 updated_at，它在 summary / response_text 这些大文本列之后，没有覆盖索引就得逐行翻溢出页（2 万会话约 230 ms，有了约 9 ms）。
+	WorkflowID string `gorm:"index;index:idx_fs_wf_created,priority:1;index:idx_fs_wf_proj,priority:1;size:128" json:"workflow_id"`
 	// Kind 区分常规阻塞式汇报与异步模式下不阻塞发布的进度气泡：空串 / feedback 是前者，notice 是后者
 	//（见 workflow_mode.go）。库里不写 feedback，旧会话与旧版本保持原样，接口里也只在 notice 时才有这个字段。
-	Kind             string `gorm:"size:16" json:"kind,omitempty"`
-	CredentialID     *uint  `gorm:"index" json:"credential_id,omitempty"`
-	HostName         string `gorm:"size:128" json:"host_name,omitempty"`
-	ProjectDirectory string `gorm:"size:512" json:"project_directory"`
-	Title            string `gorm:"size:256" json:"title"`
-	Summary          string `gorm:"type:text;not null" json:"summary"`
+	Kind string `gorm:"size:16" json:"kind,omitempty"`
+	// NoticeLevel 是进度通知的强调级别（#275）：空串 = 普通；key = 「重点」，网页上要用户滑动确认「已收到」。
+	// 只有 kind = notice 的行才可能是 key；库里不写 normal，旧会话与旧版本保持原样，接口里也只在 key 时才有这个字段。
+	// 可空的只增列：旧二进制可打开新库，历史会话保持空值。
+	NoticeLevel string `gorm:"size:16" json:"notice_level,omitempty"`
+	// AckedAt 是用户在网页上确认「已收到」这条重点通知的时间；空 = 还没确认（或不是重点通知）。
+	// 确认只是网页侧的记录：不反向通知智能体、不进收件箱、不影响任何等待与收尾。可空的只增列。
+	AckedAt          *time.Time `json:"acked_at,omitempty"`
+	CredentialID     *uint      `gorm:"index" json:"credential_id,omitempty"`
+	HostName         string     `gorm:"size:128;index:idx_fs_wf_proj,priority:4" json:"host_name,omitempty"`
+	ProjectDirectory string     `gorm:"size:512;index:idx_fs_wf_proj,priority:3" json:"project_directory"`
+	Title            string     `gorm:"size:256" json:"title"`
+	Summary          string     `gorm:"type:text;not null" json:"summary"`
 	// Status 与 CreatedAt 另有复合索引 idx_fs_status_created：「当前待答会话」（GET /sessions/current，各页面轮询）按
 	// status = 'pending' 过滤再按创建时间倒序取 1 行，没有它就是整表扫描 + 临时排序（#177）。
 	Status               string        `gorm:"size:32;default:'pending';index:idx_fs_status_created,priority:1" json:"status"` // pending, completed, timeout, cancelled, archived
@@ -291,15 +300,24 @@ type FeedbackSession struct {
 	DeadlineAt           *time.Time `json:"deadline_at,omitempty"`
 	GitCommit            string     `gorm:"size:40" json:"git_commit,omitempty"`
 	GitSubject           string     `gorm:"size:200" json:"git_subject,omitempty"`
+	// ReplyHints 是挂在用户回复上的「相关线索」（#303 D，Q191 a）：用户回复（或有追加并进这一轮）后，服务端在后台按消息的含义
+	// 做一次语义检索，把可能相关的旧内容记在这里；智能体读到这条回复时一并看到，只是线索，不是指令。
+	// ReplyHintsAt 是线索算好写入的时间：晚于 ConsumedAt 说明智能体读的时候还没算好，那一次就没带上（网页上会如实标出）。
+	// 都是可空的只增列：旧二进制可打开新库，没有线索（绝大多数回复）保持 NULL，接口里也不输出。
+	ReplyHints   Hints      `gorm:"type:text" json:"reply_hints,omitempty"`
+	ReplyHintsAt *time.Time `json:"reply_hints_at,omitempty"`
 	// CreatedAt 还有两个索引：单列 idx_fs_created 让「按创建时间倒序取最新 N 行」（侧栏会话列表的窗口查询）直接顺着索引读 N 行，
 	// 不再整表扫描 + 临时排序；与 Status 的复合索引 idx_fs_status_created 见上（#177，向后兼容的只增索引，旧版本照常读写）。
 	CreatedAt time.Time `gorm:"index:idx_fs_wf_created,priority:2;index:idx_fs_created;index:idx_fs_status_created,priority:2" json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
+	UpdatedAt time.Time `gorm:"index:idx_fs_wf_proj,priority:2" json:"updated_at"`
 
 	// 以下两项是「整个工作流」的只读聚合（不入库）：只有会话列表与当前会话接口会带，侧栏会话卡据此推出会话级状态（#159）。
 	// 用指针 + omitempty：没带（nil）与「带了、值为 0」要能区分——前者表示旧服务端 / 没算，后者表示确实没有待处理。
 	PendingConfirmCount *int       `gorm:"-" json:"pending_confirm_count,omitempty"`
 	AgentLastActivityAt *time.Time `gorm:"-" json:"agent_last_activity_at,omitempty"`
+	// UnackedKeyNotices 是这个工作流里还没确认的「重点」通知条数（#275，不含已归档的会话）：侧栏会话卡的「重点」徽标要的是整个工作流的总数，
+	// 而不是列表窗口里恰好带出的行。同样用指针 + omitempty：没带（nil）表示旧服务端 / 没算，带了 0 表示确实没有。
+	UnackedKeyNotices *int `gorm:"-" json:"unacked_key_notices,omitempty"`
 	// WorkflowRounds 是这个工作流在库里一共有多少行会话（含已归档，#173）：侧栏「N 轮」徽标要的是总数，
 	// 而不是列表里恰好带出的行数（列表只带最新一批，老工作流往往只剩一行）。没算出来（nil）时前端退回按列表里的行数显示。
 	WorkflowRounds *int `gorm:"-" json:"workflow_rounds,omitempty"`
@@ -347,6 +365,13 @@ type QueuedFeedback struct {
 	ReceiptHintAt    *time.Time `json:"receipt_hint_at,omitempty"` // 回执里的 inbox: 提示行最近一次提醒的时间
 	RetractedAt      *time.Time `json:"retracted_at,omitempty"`    // 智能体读到之后、或被 hook / 提示行提醒过之后又被撤回的时间（完全不知道的撤回不记）
 	RetractNoticedAt *time.Time `json:"-"`                         // 已把「这条撤回了」告诉 Agent 的时间
+
+	// Hints 是挂在这条追加上的「相关线索」（#303 D，Q191 a）：用户发出这条消息后，服务端在后台按它的含义做一次语义检索，
+	// 把可能相关的旧内容（时间 · 类型 · 标题 · 编号）记在这里；智能体读到这条追加时一并看到，只是线索，不是指令。
+	// HintsAt 是线索算好写入的时间：它晚于 DeliveredAt 说明智能体读的时候还没算好，那一次就没带上（网页上会如实标出）。
+	// 都是可空的只增列：旧二进制可打开新库，没有线索（绝大多数消息）保持 NULL，接口里也不输出。
+	Hints   Hints      `gorm:"type:text" json:"hints,omitempty"`
+	HintsAt *time.Time `json:"hints_at,omitempty"`
 
 	// State 是派生字段，不入库：queued | delivered | acked | revoked | retracted | expired。
 	State string `gorm:"-" json:"state"`
@@ -423,6 +448,11 @@ type Permissions struct {
 	// tools/list 里根本没有这个工具（可见性按凭据而不是按身份决定，所以它同时是一个随时能关掉的总闸）。
 	// 光有这一位还不够：调用时调用方还必须是所在项目的管理 Agent（acl.CanManageTasks），两道门缺一不可。
 	Launcher bool `json:"launcher"`
+	// Archive 允许使用 project_archive 工具：把凭据名下授权的项目打成归档包（#272），给智能体与脚本做定时备份。
+	// 缺省 false，且不包含在 AllPermissions() 里：整个项目的过程信息（群聊、任务、会话汇报、文档）能被一次取走，
+	// 必须由人在凭据页显式授予（授予时要重新输入密码），并同时在凭据上勾选允许导出的项目（MCPCredential.ArchiveProjects，不能为空）。
+	// 环境变量令牌、本地 stdio、开放访问与能力 URL 凭据都不带这一位；没有它的凭据，tools/list 里根本没有这个工具。
+	Archive bool `json:"archive"`
 }
 
 // Normalized 返回归一化后的权限：兼容命名只在带有终端执行权限时才有意义。
@@ -505,6 +535,9 @@ func (p Permissions) AllowsTool(toolName string) bool {
 	case "usage_guide":
 		// 内置使用手册（#181）：只读；与上面几个治理工具同一档，ExecMesh 档（只能执行命令）的令牌看不到它。
 		return p.Feedback || p.Sessions
+	case "search":
+		// 项目内检索（#274）：只读；与 usage_guide 同一档。会话轮次那一类另需 Sessions 位，由工具在调用时按令牌权限收窄（见 tools_search.go）。
+		return p.Feedback || p.Sessions
 	case "terminal_targets":
 		// 只带文件权限的令牌同样需要它：模型靠它得知有哪些主机、各自的家目录与路径分隔符，以及允许访问的目录。
 		return (p.Terminal && !p.TerminalCompat) || (p.TerminalFiles && !p.Terminal)
@@ -516,6 +549,8 @@ func (p Permissions) AllowsTool(toolName string) bool {
 		return p.TerminalFiles
 	case "preset_run":
 		return p.Launcher
+	case "project_archive":
+		return p.Archive
 	default:
 		return false
 	}
@@ -555,6 +590,52 @@ func (l *StringList) Scan(value interface{}) error {
 	}
 	*l = out
 	return nil
+}
+
+// UintList 以 JSON 文本存放的正整数列表（SQLite 里是 text 列，API 里是数组），用来存凭据允许导出的项目编号。
+type UintList []uint
+
+func (l UintList) Value() (driver.Value, error) {
+	if len(l) == 0 {
+		return "", nil
+	}
+	return json.Marshal([]uint(l))
+}
+
+func (l *UintList) Scan(value interface{}) error {
+	if value == nil {
+		*l = nil
+		return nil
+	}
+	var raw []byte
+	switch v := value.(type) {
+	case []byte:
+		raw = v
+	case string:
+		raw = []byte(v)
+	default:
+		return errors.New("type assertion to []byte or string failed")
+	}
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		*l = nil
+		return nil
+	}
+	var out []uint
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return err
+	}
+	*l = out
+	return nil
+}
+
+// Contains 报告列表里是否有这个编号。
+func (l UintList) Contains(id uint) bool {
+	for _, v := range l {
+		if v == id {
+			return true
+		}
+	}
+	return false
 }
 
 // TerminalLimits 是令牌级的终端限额。全部为零值表示「不设限」——这是默认值，由人在权限页主动设置。
@@ -645,6 +726,10 @@ type MCPCredential struct {
 	LastUsedAt      *time.Time     `json:"last_used_at"`
 	LastUsedIP      string         `gorm:"size:64" json:"last_used_ip"`
 
+	// ArchiveProjects 是这把令牌允许导出归档的项目编号（#272）。带 Permissions.Archive 位时必须非空；
+	// 没有该位时它只是一个被保留的设置，不产生任何访问。导出时服务端只认这份名单——调用里自报的身份不是安全边界，令牌才是。
+	ArchiveProjects UintList `gorm:"type:text" json:"archive_projects"`
+
 	// Capability 表示这是一把「能力 URL」凭据：令牌本身是网址的一部分（/mcp/c/<令牌>），给无法发送请求头的客户端
 	// （例如只能填一个网址的自定义连接器）使用。它只在该网址上有效（请求头 / 查询串 / 旧式路径一律不认），
 	// 只能是 ExecMesh 档并逐台授权主机，创建后不可更改。
@@ -655,6 +740,16 @@ type MCPCredential struct {
 	// OAuthSource 标记凭据来源（如 oauth）；空表示普通手动令牌。
 	OAuthSource  string `gorm:"size:32" json:"oauth_source,omitempty"`
 	OAuthGrantID *uint  `gorm:"index" json:"oauth_grant_id,omitempty"`
+}
+
+// CredentialSourceOAuth 是 MCPCredential.OAuthSource 里「由 OAuth 授权创建」的取值。
+const CredentialSourceOAuth = "oauth"
+
+// IsOAuthOwned 报告这把凭据是否由某次 OAuth 授权自动创建并绑定（隐藏 + 来源 oauth + 指向一条授权）。
+// 这类凭据没有可用的令牌：连接器手里拿的是 OAuth 访问令牌（rmo_…），而权限、有效期、来源限制与启停都以这条记录为准，
+// 所以管理员在「MCP 凭据管理」里改它，下一次调用就生效。
+func (c MCPCredential) IsOAuthOwned() bool {
+	return c.Hidden && c.OAuthSource == CredentialSourceOAuth && c.OAuthGrantID != nil
 }
 
 // CapabilityProblem 检查能力 URL 凭据必须长期满足的约束；不是能力 URL 凭据，或没有问题时返回空串。
@@ -669,6 +764,10 @@ func (c MCPCredential) CapabilityProblem() string {
 	if c.Permissions.Launcher {
 		// 网址一旦泄露就等于口令泄露：让拿到网址的人去唤醒别的智能体，授权面太大；运行预设只给普通的请求头令牌。
 		return "能力 URL 凭据不能带「运行预设」权限"
+	}
+	if c.Permissions.Archive {
+		// 同理：拿到网址的人不该能把整个项目的过程信息取走；归档导出只给普通的请求头令牌。
+		return "能力 URL 凭据不能带「项目归档导出」权限"
 	}
 	for _, h := range c.TerminalHosts {
 		if h == "*" {

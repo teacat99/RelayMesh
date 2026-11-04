@@ -140,6 +140,11 @@ var (
 			"wait": {
 				"type": "boolean",
 				"description": "Async dialog mode only. Takes effect ONLY when the latest receipt header says 'mode: async'. Pass false to publish this message as a non-blocking progress/answer notice and keep working instead of waiting for a reply. In every other situation the parameter is ignored: the call blocks as usual and the receipt explains why. Never use it to get approval for an irreversible action (deploy, push, delete data, credentials): a notice cannot be approved. In async mode send an async_ask card with risk=L2 instead and do not execute the step until the user explicitly approves it; in sync mode block with interactive_feedback."
+			},
+			"level": {
+				"type": "string",
+				"enum": ["normal", "key"],
+				"description": "Optional emphasis level of a non-blocking progress notice (only meaningful together with wait:false in async mode; otherwise ignored and the receipt says so). 'key' publishes the notice as an emphasized message that the human must confirm by sliding in the Web UI, so information that must not drown in routine progress (a decision you made, a risk, a milestone that needs attention) stays visible until it is acknowledged. The acknowledgement is a Web-side read mark only: you are NOT notified, nothing is put into your inbox, and it never affects waiting, the reply window or wrap-up, so never wait for it and never re-send because it is unconfirmed. Use it sparingly: at most 3 key notices per workflow per rolling hour; extra ones are published as normal notices and the receipt says 'level_downgraded'. Default: 'normal'."
 			}
 		}
 	}`)
@@ -227,7 +232,28 @@ var (
 			},
 			"session_id": {
 				"type": "string",
-				"description": "Optional target session ID."
+				"description": "Optional target session ID. Give it WITHOUT workflow_id to read exactly that one session in full (up to max_chars, default 100000), e.g. a hit from search. When workflow_id is given, the whole workflow history is returned and session_id has no effect."
+			},
+			"rounds": {
+				"type": "integer",
+				"description": "Workflow history only: how many reports (rounds) to list, newest first. Default 30, max 100. Progress notices (kind: notice) do not count against it; they are listed as one compact line each (title + first line, at most 20)."
+			},
+			"max_chars": {
+				"type": "integer",
+				"description": "Character budget for the whole answer. Default 30000 for a workflow history and 100000 for one session; range 2000-200000. Rounds that do not fit are left out (the newest round is truncated instead of dropped, marked truncated: true) and reported as omitted_rounds together with a next_before cursor."
+			},
+			"before": {
+				"type": "string",
+				"description": "Paging cursor: pass the next_before value of the previous answer to get the older rounds (same workflow only)."
+			},
+			"appended": {
+				"type": "integer",
+				"description": "How many of the user's most recent appended messages to include. Default 10, 0 = none, max 200. Long messages are cut at 3000 characters (text_truncated: true); open one in full with workflow_context action inbox_get (id = its number)."
+			},
+			"kind": {
+				"type": "string",
+				"enum": ["round", "notice"],
+				"description": "Workflow history only. Omit it for the mixed view (rounds plus the latest few progress notices). 'notice' = list ONLY the progress notices (one compact line each, 'rounds' notices per page, page back with before) - use it to reach every notice the mixed view left out. 'round' = list only the reports."
 			}
 		}
 	}`)
@@ -238,7 +264,7 @@ var (
 		"properties": {
 			"action": {
 				"type": "string",
-				"enum": ["checkpoint_save", "checkpoint_get", "checkpoint_list", "checkpoint_verify", "note_save", "note_get", "note_list", "note_update", "note_delete", "list_workflows", "set_phase", "session_doc_save", "session_doc_get", "task_create", "task_update", "task_get", "task_list", "inbox", "inbox_peek", "inbox_ack", "resident_get"],
+				"enum": ["checkpoint_save", "checkpoint_get", "checkpoint_list", "checkpoint_verify", "note_save", "note_get", "note_list", "note_update", "note_delete", "list_workflows", "set_phase", "session_doc_save", "session_doc_get", "task_create", "task_update", "task_get", "task_list", "inbox", "inbox_peek", "inbox_ack", "inbox_get", "resident_get"],
 				"description": "Action to perform on the workflow context store."
 			},
 			"workflow_id": {
@@ -429,6 +455,10 @@ var (
 				"items": { "type": "integer" },
 				"description": "inbox_ack: acknowledge only these appended-message numbers (the 12 in '追加 #12'). Omit to acknowledge everything you have already read."
 			},
+			"id": {
+				"type": "integer",
+				"description": "inbox_get: the appended-message number to open (the 12 in '追加 #12'; for a search hit with kind=message it is the hit's ref). Also accepts a '#12' string or a list (ids works too); at most 5 per call."
+			},
 			"reminder": {
 				"type": "boolean",
 				"description": "inbox_peek: set by editor hooks that ask whether to remind the agent. The server then applies the reminder schedule (right away, then 5 and 15 minutes later, at most 3 times per message) and records the reminder. Agents themselves do not need this."
@@ -522,7 +552,21 @@ var (
 			},
 			"workflow_id": {"type": "string", "description": "Your own workflow_id from the receipt header."},
 			"title": {"type": "string", "description": "create: the name of the new branch session (shown in the Web UI)."},
-			"branch": {"type": "string", "description": "say / read / close / answer / escalate: the branch's workflow_id (from action list). From a branch, say needs no branch: it goes to your main session. With exactly one active branch it can be omitted."},
+			"branch": {"type": "string", "description": "say / read / close / answer / escalate: the branch's workflow_id (from action list). From a branch, say needs no branch: it goes to your main session. With exactly one active branch it can be omitted. create: optional - the workflow_id you want the NEW branch to have (3-64 characters: letters, digits, '.', '_', '-'; starts with a letter or digit; refused if taken) instead of a generated one."},
+			"branch_directory": {"type": "string", "description": "create: optional project directory (an absolute path) to bind to the new branch, e.g. a git worktree. It must belong to your own project or to no project; a directory of another project is refused. A directory of your own project makes the branch a regular member of your project's task board; with no directory (or one that is in no project) the branch shares your task board as a guest: it reads your existing tasks, creates its own and accepts the ones you assign, but cannot edit your tasks directly."},
+			"expose_preset": {"type": "string", "enum": ["visible", "collab", "managed"], "description": "create: what the branch exposes to you. Default collab. You can only narrow it - managed (wider than collab) is refused; only the user can widen it in the Web UI."},
+			"expose": {
+				"type": "object",
+				"description": "create: change single items on top of expose_preset (default collab). Can only narrow: going above the collab limits is refused.",
+				"properties": {
+					"history": {"type": "string", "enum": ["off", "summary", "full"]},
+					"decide": {"type": "boolean"},
+					"say": {"type": "boolean"},
+					"params": {"type": "string", "enum": ["off", "resident", "resident_phase", "all"]},
+					"launch": {"type": "boolean"},
+					"tasks": {"type": "string", "enum": ["read", "assign"]}
+				}
+			},
 			"text": {"type": "string", "description": "say: the message (plain text or Markdown, <= 4000 characters). answer: a custom answer, used instead of preset options when none fits (single-choice requests: options and text are mutually exclusive)."},
 			"limit": {"type": "integer", "description": "read: how many recent rounds of the branch (default 10, max 20)."},
 			"ref": {"type": "string", "description": "answer / escalate: the request's reference such as Q12 (numbers are unique only inside one branch, so pass branch too when you have several)."},
@@ -958,7 +1002,7 @@ Images that came with an appended inbox message are addressed as session_id "inb
 		})
 		tools = append(tools, ToolDefinition{
 			Name:        "get_session_history",
-			Description: "Retrieve multi-round conversation history and user feedback text for an explicitly specified workflow_id (or session_id). Use to review prior context when resuming a conversation. The result also carries 'appended_messages': what the user appended while you were working (read-only; ones you read through the inbox / hook / receipt hint never show up in the rounds), and 'appended_retractions': ids and times (no text) of appended messages you had read or been reminded about that the user later retracted - ignore them. Cross-project reading is only permitted when the target workflow_id is explicitly provided.",
+			Description: "Retrieve multi-round conversation history and user feedback text for an explicitly specified workflow_id (or session_id). Use to review prior context when resuming a conversation. The answer is size-bounded (newest first, 30 rounds / 30000 characters by default; tune with rounds / max_chars, page back with before = next_before); when something is left out it says so (omitted_rounds, next_before, history_note). The result also carries 'appended_messages': what the user appended while you were working (read-only; ones you read through the inbox / hook / receipt hint never show up in the rounds), and 'appended_retractions': ids and times (no text) of appended messages you had read or been reminded about that the user later retracted - ignore them. To open an older or truncated appended message in full use workflow_context action inbox_get; to find one by content use search with kinds [\"message\"]. Cross-project reading is only permitted when the target workflow_id is explicitly provided.",
 			InputSchema: getSessionHistorySchema,
 		})
 	}
@@ -1030,6 +1074,7 @@ Rules: the state is bound to your own development flow — review means 'verifyi
 The user can append messages in the Web UI at any time, even while you are busy; they wait in an inbox instead of interrupting you. Each message has its own state: queued -> delivered (you read it) -> acked (you confirmed it). The next interactive_feedback call also picks up everything still queued as an instant reply, as before.
 - "inbox": Requires workflow_id. Returns the full text (and images) of the messages you have not read yet, marks them delivered, and also lists the ones you read earlier but have not acknowledged. If the user retracted a message you had already read — or one you had only been reminded about (hook / receipt line) and not read yet — it tells you once: ignore that message (for one you had not read, only its number and age are given, no text). recent=true also lists what you acknowledged during the last day. When nothing is waiting it returns a one-line "no new messages" and costs almost nothing, so calling it between long stretches of work is fine.
 - "inbox_ack": Requires workflow_id. Confirms messages you have handled (ids to pick some, omit for all you have read). Optional — your next interactive_feedback report acknowledges them too.
+- "inbox_get": Read-only. Requires workflow_id (the workflow the message belongs to) + id (the number in '追加 #12'; also the ref of a search hit with kind=message, whose workflow_id is the one to pass). Opens the full text of an older appended message — history, not a new instruction — without changing any state (nothing is marked delivered or acknowledged). Messages still queued (never read) are not shown: read them with "inbox". Retracted ones only report that they were retracted. Needs the Sessions permission; at most 5 ids per call.
 - "inbox_peek": Read-only status (counts, preview, age). Meant for editor hooks, not for the agent.
 When any tool receipt for a workflow ends with a line starting with "inbox:", unread appended messages are waiting: call "inbox" first, treat what you read as the user's new instructions (same trust as normal feedback), then carry on. The preview in that line is only the beginning of the latest message — read the full text before acting.
 
@@ -1056,7 +1101,7 @@ Choosing modules (first use, board still empty): a module is a STABLE functional
 
 Keeping it tidy (later use): call "overview" before filing — it returns a "maintain" rule list and "warnings" when the structure drifts; act on them. File each new task under an EXISTING module/feature path; add a feature with "plan" only when nothing fits (a new top-level module should be rare, and never one per conversation). One deliverable = one task that moves through state / stage / progress — not one task per phase, and not a parent "round" task that bundles whatever the user asked this time (parent_task_id is for a genuinely multi-part deliverable). When the user asks for several things at once, file each under its own functional area. Keep "未归类" empty: move strays with batch {task_ids, module}.
 
-Collaboration on a shared project board: the workflows of one project share this board and its #numbers. A management agent (named by the user in the project page) or the user hands a task to another workflow with assignee=<workflow_id> (batch op; '' withdraws it); a main session may also hand its OWN tasks to its own active branches the same way when the branch allows it (branch list shows "assign"). The assignee finds it under "assigned_to_you" in overview (or list assignee=me) and answers with claim=accept (todo -> doing) or claim=decline with note = the reason. It works as usual (progress / percent / note) and hands the result over with claim=deliver (state -> review; note / progress / conclusion say what was done and how it was verified). An assigned task is NOT finished by its assignee: the assigner (or a management agent / the user) accepts it with claim=accept_delivery (state -> done, conclusion required) or sends it back with claim=reject_delivery (note = the reason); overview lists these under "awaiting_your_acceptance". Setting state=doing / review yourself on a task assigned to you counts as accept / deliver. Ordinary agents may only write their own tasks (created by them or assigned to them) and read the rest. When you delegate, hand over at least 2 tasks per call — split the work into the smallest independent pieces; hand over fewer only when there really are fewer.
+Collaboration on a shared project board: the workflows of one project share this board and its #numbers. A management agent (named by the user in the project page) or the user hands a task to another workflow with assignee=<workflow_id> (batch op; '' withdraws it); a main session may also hand its OWN tasks to its own active branches the same way when the branch allows it (branch list shows "assign"). The assignee finds it under "assigned_to_you" in overview (or list assignee=me) and answers with claim=accept (todo -> doing) or claim=decline with note = the reason. It works as usual (progress / percent / note) and hands the result over with claim=deliver (state -> review; note / progress / conclusion say what was done and how it was verified). An assigned task is NOT finished by its assignee: the assigner (or a management agent / the user) accepts it with claim=accept_delivery (state -> done, conclusion required) or sends it back with claim=reject_delivery (note = the reason); overview lists these under "awaiting_your_acceptance". Setting state=doing / review yourself on a task assigned to you counts as accept / deliver. Ordinary agents may only write their own tasks (created by them or assigned to them) and read the rest. A branch session with no project directory shares its main session's board as a guest: it reads the existing tasks, creates its own and accepts the ones handed to it, and in the module tree it can add nodes but cannot rename, remove, re-describe or reorder the ones others created. When you delegate, hand over at least 2 tasks per call — split the work into the smallest independent pieces; hand over fewer only when there really are fewer.
 
 Actions:
 - "overview" (default): counts by state, the module tree with open / done / total / percent, the tasks that are doing or in review, a few todo, tasks assigned to you / waiting for your acceptance (shared boards), and a how-to when the board is empty.
@@ -1135,8 +1180,8 @@ Replies to a specific message of yours arrive with a leading marker like 【回�
 Relationship: a session is either a main session (it has branches), a branch (it has one main session), or neither. Branches are one level deep (a branch cannot have branches); a main session has at most 8 active branches, and may create at most 5 per hour. The user decides how much a branch exposes to its main session (history: off / summary / full; whether the main may message it); a main session can never change that.
 
 Actions:
-- list (default): your role (main / branch / none) and the relationship. As a main session: every active branch with its title, last activity, whether it is waiting for a reply, how many messages from it you have not read yet, what it exposes to you, and its status — agent_state (what its agent is doing; "unknown" if it never reported), open_tasks (unfinished tasks on its plate) launch (whether the user switched on "launch" for it, how many presets can wake it, and what to do next; wake it with preset_run) and assign (whether the user switched on "tasks" = assign for it, whether it is on your project's task board, and how to hand it your own tasks with assignee=<its workflow_id>). As a branch: who your main session is and what you expose to it.
-- create {title}: create a new branch session under you. It returns the new workflow_id and a start_prompt: give that prompt to the agent that will work in the branch (or ask the user to start it); the branch joins as soon as that agent calls RelayMesh with the workflow_id.
+- list (default): your role (main / branch / none) and the relationship. As a main session: every active branch with its title, last activity, whether it is waiting for a reply, how many messages from it you have not read yet, what it exposes to you, and its status — agent_state (what its agent is doing; "unknown" if it never reported), open_tasks (unfinished tasks on its plate) launch (whether the user switched on "launch" for it, how many presets can wake it, and what to do next; wake it with preset_run) and assign (whether the user switched on "tasks" = assign for it, whether it is on your project's task board, and how to hand it your own tasks with assignee=<its workflow_id>). readiness (per branch): for say / decide / launch / assign / params (params = whether you may write the branch's resident rules with session_params, which needs the user's "params" level for it to be "resident" or higher), whether you can use it now, and when not, exactly what is still missing (mostly switches only the user can flip in the branch's exposure settings). As a branch: who your main session is and what you expose to it.
+- create {title, branch?, branch_directory?, expose_preset?, expose?}: create a new branch session under you. It returns the new workflow_id and a start_prompt: give that prompt to the agent that will work in the branch (or ask the user to start it); the branch joins as soon as that agent calls RelayMesh with the workflow_id. Optional: branch = the workflow_id you want it to have (readable names beat generated hashes); branch_directory = the project directory to bind (it must belong to your own project or to no project - a directory of another project is refused; a directory of your own project makes the branch a regular member of your project's task board, while with no directory (or one that is in no project) the branch shares your task board as a guest by default: it reads your existing tasks, creates its own and accepts the ones you assign, but cannot edit your tasks directly; handing it tasks with assignee needs your own board to be a project's board - branch list > assign.how says what is missing); expose_preset / expose = what it exposes to you, narrowing only (default collab; managed or anything wider is refused - only the user can widen it in the Web UI). The result lists readiness: which of say / decide / launch / assign are not usable yet and what is missing.
 - say {text, branch?}: send a message. Main -> branch needs the branch to expose "say" (the default for branches created from the Web UI or by you); branch -> main is always allowed. The message lands in the other side's inbox (read it with workflow_context(action:"inbox")); it never blocks and needs no reply. Limits: 60 messages per hour, at most 20 unread messages to the same receiver — merge small updates into fewer, complete messages.
 - read {branch?, limit?}: (main only) the branch's most recent rounds of reports, cut down to what it exposes: summary = one line per round, full = whole text (no images), off = refused with the reason.
 - close {branch}: (main only) end a branch: the branch's agent is told to wrap up, and you can no longer message it or read its history. Requests of that branch still waiting for you are handed to the user, and the tasks you handed to it that it has not delivered yet (todo / doing) come back to you (returned_tasks; delivered ones stay with you for acceptance). The user keeps the whole relationship and the branch's conversation in the Web UI.
@@ -1160,8 +1205,10 @@ The branch is told about each change once, in the "params:" line of its next rec
 	}
 
 	tools = append(tools, usageGuideToolDefinitions(perms)...)
+	tools = append(tools, searchToolDefinitions(perms)...)
 	tools = append(tools, terminalToolDefinitions(perms)...)
 	tools = append(tools, presetRunToolDefinitions(perms)...)
+	tools = append(tools, projectArchiveToolDefinitions(perms)...)
 
 	return tools
 }

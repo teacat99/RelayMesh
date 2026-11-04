@@ -19,8 +19,11 @@ type assignEnv struct {
 }
 
 // newAssignEnv 造一个项目 a（目录 /home/user/a），同一张板上有：wf-main（主会话）、wf-b1 / wf-b2 / wf-b3（它的三个分支）、
-// wf-other（无关的普通 Agent）、wf-mgr（项目管理 Agent）；wf-solo 在项目外（独立板），也被挂成 wf-main 的分支。
+// wf-other（无关的普通 Agent）、wf-mgr（项目管理 Agent）；wf-solo 的会话目录在项目外（没登记进任何项目），也被挂成 wf-main 的分支。
 // 分支的开放范围：b1 协作（任务 = 派单）、b2 仅可见（任务 = 只读）、b3 协作、solo 协作。
+//
+// wf-solo 没有任何任务，所以沿用主会话的项目板（#284），与另外三个分支一样「同板」；要造「不同板」的分支用 legacyBranch
+// （钉在自己独立板上的老分支）或另挑一个登记在别的项目里的工作流。
 func newAssignEnv(t *testing.T) *assignEnv {
 	t.Helper()
 	st, ctx := projTestStore(t)
@@ -44,6 +47,27 @@ func newAssignEnv(t *testing.T) *assignEnv {
 		}
 	}
 	return &assignEnv{st: st, ctx: ctx}
+}
+
+// legacyBranch 造一个「老分支」：它在被挂成 wf-main 的分支之前，已经在自己的独立任务板上建了 tasks 个任务（会话目录是 /tmp/<wf>，没登记进任何项目）。
+// 沿用主会话的板（#284）只管没有钉在别处的分支；钉在自己独立板上的老分支（#280 的 slot-5 事故就是这样来的）仍然留在原板，要如实说「钉住」。
+// modules 是挂成分支之前建的规划节点名（只钉住规划节点、没有任务的情形）。
+// 要用在关系集合里（mainActor 取的 Branches）的话，必须在 mainActor 之前调用。
+func (e *assignEnv) legacyBranch(t *testing.T, wf string, tasks int, modules ...string) {
+	t.Helper()
+	seedWorkflowDir(t, e.st, wf, "devhost", "/tmp/"+wf, time.Now())
+	human := WorkActor{Kind: model.WorkActorHuman}
+	for i := 1; i <= tasks; i++ {
+		mustCreate(t, e.st, WorkItemInput{WorkflowID: wf, Title: fmt.Sprintf("分支自己的任务%d", i)}, human)
+	}
+	for _, name := range modules {
+		if _, err := e.st.CreateWorkModule(e.ctx, wf, 0, name, ""); err != nil {
+			t.Fatalf("建规划节点 %s: %v", name, err)
+		}
+	}
+	if _, err := e.st.LinkBranch(e.ctx, LinkBranchInput{ParentWorkflowID: "wf-main", BranchWorkflowID: wf, CreatedBy: model.BranchCreatedByHuman, SkipRateLimit: true}); err != nil {
+		t.Fatalf("LinkBranch %s: %v", wf, err)
+	}
 }
 
 // mainActor 是此刻的主会话 wf-main：关系集合现查（改了开放范围、结束了分支之后要重新取）。
@@ -248,9 +272,10 @@ func TestMainAssignAuditMode(t *testing.T) {
 	}
 }
 
-// 人、管理 Agent、off 档不受影响；独立板上的分支：权限放行，但同板检查照常拒绝，错误是 InvalidInput 而不是 Forbidden。
+// 人、管理 Agent、off 档不受影响；独立板上的分支（钉在自己板上的老分支）：权限放行，但同板检查照常拒绝，错误是 InvalidInput 而不是 Forbidden。
 func TestBranchAssignDoesNotChangeOtherRoles(t *testing.T) {
 	e := newAssignEnv(t)
+	e.legacyBranch(t, "wf-legacy", 1)
 	human := WorkActor{Kind: model.WorkActorHuman}
 	main := e.mainActor(t, WorkPolicyEnforce)
 	it := mustCreate(t, e.st, WorkItemInput{WorkflowID: "wf-main", Title: "t"}, main)
@@ -271,12 +296,18 @@ func TestBranchAssignDoesNotChangeOtherRoles(t *testing.T) {
 		t.Fatalf("off 档: %+v %v", res.Item, res.Violations)
 	}
 	// 独立板上的分支：权限判定通过（创建时带承接者的路径先判权限、后查同板），但承接者不在这张板上，报的是 InvalidInput 而不是 Forbidden。
-	_, err := e.st.CreateWorkItem(e.ctx, WorkItemInput{WorkflowID: "wf-main", Title: "t2", Assignee: "wf-solo"}, main)
+	_, err := e.st.CreateWorkItem(e.ctx, WorkItemInput{WorkflowID: "wf-main", Title: "t2", Assignee: "wf-legacy"}, main)
 	if ae, ok := err.(*AppError); !ok || ae.Kind != ErrInvalidInput || !strings.Contains(ae.Message, "不在这张任务板上") {
 		t.Fatalf("独立板上的分支：应是同板检查报错: %v", err)
 	}
 	it2 := mustCreate(t, e.st, WorkItemInput{WorkflowID: "wf-main", Title: "t3"}, main)
-	updateErr(t, e.st, it2.ID, WorkItemPatch{Assignee: sp("wf-solo")}, main, ErrInvalidInput, "不在这张任务板上")
+	updateErr(t, e.st, it2.ID, WorkItemPatch{Assignee: sp("wf-legacy")}, main, ErrInvalidInput, "不在这张任务板上")
+
+	// 目录没登记、也没有任务的分支（wf-solo）沿用主会话的板（#284）：同板检查通过，派单成功。
+	res := mustUpdate(t, e.st, it2.ID, WorkItemPatch{Assignee: sp("wf-solo")}, main)
+	if res.Item.AssigneeWorkflowID != "wf-solo" || res.Item.AssignedByWorkflowID != "wf-main" || res.Item.ClaimState != model.WorkClaimOffered {
+		t.Fatalf("沿用主会话板的分支应能被派单: %+v", res.Item)
+	}
 }
 
 // 规则矩阵：branchAssignCheck 的每一格。
@@ -460,6 +491,7 @@ func TestCloseBranchNoticesByHuman(t *testing.T) {
 // 分支概况里的「派单」状态：开没开（开放范围里「任务」= 派单）、是否与主会话同在一张板上；已结束的分支没有这项。
 func TestBranchBriefAssign(t *testing.T) {
 	e := newAssignEnv(t)
+	e.legacyBranch(t, "wf-legacy", 2)
 	assignOf := func() map[string]*BranchAssign {
 		t.Helper()
 		links, err := e.st.ActiveBranchLinks(e.ctx, "wf-main")
@@ -474,15 +506,28 @@ func TestBranchBriefAssign(t *testing.T) {
 	}
 	want := map[string]BranchAssign{
 		"wf-b1": {Open: true, BoardShared: true}, "wf-b2": {Open: false, BoardShared: true},
-		"wf-b3": {Open: true, BoardShared: true}, "wf-solo": {Open: true, BoardShared: false},
+		"wf-b3": {Open: true, BoardShared: true},
+		// wf-solo 的会话目录在项目外、名下没有任务：沿用主会话的板（#284），与同板的行一样不多出任何字段。
+		"wf-solo": {Open: true, BoardShared: true},
+		// 不同板的行多出「为什么」（#280）：wf-legacy 名下的两个任务把它钉在自己的独立板上；说明文字单独核对。
+		"wf-legacy": {Open: true, BoardShared: false, BoardReason: BoardWhyPinnedByTasks},
 	}
 	got := assignOf()
 	if len(got) != len(want) {
 		t.Fatalf("概况数 = %d，期望 %d: %+v", len(got), len(want), got)
 	}
 	for wf, w := range want {
-		if got[wf] == nil || *got[wf] != w {
-			t.Errorf("%s 的 assign = %+v，期望 %+v", wf, got[wf], w)
+		if got[wf] == nil {
+			t.Errorf("%s 没有 assign", wf)
+			continue
+		}
+		g := *got[wf]
+		if wf == "wf-legacy" {
+			mustContain(t, "wf-legacy 的 board_note", g.BoardNote, "分支名下已有 2 个任务", "自己的独立任务板", "分支的会话目录现在没有登记进任何项目")
+			g.BoardNote = ""
+		}
+		if g != w {
+			t.Errorf("%s 的 assign = %+v，期望 %+v", wf, g, w)
 		}
 	}
 	raw, err := json.Marshal(got["wf-b1"])

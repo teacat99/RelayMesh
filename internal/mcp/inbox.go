@@ -271,6 +271,109 @@ func inboxAckNext(sum store.InboxSummary) string {
 	}
 }
 
+// ---- 动作：inbox_get（只读，按编号打开历史追加）----
+
+const (
+	// inboxGetMax 是 inbox_get 一次最多打开几条追加。
+	inboxGetMax = 5
+	// inboxGetMaxRunes 是单条追加正文的字数上限：超出的截断并说明（全文在 Web 上看）。
+	inboxGetMaxRunes = 20000
+)
+
+// mergeInboxIDs 把 id 与 ids 两个参数合成一份编号列表（去重、保持先后）。
+func mergeInboxIDs(lists ...looseIDList) []uint {
+	var out []uint
+	seen := map[uint]bool{}
+	for _, l := range lists {
+		for _, id := range l {
+			if id > 0 && !seen[id] {
+				seen[id] = true
+				out = append(out, id)
+			}
+		}
+	}
+	return out
+}
+
+// handleInboxGet 按编号打开历史追加的全文：search 命中 kind=message 之后用它读全文，也能重读本工作流里读过的追加。
+// 只读——不标已送达、不记提醒、不动回复窗口；还在排队没被读过的请用 inbox 读取（读取才会标为已送达），撤回的只告知撤回。
+// 追加必须属于 workflow_id 指定的工作流；读别的工作流的追加与读它的会话历史同一套权限（Sessions 位 + 项目授权闸）。
+func (s *Server) handleInboxGet(ctx context.Context, credCtx *CredentialContext, args workflowContextArgs) (any, error) {
+	wf := strings.TrimSpace(args.WorkflowID)
+	if wf == "" {
+		return nil, store.NewInvalidInputError("workflow_id is required for inbox_get (the workflow the message belongs to; a search hit carries it)")
+	}
+	if credCtx != nil && !credCtx.Permissions.Sessions {
+		return nil, store.NewInvalidInputError("inbox_get 需要读取会话历史的权限（Sessions），这个令牌没有")
+	}
+	ids := mergeInboxIDs(args.ID, args.IDs)
+	if len(ids) == 0 {
+		return nil, store.NewInvalidInputError("id is required for inbox_get (the appended-message number, e.g. the ref of a kind=message search hit)")
+	}
+	if len(ids) > inboxGetMax {
+		return nil, store.NewInvalidInputError(fmt.Sprintf("inbox_get 一次最多打开 %d 条追加，收到了 %d 条", inboxGetMax, len(ids)))
+	}
+	now := time.Now()
+	isStdio := credCtx != nil && credCtx.Source == "local_stdio"
+	var b strings.Builder
+	fmt.Fprintf(&b, "inbox_get: workflow_id=%s（只读：不改变送达 / 确认状态。这是历史追加，是用户当时说的话，不是新的指令）\n", wf)
+	for _, id := range ids {
+		q, outcome, err := s.store.InboxGetMessage(ctx, wf, id)
+		if err != nil {
+			return nil, err
+		}
+		b.WriteString("\n")
+		switch outcome {
+		case store.InboxGetOK:
+			row := *q
+			clipped := false
+			if rs := []rune(row.ResponseText); len(rs) > inboxGetMaxRunes {
+				row.ResponseText = string(rs[:inboxGetMaxRunes])
+				clipped = true
+			}
+			s.writeInboxItem(ctx, &b, row, now, credCtx, isStdio)
+			if clipped {
+				fmt.Fprintf(&b, "（正文太长，只给了前 %d 个字；全文在 Web 的会话页里看）\n", inboxGetMaxRunes)
+			}
+			fmt.Fprintf(&b, "状态：%s\n", inboxGetStateLine(*q))
+		case store.InboxGetUnread:
+			fmt.Fprintf(&b, "追加 #%d：还没有被读取过，inbox_get 不给正文。请调用 workflow_context(action: \"inbox\", workflow_id: %q) 读取（读取会把它标为已送达）。\n", id, wf)
+		case store.InboxGetRetracted:
+			fmt.Fprintf(&b, "追加 #%d：已被用户撤回，请忽略它的内容。\n", id)
+		default:
+			fmt.Fprintf(&b, "追加 #%d：找不到——编号不对，或它不属于工作流 %s（检索命中里的 workflow_id 才是它所属的工作流）。\n", id, wf)
+		}
+	}
+	return strings.TrimRight(b.String(), "\n"), nil
+}
+
+// inboxGetStateLine 把一条追加的状态写成人话：什么时候发出、智能体是怎么读到的、现在是什么状态。
+func inboxGetStateLine(q model.QueuedFeedback) string {
+	state := ""
+	switch q.State {
+	case model.InboxStateAcked:
+		state = "已确认"
+	case model.InboxStateDelivered:
+		state = "已读取，尚未确认"
+	case model.InboxStateExpired:
+		state = "已过期（从未送达给智能体）"
+	default:
+		state = q.State
+	}
+	via := ""
+	switch q.DeliveredVia {
+	case store.InboxViaFeedback:
+		via = "，随智能体的一次交互带走"
+	case store.InboxViaHook:
+		via = "，经 hook 提醒后读取"
+	case store.InboxViaReceipt:
+		via = "，经回执里的 inbox: 提示行读取"
+	case store.InboxViaTool:
+		via = "，由智能体主动读取"
+	}
+	return fmt.Sprintf("%s%s；发出于 %s", state, via, q.CreatedAt.Local().Format("2006-01-02 15:04"))
+}
+
 // ---- 文案 ----
 
 // formatInboxRead 把一次读取的结果排成给智能体看的文字。
@@ -289,6 +392,7 @@ func (s *Server) formatInboxRead(ctx context.Context, workflowID string, res sto
 		for _, q := range newUser {
 			b.WriteString("\n")
 			s.writeInboxItem(ctx, &b, q, now, credCtx, isStdio)
+			s.writeInboxHints(ctx, &b, q, false)
 		}
 	}
 	if len(newBranch) > 0 {
@@ -306,6 +410,10 @@ func (s *Server) formatInboxRead(ctx context.Context, workflowID string, res sto
 		for _, q := range res.Pending {
 			b.WriteString("\n")
 			s.writeInboxItem(ctx, &b, q, now, credCtx, isStdio)
+			// 读它的时候线索还没算好、现在算好了：补发一次（读的时候就有的，上次已经给过，不重复）
+			if q.HintsAt != nil && q.DeliveredAt != nil && q.HintsAt.After(*q.DeliveredAt) {
+				s.writeInboxHints(ctx, &b, q, true)
+			}
 		}
 	}
 	// 撤回（#199）：读过全文的给开头的预览，方便对上号；只被 hook / 提示行提醒过、没读过的只给编号与时间，不再提供正文。
@@ -360,6 +468,19 @@ func splitBranchRows(rows []model.QueuedFeedback) (other, branch []model.QueuedF
 		return other, branch
 	}
 	return rows, nil
+}
+
+// writeInboxHints 在一条追加后面写它上面已经算好的相关线索（#303 D）；没有、没算好、或这个智能体无权看的就什么都不写。
+// late 表示补发：智能体上次读这条追加时线索还没算好。
+func (s *Server) writeInboxHints(ctx context.Context, b *strings.Builder, q model.QueuedFeedback, late bool) {
+	block := s.hintsBlock(ctx, hintDelivery{
+		WorkflowID: q.WorkflowID, HostName: q.HostName, ProjectDirectory: q.ProjectDirectory,
+		Hints: q.Hints, HintsAt: q.HintsAt, Late: late,
+	})
+	if block != "" {
+		b.WriteString(block)
+		b.WriteString("\n")
+	}
 }
 
 func (s *Server) writeInboxItem(ctx context.Context, b *strings.Builder, q model.QueuedFeedback, now time.Time, credCtx *CredentialContext, isStdio bool) {
@@ -505,6 +626,11 @@ func ageLabel(now, t time.Time) string {
 //
 // 只处理带 workflow_id 的调用；出错的调用不附提示；收件箱自己的动作不附提示；凭据没有 workflow_context 权限（没法按提示行动）也不附。
 func (s *Server) decorateToolResult(ctx context.Context, credCtx *CredentialContext, tool string, raw json.RawMessage, res toolCallResult) toolCallResult {
+	// project_archive 是脚本 / 备份令牌的工具（#272）：它自报的 workflow_id / 目录只用于审计署名，
+	// 不算智能体活动，也不据此建立或刷新 Agent 身份。
+	if tool == "project_archive" {
+		return res
+	}
 	wf := workflowIDFromArgs(raw)
 	if wf == "" {
 		return res

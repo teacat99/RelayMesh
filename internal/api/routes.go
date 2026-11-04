@@ -15,14 +15,17 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/teacat99/RelayMesh/v2/internal/config"
+	"github.com/teacat99/RelayMesh/v2/internal/embedding"
 	"github.com/teacat99/RelayMesh/v2/internal/mcp"
 	"github.com/teacat99/RelayMesh/v2/internal/model"
 	"github.com/teacat99/RelayMesh/v2/internal/ntfy"
 	"github.com/teacat99/RelayMesh/v2/internal/oauth"
+	"github.com/teacat99/RelayMesh/v2/internal/semantic"
 	"github.com/teacat99/RelayMesh/v2/internal/store"
 	"github.com/teacat99/RelayMesh/v2/internal/terminal"
 )
@@ -41,15 +44,47 @@ type APIHandler struct {
 	askNotifier askNotifier // 请示转交 / 升级给用户时的「新请示」通知出口（通知闸）；NewServer 里接线，可为 nil
 
 	chat *chat.Service // 统一消息流（conversations.go）；懒创建
+
+	// archiveBusy 保证同一时刻只有一个项目归档导出在读库（project_archive.go）：库只有一个连接，两个大导出会互相拖慢全站。
+	archiveBusy atomic.Bool
+	// archives 是 MCP 令牌导出归档的登记簿（一次性下载票据与限额，archive_registry.go）；只在内存里。
+	archives *archiveRegistry
+
+	// semantic 是可选语义检索的配置 / 密钥 / 外呼 / 用量（search_semantic.go）。创建它不启动协程、不外呼；
+	// 默认关闭时整个进程对嵌入服务的外呼次数为零。
+	semantic *embedding.Service
+	// semctl 是语义检索的运行控制器（向量库、后台嵌入流水线、内存索引与查询，internal/semantic）。
+	// 创建它不启动协程、不外呼；只有总开关打开且范围里有项目时才会有工作协程（Server.Start 里按持久化的设置恢复）。
+	semctl *semantic.Controller
+
+	// browserDiag 是浏览器自报崩溃入口的限流状态（browser_diag.go）；只在内存里，零值可用。
+	browserDiag browserDiagState
 }
 
 func NewAPIHandler(cfg *config.Config, st *store.Store, mcpServer *mcp.Server, broker *SSEBroker) *APIHandler {
-	return &APIHandler{
+	emb := newSemanticService(cfg, st)
+	// 「查询向量外发」的每分钟上限跟着用户在设置里调的「语义检索合计额度」走（#303 C）；读不到就用默认值，不挡启动。
+	quota, qerr := st.AgentSearchQuota(context.Background())
+	if qerr != nil {
+		log.Printf("[search] 读取智能体检索额度失败，语义查询限速先用默认值：%v", qerr)
+		quota = store.DefaultAgentSearchQuota()
+	}
+	h := &APIHandler{
 		cfg:       cfg,
 		store:     st,
 		mcpServer: mcpServer,
 		broker:    broker,
+		archives:  newArchiveRegistry(),
+		semantic:  emb,
+		semctl:    semantic.NewController(semantic.Options{Store: st, Embed: emb, QueriesPerMinute: quota.SemanticGlobalPerMinute}),
 	}
+	if mcpServer != nil {
+		mcpServer.SetArchiveExporter(h.archiveExporter())
+		// search 工具（#274）的语义检索入口：与网页用的是同一个控制器，同意范围、凭据遮蔽、预算与回源核对都在它里面；
+		// 智能体能不能用由设置里的「允许智能体使用语义检索」另行把关（默认关）。
+		mcpServer.SetSemanticQuerier(h.semctl)
+	}
+	return h
 }
 
 func (h *APIHandler) GetCurrentSession(c *gin.Context) {
@@ -463,6 +498,8 @@ func (h *APIHandler) SubmitFeedback(c *gin.Context) {
 	payload := h.sessionPayload(session)
 	h.mcpServer.NotifySessionCompleted(session)
 	h.broker.Broadcast("session_completed", payload)
+	// 相关线索（#303 D）：后台按这条回复的含义找几条可能相关的旧内容；不等、不影响这次提交
+	h.startHints(session.WorkflowID, req.ResponseText, 0, session.ID)
 
 	c.JSON(http.StatusOK, gin.H{"status": "ok", "session": payload})
 }
@@ -565,6 +602,7 @@ func (h *APIHandler) deliverWorkflowFeedback(ctx context.Context, workflowID str
 		h.mcpServer.NotifySessionCompleted(sess)
 		h.broker.Broadcast("session_completed", payload)
 		h.ccBranchNote(ctx, workflowID, in.ResponseText, in.UserMessages, len(in.Images))
+		h.startHints(workflowID, in.ResponseText, 0, sess.ID) // 相关线索（#303 D）：后台算，不等
 		return &workflowDelivery{Session: payload}, nil
 	}
 
@@ -582,6 +620,7 @@ func (h *APIHandler) deliverWorkflowFeedback(ctx context.Context, workflowID str
 	// 事件里只带标识与状态，不带图片：收到事件的页面会自己重新拉取收件箱
 	h.broker.Broadcast("queued_feedback_updated", gin.H{"workflow_id": workflowID, "id": q.ID, "state": q.State})
 	h.ccBranchNote(ctx, workflowID, in.ResponseText, in.UserMessages, len(in.Images))
+	h.startHints(workflowID, in.ResponseText, q.ID, "") // 相关线索（#303 D）：后台算，不等
 	return &workflowDelivery{Queued: q}, nil
 }
 
@@ -1366,7 +1405,13 @@ func (h *APIHandler) ListCredentials(c *gin.Context) {
 		_, _ = h.store.EnsureEnvMCPCredential(c.Request.Context(), h.cfg.MCPToken)
 	}
 
-	creds, err := h.store.ListVisibleCredentials(c.Request.Context())
+	// 手动创建的令牌 + OAuth 授权创建、授权仍有效的凭据（#286）：同一份列表、同一套编辑。
+	creds, err := h.store.ListManageableCredentials(c.Request.Context())
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	oauthGrants, err := h.store.OAuthGrantsByCredentialIDs(c.Request.Context(), oauthOwnedIDs(creds))
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -1392,12 +1437,17 @@ func (h *APIHandler) ListCredentials(c *gin.Context) {
 		TokenWeakness string `json:"token_weakness"`
 
 		TerminalHosts   []string             `json:"terminal_hosts"`
+		ArchiveProjects []uint               `json:"archive_projects"`
 		TerminalModeCap string               `json:"terminal_mode_cap"`
 		TerminalLimits  model.TerminalLimits `json:"terminal_limits"`
 		ExpiresAt       *string              `json:"expires_at"`
 		AllowedCIDRs    []string             `json:"allowed_cidrs"`
 		LastUsedAt      *string              `json:"last_used_at"`
 		LastUsedIP      string               `json:"last_used_ip"`
+
+		// OAuth 授权创建的凭据带上授权来源（连接器名、授权时间、刷新令牌的到期）；普通令牌为 null。
+		// 这类凭据没有可显示或可复制的令牌（连接器持有的是它自己的访问令牌），token 一律为空串。
+		OAuth *oauthCredentialInfo `json:"oauth"`
 	}
 	formatTime := func(t *time.Time) *string {
 		if t == nil {
@@ -1415,10 +1465,20 @@ func (h *APIHandler) ListCredentials(c *gin.Context) {
 	result := make([]maskedCred, 0, len(creds))
 	for _, cr := range creds {
 		isEnv := (h.cfg.MCPToken != "" && cr.Token == h.cfg.MCPToken) || cr.Name == "MCP Token (环境变量)"
+		maskedToken, weakness := store.MaskToken(cr.Token), config.MCPTokenWeakness(cr.Token)
+		var oauthInfo *oauthCredentialInfo
+		if cr.IsOAuthOwned() {
+			g, live := oauthGrants[cr.ID]
+			if !live {
+				continue // 读列表与读授权之间刚好被撤销：不再列出
+			}
+			oauthInfo = newOAuthCredentialInfo(g)
+			maskedToken, weakness = "", "" // 随机占位值，从不对外；强度也无从谈起
+		}
 		result = append(result, maskedCred{
 			ID:              cr.ID,
 			Name:            cr.Name,
-			Token:           store.MaskToken(cr.Token),
+			Token:           maskedToken,
 			HostName:        cr.HostName,
 			IsActive:        cr.IsActive,
 			Permissions:     cr.Permissions,
@@ -1428,14 +1488,16 @@ func (h *APIHandler) ListCredentials(c *gin.Context) {
 			UpdatedAt:       cr.UpdatedAt.Format(time.RFC3339),
 			Tier:            mcp.TierForPermissions(cr.Permissions),
 			Capability:      cr.Capability,
-			TokenWeakness:   config.MCPTokenWeakness(cr.Token),
+			TokenWeakness:   weakness,
 			TerminalHosts:   nonNil(cr.TerminalHosts),
+			ArchiveProjects: append([]uint{}, cr.ArchiveProjects...),
 			TerminalModeCap: cr.TerminalModeCap,
 			TerminalLimits:  cr.TerminalLimits,
 			ExpiresAt:       formatTime(cr.ExpiresAt),
 			AllowedCIDRs:    nonNil(cr.AllowedCIDRs),
 			LastUsedAt:      formatTime(cr.LastUsedAt),
 			LastUsedIP:      cr.LastUsedIP,
+			OAuth:           oauthInfo,
 		})
 	}
 
@@ -1449,13 +1511,15 @@ func (h *APIHandler) GetCredential(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid credential id"})
 		return
 	}
-	cred, err := h.store.GetCredential(c.Request.Context(), uint(id))
+	cred, grant, err := h.store.GetCredentialIfManageable(c.Request.Context(), uint(id))
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
 		return
 	}
-	if cred.Hidden {
-		c.JSON(http.StatusNotFound, gin.H{"error": "credential not found"})
+	if grant != nil {
+		// OAuth 授权创建的凭据：没有可显示的令牌，带上授权来源。
+		cred.Token = ""
+		c.JSON(http.StatusOK, gin.H{"credential": cred, "oauth": newOAuthCredentialInfo(*grant)})
 		return
 	}
 	cred.Token = store.MaskToken(cred.Token)
@@ -1473,8 +1537,19 @@ func (h *APIHandler) CreateCredential(c *gin.Context) {
 		return
 	}
 
-	if carriesTerminal(&req) && !h.requireTerminalUnlock(c) {
+	if (carriesTerminal(&req) || carriesArchive(&req)) && !h.requireTerminalUnlock(c) {
 		return
+	}
+	// 项目归档导出名单里的项目必须真实存在（项目归档导出，#272）。
+	if len(req.ArchiveProjects) > 0 {
+		ids, nerr := store.NormalizeArchiveProjects([]uint(req.ArchiveProjects))
+		if nerr == nil {
+			nerr = h.checkArchiveProjectsExist(c.Request.Context(), ids, nil)
+		}
+		if nerr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": nerr.Error()})
+			return
+		}
 	}
 	// 一把新令牌直接带着「允许整个文件系统」：同样要求刚刚重新输入过密码（见 requireFreshTerminalUnlock）。
 	wholeFS := model.EffectiveWholeFS(req.Permissions, req.TerminalLimits)
@@ -1496,6 +1571,7 @@ func (h *APIHandler) CreateCredential(c *gin.Context) {
 	}
 
 	fullToken := req.Token
+	h.auditArchiveGrantChange(c.Request.Context(), nil, &req)
 	if wholeFS {
 		h.terminal.FilesScopeChanged(c.GetString("auth_subject"), c.ClientIP(), terminal.ResultOK, wholeFSLabel(&req)+"：开启「允许整个文件系统」（新建）")
 	}
@@ -1526,7 +1602,8 @@ func (h *APIHandler) UpdateCredential(c *gin.Context) {
 	delete(body, "created_at")
 
 	// 授予或放宽终端能力（等同于在远端机器上执行命令）需要二次解锁；停用 / 清空主机授权等收紧操作只需登录。
-	before, err := h.store.GetCredentialIfVisible(c.Request.Context(), uint(id))
+	// OAuth 授权创建的凭据也在这里改（#286）：同一套校验、同一套二次解锁、同一套审计；改动在连接器的下一次调用就生效。
+	before, grant, err := h.store.GetCredentialIfManageable(c.Request.Context(), uint(id))
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "credential not found"})
 		return
@@ -1537,6 +1614,19 @@ func (h *APIHandler) UpdateCredential(c *gin.Context) {
 	// 让令牌从「没有」变成「有」整个文件系统的访问：还要求刚刚重新输入过密码；关闭、收窄不需要（刹车只需登录）。
 	if credentialUpdateGrantsWholeFS(before, body) && !h.requireFreshTerminalUnlock(c, wholeFSSubject(before, uint(id))) {
 		return
+	}
+
+	// 项目归档导出名单里新加入的项目必须真实存在（#272）；先于 store 校验，给出点名项目的错误。
+	// OAuth 授权创建的凭据不开放归档导出：非空名单一律由 store 拒绝（说明原因），不必先去核对项目是否存在。
+	if raw, ok := body["archive_projects"]; ok && grant == nil {
+		ids, perr := store.ParseArchiveProjects(raw)
+		if perr == nil {
+			perr = h.checkArchiveProjectsExist(c.Request.Context(), ids, before.ArchiveProjects)
+		}
+		if perr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": perr.Error()})
+			return
+		}
 	}
 
 	// permissions 需特殊处理：从 map 转为 Permissions struct
@@ -1555,7 +1645,14 @@ func (h *APIHandler) UpdateCredential(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	cred.Token = store.MaskToken(cred.Token)
+	if grant != nil {
+		cred.Token = "" // OAuth 授权创建的凭据没有可显示的令牌
+	} else {
+		cred.Token = store.MaskToken(cred.Token)
+	}
+
+	// 能导出哪些项目的归档发生了变化：每个项目的审计里记一条授予 / 收回（#272）。
+	h.auditArchiveGrantChange(c.Request.Context(), before, cred)
 
 	// 「允许整个文件系统」是否生效发生了变化（开启或关闭）：写审计，开启与关闭都留痕。
 	if was, now := wholeFSEffective(before), model.EffectiveWholeFS(cred.Permissions, cred.TerminalLimits); was != now {
@@ -1579,9 +1676,14 @@ func (h *APIHandler) DeleteCredential(c *gin.Context) {
 		return
 	}
 
-	targetCred, err := h.store.GetCredentialIfVisible(c.Request.Context(), uint(id))
+	targetCred, grant, err := h.store.GetCredentialIfManageable(c.Request.Context(), uint(id))
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "credential not found"})
+		return
+	}
+	if grant != nil {
+		// OAuth 授权创建的凭据：「删除」的含义是撤销授权（连接器需要重新授权），凭据行本身留在库里作历史依据。
+		h.revokeOAuthOwnedCredential(c, targetCred, grant)
 		return
 	}
 	if (h.cfg.MCPToken != "" && targetCred.Token == h.cfg.MCPToken) || targetCred.Name == "MCP Token (环境变量)" {
@@ -1594,6 +1696,7 @@ func (h *APIHandler) DeleteCredential(c *gin.Context) {
 		return
 	}
 
+	h.auditArchiveGrantChange(c.Request.Context(), targetCred, nil)
 	h.terminal.MCPCredentialChanged(uint(id), "deleted")
 	h.broker.Broadcast("credentials_updated", gin.H{"id": id, "action": "delete"})
 	c.JSON(http.StatusOK, gin.H{"status": "ok"})
@@ -1609,6 +1712,11 @@ func (h *APIHandler) RegenerateCredentialToken(c *gin.Context) {
 
 	targetCred, err := h.store.GetCredentialIfVisible(c.Request.Context(), uint(id))
 	if err != nil {
+		// 管理页里看得见的 OAuth 授权凭据：说清楚它没有令牌；看不见的隐藏凭据仍按「未找到」。
+		if _, g, merr := h.store.GetCredentialIfManageable(c.Request.Context(), uint(id)); merr == nil && g != nil {
+			c.JSON(http.StatusBadRequest, oauthNoTokenBody())
+			return
+		}
 		c.JSON(http.StatusNotFound, gin.H{"error": "credential not found"})
 		return
 	}
@@ -1618,7 +1726,7 @@ func (h *APIHandler) RegenerateCredentialToken(c *gin.Context) {
 	}
 
 	// 重新生成会把新的完整令牌返回给调用者；带终端能力的令牌，取走它等同于取走一把执行命令的钥匙。
-	if carriesTerminal(targetCred) && !h.requireTerminalUnlock(c) {
+	if (carriesTerminal(targetCred) || carriesArchive(targetCred)) && !h.requireTerminalUnlock(c) {
 		return
 	}
 

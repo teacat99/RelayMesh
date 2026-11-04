@@ -447,6 +447,134 @@ export interface SessionEnableResult {
   prefs: TerminalPrefsView
 }
 
+// ---------- 会话页「GUI 唤醒」（#295 后端，#300 网页入口） ----------
+// 把唤醒词输进装着 Cursor 的那台主机上 Cursor「Agents」窗口里的这个会话（续聊）。读（目标配置、预览、只读探查）登录即可；
+// 写（改目标配置）与发送需要刚刚解锁；没有 MCP 工具（模型不能触发它）。本期只做续聊（resume），不做新开会话、自动 / 定时 / 批量。
+
+/** 唤醒词的来源：template = 渲染现有的唤醒词模板（与 CLI 唤醒同一套文字，默认）；plain = 只发一句「继续」（只对续聊开放）。 */
+export type GuiTextMode = 'template' | 'plain'
+
+/** 一个工作流专属的 GUI 唤醒目标（与服务端 store.GuiWakeTarget 一致）。 */
+export interface GuiWakeTarget {
+  id: string
+  workflow_id: string
+  /** 装着 Cursor 的那台主机的机器码。 */
+  host: string
+  /** Cursor 侧栏里的仓库分组（repo:github.com/owner/name）；续聊可空。 */
+  repo?: string
+  text_mode?: GuiTextMode | string
+}
+
+/** 没有专属目标的工作流使用的默认目标。 */
+export interface GuiWakeDefault {
+  host: string
+  repo?: string
+  text_mode?: GuiTextMode | string
+}
+
+/** 整份目标配置（读写都是整份；没配过时 targets 是空列表）。 */
+export interface GuiWakeConfig {
+  targets: GuiWakeTarget[]
+  default?: GuiWakeDefault | null
+}
+
+export interface GuiWakeTargetsResponse {
+  config: GuiWakeConfig
+  limits: { max_targets: number }
+}
+
+/** 此刻点「发送」会被拒绝的一个原因（预览里列出，真正发送时服务端再判断一次，口径相同）。 */
+export interface GuiWakeIssue {
+  code: string
+  message: string
+}
+
+/** 解析出来的目标：唤醒词会被输进哪台主机上的 Cursor。source 是专属目标的编号，或 default（默认目标）。 */
+export interface GuiWakeTargetView {
+  host: string
+  host_name?: string
+  online: boolean
+  repo?: string
+  text_mode: GuiTextMode | string
+  source: string
+}
+
+/** 只读预览：会唤醒哪台主机、哪个会话、会输入什么文字，以及现在能不能发送、不能的原因。 */
+export interface GuiWakePreview {
+  workflow_id: string
+  action: string
+  target?: GuiWakeTargetView
+  conversation_id?: string
+  /** 将输入到 Cursor 会话里的唤醒词（它会作为一条用户消息出现在真实的对话里）。 */
+  text?: string
+  /** 文字取自哪一层模板：session / global / builtin（plain 模式没有层）。 */
+  text_layer?: string
+  text_chars: number
+  issues: GuiWakeIssue[]
+  warnings: string[]
+  can_run: boolean
+}
+
+/** 一次已经交给主机的 GUI 动作的结果：sent（点了发送且有证据）/ not_sent（点发送之前就失败，什么都没发生）/ unknown（可能已经发出，要人去窗口里核对）/ read（只读探查）。 */
+export type GuiWakeOutcome = 'sent' | 'not_sent' | 'unknown' | 'read'
+
+export interface GuiProbeCheck {
+  name: string
+  want: string
+  got: number
+  ok: boolean
+}
+
+export interface GuiProbeRow {
+  id: string
+  repo?: string
+  state?: string
+  selected?: boolean
+  mounted?: boolean
+}
+
+export interface GuiProbeComposer {
+  conv?: string
+  draft?: boolean
+  submit?: string
+  submit_state?: string
+}
+
+/** 主机上 Cursor 窗口的只读快照（不含标题与聊天内容）。 */
+export interface GuiProbeSnapshot {
+  reachable: boolean
+  browser?: string
+  pages: number
+  selectors?: string
+  selected?: string
+  blockers?: number
+  checks?: GuiProbeCheck[]
+  rows_total?: number
+  rows?: GuiProbeRow[]
+  repos?: Array<{ repo: string; rows: number; new_agents: number }>
+  composers?: GuiProbeComposer[]
+}
+
+export interface GuiWakeResult {
+  action: string
+  host: string
+  outcome: GuiWakeOutcome | string
+  code?: string
+  message?: string
+  conversation_id?: string
+  state?: string
+  evidence?: string[]
+  /** 给人看的提醒（输入框里可能留着草稿、窗口里选中的会话没有还原……）。 */
+  notes?: string[]
+  ms?: number
+  probe?: GuiProbeSnapshot
+}
+
+export interface GuiWakeRequest {
+  workflow_id: string
+  action: 'resume'
+}
+
 /** 「终端限高」对在线主机的覆盖情况：旧的会话守护进程不认识这项设置（升级只换 Agent、不会重启守护进程）。 */
 export interface RecordLinesCoverage {
   online: number
@@ -577,6 +705,16 @@ export interface HostView {
   upgrade_kind?: UpgradeKind
   /** 两边都有指纹且一致：版本号不同只是构建号不同，Agent 代码完全一致，不需要升级（此时不会有 upgrade_available）。 */
   up_to_date_by_rev?: boolean
+  /**
+   * 两边指纹不同，但「升级级别」登记表确认这段差异里没有一项对这台主机的系统需要升级（比如只改了别的系统的代码、只改了注释）：
+   * 不提醒升级，也不提供 Web 一键升级（此时不会有 upgrade_available；需要时仍可在主机上手动 agent upgrade）。
+   */
+  up_to_date_by_level?: boolean
+  /**
+   * 登记表里这段差异的说明，新的在前：有可升级的更新时是「升级后得到什么」，up_to_date_by_level 时是「差异是什么」；
+   * 太多时服务端把更早的折成最后一句「另有 N 项更早的改动」。两边的指纹有一边没登记（旧 Agent / 开发构建）时没有。
+   */
+  upgrade_notes?: string[]
   /** 这台主机的升级窗口正开着：窗口期间，带着 ticket 的安装脚本地址可以取到 Agent 安装文件。 */
   upgrade_window?: UpgradeWindowView
   /**
@@ -1071,6 +1209,8 @@ async function call<T>(p: Promise<{ data: T }>): Promise<T> {
  * 这样几个回放标签同时加载（刷新、主机重新上线）时只是稍慢，不会互相挤出错误。
  */
 const SSH_TIMEOUT_MS = 45_000
+/** GUI 动作（探查 / 发送）要等主机上的 Agent 操作 Cursor 窗口：Hub 最多等 60 秒，这里比它多留一点，让 Hub 的「没有应答」结论能作为正常回复到达，而不是先被浏览器超时打断。 */
+const GUI_TIMEOUT_MS = 75_000
 
 const recordGate = new ReadGate({ isBusy: e => (e as { code?: string } | null)?.code === 'busy' })
 
@@ -1134,6 +1274,21 @@ export const terminalApi = {
    * 上一次还没结束 409 run_active，预设满了 409 launcher_limit，其余前置条件不满足回 409/400 + 可读原因，不会留下半成品预设。
    */
   sessionEnable: (body: SessionEnableRequest) => call(api.post<SessionEnableResult>('/terminal/session-enable', body)),
+
+  /** GUI 唤醒的整份目标配置（登录即可；没配过是空列表）与上限。 */
+  guiWakeTargets: () => call(api.get<GuiWakeTargetsResponse>('/terminal/gui-wake/targets')),
+  /** 整份覆盖目标配置（需要刚刚解锁）；写法不对 400 bad_targets，原因可以直接展示。 */
+  saveGuiWakeTargets: (cfg: GuiWakeConfig) => call(api.put<{ config: GuiWakeConfig }>('/terminal/gui-wake/targets', cfg)),
+  /** 只读预览（登录即可）：不碰主机、不产生记录。 */
+  guiWakePreview: (body: GuiWakeRequest) => call(api.post<{ preview: GuiWakePreview }>('/terminal/gui-wake/preview', body)),
+  /** 只读探查：让主机读一遍 Cursor 窗口的快照（不输入、不点击；登录即可）。 */
+  guiWakeProbe: (body: { host: string; conv?: string }) =>
+    call(api.post<{ result: GuiWakeResult }>('/terminal/gui-wake/probe', body, { timeout: GUI_TIMEOUT_MS })),
+  /**
+   * 发送一次（续聊，需要刚刚解锁）：请求已经交给主机就一律 200 + result，调用方必须看 result.outcome；
+   * 前置检查不通过（什么都没发生）才是 4xx + {error, code}。
+   */
+  guiWakeRun: (body: GuiWakeRequest) => call(api.post<{ result: GuiWakeResult }>('/terminal/gui-wake/run', body, { timeout: GUI_TIMEOUT_MS })),
 
   unlock: (password: string) => call(api.post<UnlockResponse>('/terminal/unlock', { password })),
   lock: () => call(api.post<{ ok: boolean }>('/terminal/lock')),

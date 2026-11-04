@@ -226,6 +226,141 @@ func TestUpgradeWindowsRefusesToUpgradeFromTheInstalledImage(t *testing.T) {
 	}
 }
 
+// TM1801 的第一次真实升级：旧实例刚被 /End 停掉，立刻到来的 /Run 报成功却没起进程（任务的策略是「实例已存在则忽略」），
+// 新 Agent 直到 3 分 50 秒后看门狗的触发点才被拉起来。升级现在要自己再启动一次。
+func TestUpgradeWindowsRetriesTheRunWhenTheFirstStartIsSwallowed(t *testing.T) {
+	f := newFakeWin(t, false)
+	env := testEnv(t)
+	if _, err := doInstallWindows(env, winCfg(t, common{user: true}), f.w); err != nil {
+		t.Fatal(err)
+	}
+	f.cmds = nil
+	f.ignoreRuns = 1 // 第 1 次启动被吞掉
+	newerExe(t, f)
+
+	res, err := doUpgradeWindows(env, f.w, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Started || res.RunAttempts != 2 {
+		t.Fatalf("应在第 2 次启动时看到进程: %+v", res)
+	}
+	if verbs := strings.Join(schtasksVerbs(f.cmds), ","); !strings.HasSuffix(verbs, "/End,/Run,/Run") {
+		t.Fatalf("应先停、再启动两次: %s", verbs)
+	}
+	if len(res.Notes) != 1 || !strings.Contains(res.Notes[0], "前 1 次启动没有拉起进程") || !strings.Contains(res.Notes[0], "第 2 次成功") {
+		t.Fatalf("应把重试如实写进提示: %v", res.Notes)
+	}
+	printWindowsUpgrade(env, res)
+	out := env.Stdout.(*syncBuffer).String()
+	if !strings.Contains(out, "状态      : 运行中") || strings.Contains(out, "看门狗") {
+		t.Fatalf("重试成功后不该再吓人，只需要如实提一句:\n%s", out)
+	}
+}
+
+func TestUpgradeWindowsStartsOnlyOnceWhenTheProcessAppearsImmediately(t *testing.T) {
+	f := newFakeWin(t, false)
+	env := testEnv(t)
+	if _, err := doInstallWindows(env, winCfg(t, common{user: true}), f.w); err != nil {
+		t.Fatal(err)
+	}
+	f.cmds = nil
+	newerExe(t, f)
+
+	res, err := doUpgradeWindows(env, f.w, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Started || res.RunAttempts != 1 || len(res.Notes) != 0 {
+		t.Fatalf("一次就起来时不该重试也不该有提示: %+v", res)
+	}
+	if verbs := strings.Join(schtasksVerbs(f.cmds), ","); strings.Count(verbs, "/Run") != 1 {
+		t.Fatalf("只应启动一次: %s", verbs)
+	}
+}
+
+func TestUpgradeWindowsGivesUpAfterThreeRunsAndExplainsTheWatchdog(t *testing.T) {
+	f := newFakeWin(t, false)
+	env := testEnv(t)
+	if _, err := doInstallWindows(env, winCfg(t, common{user: true}), f.w); err != nil {
+		t.Fatal(err)
+	}
+	f.cmds = nil
+	f.ignoreRuns = 99 // 一直起不来
+	newerExe(t, f)
+
+	res, err := doUpgradeWindows(env, f.w, false)
+	if err != nil {
+		t.Fatalf("程序已经换好，起不来不算升级失败（看门狗会兜底）: %v", err)
+	}
+	if res.Started || res.RunAttempts != winUpgradeRunAttempts {
+		t.Fatalf("应试满 %d 次仍没起来: %+v", winUpgradeRunAttempts, res)
+	}
+	if verbs := strings.Join(schtasksVerbs(f.cmds), ","); strings.Count(verbs, "/Run") != winUpgradeRunAttempts {
+		t.Fatalf("应恰好启动 %d 次: %s", winUpgradeRunAttempts, verbs)
+	}
+	printWindowsUpgrade(env, res)
+	out := env.Stdout.(*syncBuffer).String()
+	for _, want := range []string{"已启动 3 次", "看门狗", "每 5 分钟", "最迟约 5 分钟", "显示离线", "agent.log"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("输出里应有 %q:\n%s", want, out)
+		}
+	}
+	// 命令单独占一行（缩进），前面没有反引号等多余字符，PowerShell 里整行照抄就能运行。
+	if !strings.Contains(out, "\n    schtasks /Run /TN RelayMeshAgent-HOST_alice\n") || strings.ContainsRune(out, '`') {
+		t.Fatalf("应给出可直接粘贴的立即启动命令（独占一行、无反引号）:\n%s", out)
+	}
+}
+
+func TestUpgradeWindowsLaterRunFailureIsNotFatal(t *testing.T) {
+	f := newFakeWin(t, false)
+	env := testEnv(t)
+	if _, err := doInstallWindows(env, winCfg(t, common{user: true}), f.w); err != nil {
+		t.Fatal(err)
+	}
+	f.cmds = nil
+	f.ignoreRuns = 1
+	newerExe(t, f)
+	base, runs := f.w.run, 0
+	f.w.run = func(name string, args ...string) (string, error) {
+		if name == "schtasks" && len(args) > 0 && args[0] == "/Run" {
+			runs++
+			if runs == 2 { // 第 1 次被吞掉，第 2 次才报错
+				return "错误: 拒绝访问。", errors.New("exit status 1")
+			}
+		}
+		return base(name, args...)
+	}
+
+	res, err := doUpgradeWindows(env, f.w, false)
+	if err != nil {
+		t.Fatalf("前面已有一次启动请求被接受，后面的重试失败不该让升级报错: %v", err)
+	}
+	if res.Started || res.RunAttempts != 2 {
+		t.Fatalf("应在第 2 次失败后停止重试: %+v", res)
+	}
+	if len(res.Notes) != 1 || !strings.Contains(res.Notes[0], "第 2 次启动计划任务失败") || !strings.Contains(res.Notes[0], "看门狗") {
+		t.Fatalf("应记一条提示: %v", res.Notes)
+	}
+}
+
+func TestPrintWindowsUpgradeWhenStartedStaysQuiet(t *testing.T) {
+	env := testEnv(t)
+	printWindowsUpgrade(env, winUpgradeResult{
+		TaskName: "RelayMeshAgent-HOST_alice", BinPath: `C:\Apps\relaymesh-agent.exe`, Started: true, RunAttempts: 1,
+		HolderState: "kept", Notes: []string{"一条提示"},
+	})
+	out := env.Stdout.(*syncBuffer).String()
+	for _, want := range []string{"已升级 RelayMesh Agent 到 1.7.0-test", "状态      : 运行中", "没有动它", "提示：一条提示", "机器码与启用状态不变"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("输出里应有 %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "看门狗") || strings.Contains(out, "schtasks") {
+		t.Fatalf("起来了就不该提看门狗与启动命令:\n%s", out)
+	}
+}
+
 func TestUpgradeWindowsStartFailureStillReportsTheReplacedBinary(t *testing.T) {
 	f := newFakeWin(t, false)
 	env := testEnv(t)

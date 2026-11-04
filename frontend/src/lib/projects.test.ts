@@ -5,6 +5,7 @@ import type { AgentIdentity } from './agentState'
 import {
   aclModeHint,
   aclModeLabel,
+  AUDIT_ACTION_OPTIONS,
   AUDIT_LEGEND,
   auditActionLabel,
   auditActorText,
@@ -310,5 +311,242 @@ describe('项目知识库口径', () => {
     assert.match(deny('conversation_live'), /此刻还在运行/)
     assert.match(deny('something_new'), /原因代码 something_new/)
     assert.match(deny(), /没有写明原因/)
+  })
+
+  test('审计（#272）：令牌导出归档——放行说清范围且不含内容，中断可重试，被拒绝说清原因', () => {
+    const base = {
+      id: 130,
+      at: '2026-10-26T01:00:00Z',
+      actor_kind: 'token',
+      actor_ref: 'token:7',
+      actor_label: '令牌「nightly」',
+      action: 'project.export',
+      scope_kind: 'project',
+      scope_ref: '1',
+      target: 'relaymesh-archive-main.zip',
+      result: 'allow',
+    } as AuditEvent
+    const detail = (d: Record<string, unknown>) => JSON.stringify(d)
+    assert.equal(auditActionLabel('project.export'), '导出归档')
+    const ok = auditExplain({ ...base, detail: detail({ via: 'mcp', complete: true, bytes: 3 * 1024 * 1024 }) })
+    assert.match(ok, /「令牌「nightly」」通过 MCP 导出了这个项目的归档，共 3\.0 MB/)
+    assert.match(ok, /包里的内容不会记录/)
+    assert.match(ok, /下载网址只能用一次/)
+    // 网页上登录后点的导出不需要额外解释。
+    assert.equal(auditExplain({ ...base, actor_kind: 'human', detail: detail({ via: 'web', complete: true, bytes: 100 }) }), '')
+    assert.equal(auditExplain({ ...base, detail: detail({ complete: true }) }), '', '没有 via 字段的旧记录按网页导出处理')
+    const cut = auditExplain({ ...base, detail: detail({ via: 'mcp', complete: false, bytes: 2048, error: '连接被对方中断' }) })
+    assert.match(cut, /没有完整取走（连接被对方中断），已写出 2\.0 KB/)
+    assert.match(cut, /有效期内可以重试/)
+    const noSize = auditExplain({ ...base, detail: detail({ via: 'mcp', complete: true }) })
+    assert.doesNotMatch(noSize, /共 /)
+  })
+
+  test('审计（#272 阶段 2）：增量导出说清相对哪条基线、新增 / 改动 / 删除多少，并提醒它不能单独阅读', () => {
+    const base = {
+      id: 133,
+      at: '2026-10-26T01:03:00Z',
+      actor_kind: 'token',
+      actor_ref: 'token:7',
+      actor_label: '令牌「nightly」',
+      action: 'project.export',
+      scope_kind: 'project',
+      scope_ref: '1',
+      target: 'relaymesh-archive-main-incremental.zip',
+      result: 'allow',
+    } as AuditEvent
+    const detail = (d: Record<string, unknown>) => JSON.stringify(d)
+    const delta = {
+      tasks: { added: 2, changed: 1, deleted: 0 },
+      group_messages: { added: 5, changed: 0, deleted: 0 },
+      docs: { added: 0, changed: 0, deleted: 3 },
+    }
+    const inc = auditExplain({ ...base, detail: detail({ via: 'mcp', complete: true, bytes: 2048, mode: 'incremental', since: 'bl-abc', baseline_id: 'bl-def', delta }) })
+    assert.match(inc, /通过 MCP 导出了这个项目的增量包（相对基线 bl-abc：新增 7、改动 1、删除 3 条记录），共 2\.0 KB/)
+    assert.match(inc, /不能单独阅读.*relaymesh archive merge/)
+    assert.match(inc, /包里的内容不会记录/)
+    // 缺 delta / 缺 since 的记录也说得通，不崩。
+    const bare = auditExplain({ ...base, detail: detail({ via: 'mcp', complete: true, mode: 'incremental' }) })
+    assert.match(bare, /增量包（相对上一次的基线）/)
+    assert.doesNotMatch(bare, /新增|共 /)
+    const odd = auditExplain({ ...base, detail: detail({ via: 'mcp', complete: true, mode: 'incremental', since: 'bl-x', delta: { tasks: 'oops', docs: { added: -3, changed: 'x', deleted: 2 } } }) })
+    assert.match(odd, /新增 0、改动 0、删除 2 条记录/)
+    // 没有完整取走时与普通导出一样说清（增量不改变这一点）。
+    const cut = auditExplain({ ...base, detail: detail({ via: 'mcp', complete: false, bytes: 100, error: '连接被对方中断', mode: 'incremental', since: 'bl-abc' }) })
+    assert.match(cut, /没有完整取走（连接被对方中断）/)
+    // 普通（完整）导出不受影响。
+    assert.doesNotMatch(auditExplain({ ...base, detail: detail({ via: 'mcp', complete: true, bytes: 100, baseline_id: 'bl-z' }) }), /增量/)
+  })
+
+  test('审计（#272）：令牌导出被拒绝说清原因与阶段；没见过的码原样显示', () => {
+    const base = {
+      id: 131,
+      at: '2026-10-26T01:01:00Z',
+      actor_kind: 'token',
+      actor_ref: 'token:7',
+      actor_label: '令牌「nightly」',
+      action: 'project.export',
+      scope_kind: 'project',
+      scope_ref: '2',
+      result: 'deny',
+    } as AuditEvent
+    const deny = (d: Record<string, unknown>) => auditExplain({ ...base, detail: JSON.stringify(d) })
+    assert.equal(auditResultChip({ ...base, detail: JSON.stringify({ via: 'mcp', code: 'project_not_allowed' }) }).label, '被拒绝')
+    assert.match(deny({ via: 'mcp', code: 'project_not_allowed' }), /想登记归档导出，被拒绝了：这个项目不在令牌的可导出名单里/)
+    assert.match(deny({ via: 'mcp', stage: 'download', code: 'ticket_not_yours' }), /想用下载网址取归档，被拒绝了：.*同一把令牌/)
+    assert.match(deny({ via: 'mcp', code: 'not_allowed' }), /没有「项目归档导出」权限/)
+    assert.match(deny({ via: 'mcp', code: 'weak_token' }), /令牌强度不足/)
+    assert.match(deny({ via: 'mcp', code: 'no_projects' }), /名单是空的/)
+    assert.match(deny({ via: 'mcp', code: 'project_required' }), /没有写要导出哪一个/)
+    assert.match(deny({ via: 'mcp', code: 'something_new' }), /原因代码 something_new/)
+    assert.match(deny({ via: 'mcp' }), /没有写明原因/)
+  })
+
+  test('审计（#272）：授权与收回有自己的名字与白话解释', () => {
+    const base = {
+      id: 132,
+      at: '2026-10-26T01:02:00Z',
+      actor_kind: 'human',
+      actor_ref: 'user',
+      actor_label: '',
+      scope_kind: 'project',
+      scope_ref: '1',
+      target: 'nightly',
+      result: 'allow',
+      detail: JSON.stringify({ credential_id: 7, credential_name: 'nightly' }),
+    } as AuditEvent
+    assert.equal(auditActionLabel('archive.grant'), '授权归档导出')
+    assert.equal(auditActionLabel('archive.revoke'), '收回归档导出')
+    assert.ok(AUDIT_ACTION_OPTIONS.includes('archive.grant') && AUDIT_ACTION_OPTIONS.includes('archive.revoke'), '审计页的动作筛选里能选到')
+    assert.match(auditExplain({ ...base, action: 'archive.grant' }), /授权给了令牌「nightly」.*一次性下载网址/)
+    assert.match(auditExplain({ ...base, action: 'archive.revoke' }), /令牌「nightly」不能再导出这个项目了/)
+    assert.match(auditExplain({ ...base, action: 'archive.grant', target: '' }), /令牌「未命名」/)
+  })
+
+  test('审计（#274）：智能体检索的记录有名字、白话解释，且解释里不会出现查询词字段', () => {
+    const base = {
+      id: 140,
+      at: '2026-10-27T01:02:00Z',
+      actor_kind: 'identity',
+      actor_ref: 'identity:4',
+      actor_label: 'relaymesh',
+      scope_kind: 'project',
+      scope_ref: '1',
+      target: 'search:both',
+      result: 'allow',
+    } as AuditEvent
+    assert.equal(auditActionLabel('search.agent'), '智能体检索')
+    assert.equal(auditActionLabel('search.agent_throttled'), '智能体检索被限流')
+    // 改开关的那条（search.agent_access）不属于任何项目，只在全局审计里，不进项目的审计页
+    for (const a of ['search.agent', 'search.agent_throttled']) {
+      assert.ok(AUDIT_ACTION_OPTIONS.includes(a), `审计页的动作筛选里能选到 ${a}`)
+    }
+
+    const ran = auditExplain({
+      ...base,
+      action: 'search.agent',
+      detail: JSON.stringify({ mode: 'both', kinds: ['doc', 'task'], hits: 7, keyword_hits: 5, semantic_hits: 2, hidden: 0, would_hide: 0, credential: 'cursor-main', query_chars: 12 }),
+    })
+    assert.match(ran, /「relaymesh」用 search 工具检索了这个项目（关键词 \+ 语义，范围：文档、任务），返回 7 条（全文 5、语义 2）/)
+    assert.match(ran, /令牌：cursor-main/)
+    assert.match(ran, /不记查询词/)
+    assert.doesNotMatch(ran, /隐去/, '没有被隐去的命中就不提')
+
+    const hidden = auditExplain({ ...base, action: 'search.agent', detail: JSON.stringify({ mode: 'keyword', kinds: ['doc'], hits: 1, hidden: 2, would_hide: 0, assumed: true }) })
+    assert.match(hidden, /另有 2 条因为它没有读权限被隐去/)
+    assert.match(hidden, /没带 project_directory.*按放行处理/)
+    const would = auditExplain({ ...base, action: 'search.agent', detail: JSON.stringify({ mode: 'keyword', hits: 3, would_hide: 2 }) })
+    assert.match(would, /另有 2 条在强制执行档下会被隐去（项目现在是审计档，已放行）/)
+
+    const throttled = { ...base, action: 'search.agent_throttled', result: 'deny', detail: JSON.stringify({ mode: 'semantic', which: ['semantic:token', 'keyword:token'] }) } as AuditEvent
+    assert.match(auditExplain(throttled), /超过了限额，被挡回（语义 · 令牌限额、全文 · 令牌限额）/)
+    assert.match(auditExplain(throttled), /每分钟 60 次.*每分钟 6 次.*每分钟 30 次/)
+    const chip = auditResultChip(throttled)
+    assert.equal(chip.label, '被限流')
+    assert.ok(chip.hint.length > 0)
+    assert.match(auditExplain({ ...throttled, detail: JSON.stringify({ which: ['semantic:global'] }) }), /全体令牌合计限额/)
+
+    // 经 search 工具产生的 acl.denied 有自己的解释，不能套用「需要 xx 权限」的通用句式
+    const denied = { ...base, action: 'acl.denied', result: 'deny', target: 'search', detail: JSON.stringify({ mode: 'enforce', via: 'search', hidden: 2, would_hide: 0, would_deny: false }) } as AuditEvent
+    assert.match(auditExplain(denied), /有 2 条命中因为它没有这个项目的读权限被隐去了（项目是强制执行档）/)
+    assert.equal(auditResultChip(denied).label, '被拒绝')
+    const deniedAudit = { ...denied, detail: JSON.stringify({ mode: 'audit', via: 'search', hidden: 0, would_hide: 2, would_deny: true }) } as AuditEvent
+    assert.match(auditExplain(deniedAudit), /有 2 条命中在强制执行档下会被隐去；项目现在是审计档，已放行/)
+    assert.equal(auditResultChip(deniedAudit).label, '已放行 · 强制执行会拒绝')
+  })
+})
+
+describe('会话回收站的审计文案（#292）', () => {
+  const trashEv = (action: string, detail: Record<string, unknown>, over: Partial<AuditEvent> = {}): AuditEvent =>
+    ({ id: 1, at: '', actor_kind: 'human', actor_ref: 'admin', actor_label: '你', action, result: 'allow', target: '方案评审', scope_kind: 'workflow', scope_ref: 'wf-9', detail: JSON.stringify(detail), ...over }) as AuditEvent
+
+  test('动作有中文名，且出现在审计页的筛选里', () => {
+    assert.equal(auditActionLabel('session.trash'), '删除会话（进回收站）')
+    assert.equal(auditActionLabel('session.restore'), '恢复会话')
+    assert.equal(auditActionLabel('session.purge'), '回收站到期清除')
+    for (const a of ['session.trash', 'session.restore', 'session.purge']) assert.ok(AUDIT_ACTION_OPTIONS.includes(a), a)
+  })
+
+  test('删除：写清范围、保留到哪天、能在哪里恢复，并说明不记正文', () => {
+    const text = auditExplain(trashEv('session.trash', { trash_id: 3, rounds: 4, images: 2, queued: 1, size_bytes: 3 * 1024 * 1024, expires_at: '2026-11-28T10:00:00+08:00' }))
+    assert.match(text, /移进了回收站/)
+    assert.match(text, /「方案评审」/)
+    assert.match(text, /4 轮、2 张截图、1 条待投递消息、约 3\.0 MB/)
+    assert.match(text, /保留到 2026-11-28/)
+    assert.match(text, /最近删除/)
+    assert.match(text, /内容不会记录/)
+  })
+
+  test('没有截图与待投递消息时不写这两项；没有保留期字段时不写「保留到」', () => {
+    const text = auditExplain(trashEv('session.trash', { rounds: 1, images: 0, queued: 0, size_bytes: 500 }))
+    assert.match(text, /（1 轮、约 500 B）/)
+    assert.doesNotMatch(text, /截图|待投递|保留到/)
+  })
+
+  test('恢复与到期清除各有各的说法；没有标题时用工作流编号', () => {
+    const restore = auditExplain(trashEv('session.restore', { rounds: 2, size_bytes: 2048 }))
+    assert.match(restore, /从回收站恢复了（2 轮、约 2\.0 KB）/)
+    assert.match(restore, /仍是已归档/)
+    const purge = auditExplain(trashEv('session.purge', { rounds: 2, size_bytes: 2048 }, { target: '', actor_kind: 'system', actor_label: '系统（回收站到期清理）' }))
+    assert.match(purge, /会话 wf-9 在回收站里保留期满，系统已自动彻底清除/)
+    assert.match(purge, /无法再找回/)
+  })
+})
+
+describe('会话主机固定的审计文案（#299）', () => {
+  const hostEv = (detail: Record<string, unknown>, over: Partial<AuditEvent> = {}): AuditEvent =>
+    ({ id: 1, at: '', actor_kind: 'human', actor_ref: 'admin', actor_label: '你', action: 'session.host', result: 'allow', target: '分支 slot-6', scope_kind: 'workflow', scope_ref: 'wf-9', detail: JSON.stringify(detail), ...over }) as AuditEvent
+
+  test('动作有中文名，且出现在审计页的筛选里', () => {
+    assert.equal(auditActionLabel('session.host'), '固定会话主机')
+    assert.ok(AUDIT_ACTION_OPTIONS.includes('session.host'))
+  })
+
+  test('固定：写清旧值 / 新值与改写行数，并说明不记正文', () => {
+    const text = auditExplain(hostEv({ op: 'set', from_host: 'relaymesh-prod', from_override: '', to_host: 'tkydev', sessions: 3, queued: 1, pending: 0 }))
+    assert.match(text, /把会话「分支 slot-6」的主机固定为「tkydev」（改前「relaymesh-prod」）/)
+    assert.match(text, /名下 3 条会话、1 条排队中的追加一并改成了它/)
+    assert.match(text, /内容不会记录/)
+    assert.doesNotMatch(text, /项目归属|移出|加入/)
+  })
+
+  test('改前已有固定值时写出来；没有排队追加时不提', () => {
+    const text = auditExplain(hostEv({ op: 'set', from_host: 'a', from_override: 'old', to_host: 'b', sessions: 2, queued: 0 }))
+    assert.match(text, /（改前「a」，之前固定的是「old」）/)
+    assert.doesNotMatch(text, /排队/)
+  })
+
+  test('项目归属变化：换项目 / 移出 / 加入各有说法，归属不变时不提', () => {
+    assert.match(auditExplain(hostEv({ op: 'set', to_host: 'b', sessions: 1, project_before: 'A', project_after: 'B' })), /项目归属从「A」变成了「B」（项目成员按「主机 \+ 目录」认）/)
+    assert.match(auditExplain(hostEv({ op: 'set', to_host: 'b', sessions: 1, project_before: 'A' })), /它因此移出了项目「A」/)
+    assert.match(auditExplain(hostEv({ op: 'set', to_host: 'b', sessions: 1, project_after: 'B' })), /它因此加入了项目「B」/)
+    assert.doesNotMatch(auditExplain(hostEv({ op: 'set', to_host: 'b', sessions: 1, project_before: 'A', project_after: 'A' })), /项目归属|移出|加入/)
+  })
+
+  test('清除：已有记录保持原标签、从下一轮起自动算；不对项目归属下结论；没有标题时用工作流编号', () => {
+    const text = auditExplain(hostEv({ op: 'clear', from_host: 'tkydev', from_override: 'tkydev', to_host: '', project_before: 'A' }, { target: '' }))
+    assert.match(text, /清除了会话 wf-9 的主机固定（之前固定为「tkydev」）/)
+    assert.match(text, /已有记录保持「tkydev」标签，从下一轮汇报起按凭据绑定、全局设置等自动规则重新计算/)
+    assert.doesNotMatch(text, /移出|加入|项目归属/)
   })
 })

@@ -124,7 +124,7 @@ func (h *Hub) judgeAutoCheck(ctx context.Context, a *agentConn) termproto.AutoUp
 	if _, ok := h.distSHA256(a.meta.Plat); !ok {
 		return termproto.AutoUpgradeOffer{Status: termproto.AutoOfferUnavailable}
 	}
-	if v := judgeUpgrade(a.meta.Ver, a.meta.Rev, latest, h.dist.Rev()); v.Available && v.Kind == upgradeKindOlder {
+	if v := judgeUpgrade(h.revs, agentGOOS(a.meta), a.meta.Ver, a.meta.Rev, latest, h.dist.Rev()); v.Available && v.Kind == upgradeKindOlder {
 		return termproto.AutoUpgradeOffer{Status: termproto.AutoOfferAvailable, Version: latest}
 	}
 	return termproto.AutoUpgradeOffer{Status: termproto.AutoOfferUpToDate, Version: latest}
@@ -221,7 +221,7 @@ func (h *Hub) judgeAutoUpgrade(ctx context.Context, a *agentConn, m termproto.Au
 	if latest == "" || !ok {
 		return no(termproto.AutoGrantUnavailable)
 	}
-	if v := judgeUpgrade(a.meta.Ver, a.meta.Rev, latest, h.dist.Rev()); !v.Available || v.Kind != upgradeKindOlder {
+	if v := judgeUpgrade(h.revs, agentGOOS(a.meta), a.meta.Ver, a.meta.Rev, latest, h.dist.Rev()); !v.Available || v.Kind != upgradeKindOlder {
 		return no(termproto.AutoGrantUpToDate)
 	}
 	if m.Version != latest {

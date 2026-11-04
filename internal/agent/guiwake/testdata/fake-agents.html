@@ -1,0 +1,285 @@
+<!doctype html>
+<!-- 假的「Cursor Agents」窗口：只复现 GUI 唤醒执行器依赖的那一小部分 DOM 契约与行为，用来在无头 Chrome 里做集成测试。
+     页面状态完全由 window.__reset(cfg) 设定；window.__state() 返回「真正发出去的消息」等可断言的状态。
+     DOM 契约见 internal/agent/guiwake/selectors.go（来自 Cursor 3.27.x 的只读观察）。 -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Cursor Agents</title>
+<style>
+  html, body { margin: 0; height: 100%; font: 14px sans-serif; }
+  body { display: flex; }
+  #glass-sidebar { width: 280px; overflow: auto; border-right: 1px solid #bbb; }
+  .group { padding: 4px; }
+  .group-head { display: flex; justify-content: space-between; align-items: center; min-height: 24px; }
+  .group-head button { min-width: 24px; min-height: 22px; }
+  [data-sidebar-file-drop-agent-id] { padding: 1px 2px; }
+  [data-sidebar-row-trigger] { display: block; min-height: 22px; padding: 3px 4px; cursor: pointer; }
+  [data-sidebar-row-trigger][aria-current="page"] { background: #dbeafe; }
+  [data-sidebar-row-leading-icon] { display: inline-block; width: 14px; height: 14px; margin-right: 6px; vertical-align: middle; }
+  [data-sidebar-row-leading-icon] [role="img"] { display: block; width: 12px; height: 12px; background: #888; }
+  #panels { flex: 1; position: relative; }
+  [data-agent-panel-conversation-shell] { position: absolute; inset: 0; display: flex; flex-direction: column; background: #fff; }
+  .bubbles { flex: 1; overflow: auto; padding: 6px; }
+  [id^="bubble-"] { margin: 4px 0; padding: 4px 6px; border: 1px solid #ddd; }
+  .agent-panel-followup-input { display: flex; gap: 6px; align-items: flex-start; padding: 6px; border-top: 1px solid #bbb; }
+  [role="textbox"] { flex: 1; min-height: 26px; border: 1px solid #888; padding: 2px 4px; white-space: pre-wrap; }
+  .ui-prompt-input-submit-button { width: 32px; height: 32px; }
+  #modal { position: fixed; left: 300px; top: 100px; width: 260px; height: 120px; background: #fff; border: 2px solid #c00; z-index: 50; }
+  #cover { position: fixed; left: 280px; right: 0; bottom: 0; height: 90px; z-index: 40; background: rgba(0, 0, 0, 0.05); }
+</style>
+</head>
+<body>
+<div id="glass-sidebar"></div>
+<div id="panels"></div>
+<div id="overlay"></div>
+<script>
+'use strict'
+// ---- 状态 ----
+let cfg = {}
+let convs = []        // { id, repo, state: 'done' | 'running' | <任意文案>, bubbles: [{ role, text }] }
+let selected = null   // 选中的会话 id，或 null
+let mounted = new Set()
+let drafts = {}       // 会话 id（新输入框用 '__new'）→ 草稿文字
+let newComposer = null // { repo } | null
+let sent = []         // 真正「发出去」的消息：{ conv, repo, text }
+let timers = []
+let counter = 0
+let inputs = 0        // 收到的带内容的输入事件个数
+let switched = false  // switchAfterType 只触发一次
+const sidebarEl = document.getElementById('glass-sidebar')
+
+const SEP = '-'
+function fakeId() {
+  counter++
+  if (cfg.newRowBadId) return 'not-a-uuid-' + counter
+  return '00000000-0000-4000-8000-' + String(counter).padStart(12, '0')
+}
+const norm = s => String(s || '').replace(/\s+/g, ' ').trim()
+
+// ---- 配置 ----
+// cfg.convs: [{ id, repo?, state?, bubbles? }]；cfg.selected；cfg.mounted: [id]（缺省 = 全部预挂载）
+// cfg.mountMs: 选中后面板挂载的延迟；cfg.neverMount: [id]
+// cfg.repos: ['repo:…', …]（默认一个仓库）；cfg.newAgentButtons: 每个仓库分组里的 New Agent 数（默认 1）；cfg.newAgentDisabled
+// cfg.newMode: 'editor'（点 New Agent 出现一个编号属性为空的新输入框，默认）| 'row'（立刻出现一个已选中的新行）| 'none'（什么都不发生）
+// cfg.newRows: 发送新会话后出现几个新行（默认 1；0 = 发出去了但侧栏始终没有新行）；cfg.newRowMs: 它们出现的延迟（默认 40）；cfg.lateRowMs: 第二个及之后的新行再晚多少毫秒出现（默认 0）
+// cfg.newRowRepo: 新行落在这个仓库分组下（默认 = 点 New Agent 的那个仓库）；cfg.newRowBadId: 新行的编号不是 UUID 形态
+// cfg.finishMs: 会话发送后多久变成已完成（默认永不）；cfg.assistantReply: 完成时是否追加一条回复
+// 故障注入：dropSend（点发送无反应）、noClear（发送后不清空输入框）、noBubble（发送后不追加消息也不进入运行中）、
+//   sendDisabled（发送按钮一直不可用）、rejectInput（输入框吞掉输入）、blocker（一直有对话框）、blockerAfterType（输入后弹出对话框）、
+//   coverSubmit（发送按钮被盖住）、dupRow（目标会话在侧栏出现两行）、extraSelected（再让另一行也显示选中）、
+//   blockerAfterSelect（选中一个会话行之后弹出对话框）、truncateInput: N（输入框只留下输入的前 N 个字符）、
+//   newDraft: '…'（点 New Agent 之后新输入框里已经有这段内容）、
+//   sidebars: N（侧栏容器 #glass-sidebar 的个数，默认 1：0 = 页面里没有这个容器，2 = 多出一个空的同名容器）、
+//   stopButton: [id…]（这些会话的提交按钮显示「停止」，行状态仍按 state 来）、
+//   switchAfterType: id（有文字输入进来之后页面立刻改选这个会话——模拟用户或客户端在中途切走）
+// window.__state().inputs：页面收到的「带内容的输入事件」个数（我们输入文字走 Input.insertText，会触发一次；
+//   清理草稿时内容为空，不计）。用来断言「根本没开始输入」：任何点发送之前的拒绝，只要不是输入阶段本身出的问题，都应是 0。
+window.__reset = function (c) {
+  for (const t of timers) clearTimeout(t)
+  timers = []
+  counter = 0
+  inputs = 0
+  switched = false
+  cfg = Object.assign({ repos: ['repo:github.com/teacat99/relaymesh-private'], newAgentButtons: 1, newMode: 'editor', newRows: 1, newRowMs: 40, mountMs: 30 }, c || {})
+  convs = (cfg.convs || []).map(x => ({ id: x.id, repo: x.repo || cfg.repos[0], state: x.state || 'done', bubbles: (x.bubbles || [{ role: 'user', text: 'hi' }, { role: 'assistant', text: 'ok' }]).map(b => ({ ...b })) }))
+  selected = cfg.selected === undefined ? null : cfg.selected
+  mounted = new Set(cfg.mounted || convs.map(x => x.id))
+  drafts = Object.assign({}, cfg.drafts || {})
+  newComposer = null
+  sent = []
+  applySidebars()
+  render()
+  return true
+}
+
+// 侧栏容器个数：真正的容器（sidebarEl）用来渲染行；0 个 = 把它的 id 改掉，多出来的容器是空的同名元素。
+function applySidebars() {
+  const want = cfg.sidebars === undefined ? 1 : cfg.sidebars
+  for (const x of document.querySelectorAll('.extra-sidebar')) x.remove()
+  sidebarEl.id = want === 0 ? 'not-the-sidebar' : 'glass-sidebar'
+  for (let i = 1; i < want; i++) {
+    const d = document.createElement('div')
+    d.id = 'glass-sidebar'
+    d.className = 'extra-sidebar'
+    sidebarEl.after(d)
+  }
+}
+
+window.__state = function () {
+  return {
+    inputs,
+    sent: sent.map(s => ({ ...s })),
+    selected,
+    newComposer: newComposer ? { ...newComposer } : null,
+    drafts: Object.fromEntries(Object.entries(drafts).map(([k, v]) => [k, v])),
+    convs: convs.map(c => ({ id: c.id, repo: c.repo, state: c.state, bubbles: c.bubbles.length })),
+  }
+}
+
+// ---- 渲染 ----
+function submitInfo(key) {
+  const conv = convs.find(c => c.id === key)
+  if ((conv && conv.state === 'running') || (cfg.stopButton || []).includes(key)) return { label: 'Stop generation', state: 'stop', disabled: false }
+  if (norm(drafts[key]) !== '') {
+    if (cfg.sendDisabled) return { label: 'Send message', state: 'disabled', disabled: true }
+    return { label: 'Send message', state: 'active', disabled: false }
+  }
+  return { label: 'Start voice chat', state: 'idle', disabled: false }
+}
+
+function stateLabel(c) {
+  if (c.state === 'running') return 'In progress'
+  if (c.state === 'done') return 'Completed'
+  return c.state
+}
+
+function el(tag, attrs, children) {
+  const e = document.createElement(tag)
+  for (const [k, v] of Object.entries(attrs || {})) e.setAttribute(k, v)
+  for (const ch of children || []) e.append(ch)
+  return e
+}
+
+function renderComposer(key, idAttr) {
+  const info = submitInfo(key)
+  const ed = el('div', { role: 'textbox', 'aria-label': 'Prompt', contenteditable: 'true', 'data-sidebar-file-drop-editor-agent-id': idAttr })
+  ed.textContent = drafts[key] || ''
+  ed.addEventListener('input', () => {
+    if (norm(ed.textContent) !== '') inputs++
+    if (cfg.rejectInput) { ed.textContent = ''; return }
+    if (cfg.truncateInput && ed.textContent.length > cfg.truncateInput) ed.textContent = ed.textContent.slice(0, cfg.truncateInput)
+    drafts[key] = ed.textContent
+    const b = ed.parentElement.querySelector('.ui-prompt-input-submit-button')
+    const i = submitInfo(key)
+    b.setAttribute('aria-label', i.label); b.setAttribute('data-state', i.state)
+    if (i.disabled) b.setAttribute('aria-disabled', 'true'); else b.removeAttribute('aria-disabled')
+    if (cfg.blockerAfterType && norm(ed.textContent) !== '') window.__showBlocker()
+    if (cfg.switchAfterType && !switched && norm(ed.textContent) !== '') { switched = true; onSelect(cfg.switchAfterType) }
+  })
+  const btn = el('button', { class: 'ui-prompt-input-submit-button', 'aria-label': info.label, 'data-state': info.state })
+  if (info.disabled) btn.setAttribute('aria-disabled', 'true')
+  btn.addEventListener('click', () => onSubmit(key))
+  return el('div', { class: 'agent-panel-followup-input' }, [ed, btn])
+}
+
+function renderShell(c) {
+  const bubbles = el('div', { class: 'bubbles' }, c.bubbles.map((b, i) => el('div', { id: 'bubble-' + c.id + SEP + i }, [b.role + ': ' + b.text])))
+  const shell = el('div', { 'data-agent-panel-conversation-shell': '', 'data-glass-agent-id': c.id }, [bubbles, renderComposer(c.id, c.id)])
+  if (selected !== c.id) shell.style.display = 'none'
+  return shell
+}
+
+function render() {
+  const side = sidebarEl
+  side.textContent = ''
+  const groups = new Map()
+  for (const r of cfg.repos) groups.set(r, [])
+  for (const c of convs) { if (!groups.has(c.repo)) groups.set(c.repo, []); groups.get(c.repo).push(c) }
+  for (const [repo, list] of groups) {
+    const head = el('div', { class: 'group-head' }, [repo.replace(/^repo:/, '')])
+    for (let i = 0; i < cfg.newAgentButtons; i++) {
+      const nb = el('button', { 'aria-label': 'New Agent' }, ['+'])
+      if (cfg.newAgentDisabled) nb.setAttribute('disabled', '')
+      nb.addEventListener('click', () => onNewAgent(repo))
+      head.append(nb)
+    }
+    const g = el('div', { class: 'group', 'data-agent-drop-section-id': repo }, [head])
+    for (const c of list) {
+      const copies = c.id === cfg.dupRow ? 2 : 1
+      for (let n = 0; n < copies; n++) {
+        const row = el('div', { 'data-sidebar-file-drop-agent-id': c.id })
+        const trig = el('div', { 'data-sidebar-row-trigger': '' }, [
+          el('span', { 'data-sidebar-row-leading-icon': '' }, [el('span', { role: 'img', 'aria-label': stateLabel(c) })]),
+          'conversation ' + c.id.slice(-4),
+        ])
+        if (selected === c.id || (cfg.extraSelected && c.id === cfg.extraSelected)) trig.setAttribute('aria-current', 'page')
+        trig.addEventListener('click', () => onSelect(c.id))
+        row.append(trig)
+        g.append(row)
+      }
+    }
+    side.append(g)
+  }
+  const panels = document.getElementById('panels')
+  panels.textContent = ''
+  for (const c of convs) if (mounted.has(c.id)) panels.append(renderShell(c))
+  if (newComposer) {
+    const shell = el('div', { 'data-agent-panel-conversation-shell': '' }, [el('div', { class: 'bubbles' }), renderComposer('__new', '')])
+    panels.append(shell)
+  }
+  const ov = document.getElementById('overlay')
+  ov.textContent = ''
+  if (cfg.blocker || window.__blocker) ov.append(el('div', { id: 'modal', role: 'dialog' }, ['Are you sure?']))
+  if (cfg.coverSubmit) ov.append(el('div', { id: 'cover' }))
+}
+
+window.__showBlocker = function () { window.__blocker = true; render() }
+
+// ---- 行为 ----
+function onSelect(id) {
+  newComposer = null
+  selected = id
+  if (cfg.blockerAfterSelect) window.__blocker = true
+  if (!mounted.has(id) && !(cfg.neverMount || []).includes(id)) {
+    timers.push(setTimeout(() => { mounted.add(id); render() }, cfg.mountMs))
+  }
+  render()
+}
+
+function onNewAgent(repo) {
+  if (cfg.newMode === 'none') return
+  if (cfg.newMode === 'row') {
+    const c = { id: fakeId(), repo, state: 'done', bubbles: [] }
+    convs.push(c); mounted.add(c.id); selected = c.id; newComposer = null
+    render()
+    return
+  }
+  selected = null
+  newComposer = { repo }
+  drafts['__new'] = cfg.newDraft || ''
+  render()
+}
+
+function finishLater(c) {
+  if (!cfg.finishMs) return
+  timers.push(setTimeout(() => {
+    c.state = 'done'
+    if (cfg.assistantReply) c.bubbles.push({ role: 'assistant', text: 'done' })
+    render()
+  }, cfg.finishMs))
+}
+
+function onSubmit(key) {
+  if (cfg.dropSend) return
+  const info = submitInfo(key)
+  if (info.label !== 'Send message' || info.disabled) return
+  const text = norm(drafts[key])
+  if (key === '__new') {
+    const repo = newComposer.repo
+    sent.push({ conv: 'new', repo, text })
+    if (!cfg.noClear) drafts[key] = ''
+    if (!cfg.noClear) newComposer = null
+    const made = []
+    for (let i = 0; i < cfg.newRows; i++) {
+      timers.push(setTimeout(() => {
+        const c = { id: fakeId(), repo: cfg.newRowRepo || repo, state: 'running', bubbles: [{ role: 'user', text }] }
+        convs.push(c); mounted.add(c.id); made.push(c)
+        if (made.length === 1) selected = c.id
+        render()
+      }, cfg.newRowMs + (i > 0 ? (cfg.lateRowMs || 0) : 0)))
+    }
+    render()
+    return
+  }
+  const c = convs.find(x => x.id === key)
+  sent.push({ conv: key, repo: c.repo, text })
+  if (!cfg.noBubble) { c.bubbles.push({ role: 'user', text }); c.state = 'running'; finishLater(c) }
+  if (!cfg.noClear) drafts[key] = ''
+  render()
+}
+
+window.__reset({})
+</script>
+</body>
+</html>

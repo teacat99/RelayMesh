@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/teacat99/RelayMesh/v2/internal/config"
@@ -43,6 +44,10 @@ type Server struct {
 	// 草稿图片的后台清理（见 draft_images.go）
 	draftMaintMu     sync.Mutex
 	draftMaintCancel context.CancelFunc
+
+	// 会话回收站到期条目的后台清理（见 workflow_trash.go）
+	trashMaintMu     sync.Mutex
+	trashMaintCancel context.CancelFunc
 }
 
 func NewServer(cfg *config.Config, st *store.Store, staticFS fs.FS) *Server {
@@ -107,14 +112,26 @@ func NewServer(cfg *config.Config, st *store.Store, staticFS fs.FS) *Server {
 
 	var oauthSvc *oauth.Service
 	if !cfg.OAuthOff {
-		var auditFn oauth.AuditFn
 		var revokeFn oauth.RevokeFn
 		if terminalHub != nil {
-			auditFn = func(event, result, detail string) {
-				terminalHub.RecordOAuthAudit(event, result, detail)
-			}
 			revokeFn = func(credID uint, reason string) {
 				terminalHub.MCPCredentialChanged(credID, reason)
+			}
+		}
+		// 授权的建立 / 被连接器自己撤销 / 刷新令牌重放而作废，都会让「MCP 凭据管理」里的 OAuth 行出现或消失（#286）：
+		// 通知开着的凭据页重新取。管理端发起的撤销与被新授权取代的撤销已经由别处广播（oauth.RevokeBroadcastedElsewhere），这里不重复；
+		// 令牌端点的拒绝（oauth_token_denied）不改变凭据列表，不广播。
+		auditFn := func(event, result, detail string) {
+			if terminalHub != nil {
+				terminalHub.RecordOAuthAudit(event, result, detail)
+			}
+			switch event {
+			case "oauth_token_issued", "oauth_refresh_replay", "oauth_grant_superseded":
+				broker.Broadcast("credentials_updated", map[string]any{"action": "oauth", "event": event})
+			case "oauth_revoke":
+				if !oauth.RevokeBroadcastedElsewhere(detail) {
+					broker.Broadcast("credentials_updated", map[string]any{"action": "oauth", "event": event})
+				}
 			}
 		}
 		oauthSvc = oauth.NewService(cfg, st, auditFn, revokeFn)
@@ -228,6 +245,10 @@ func NewServer(cfg *config.Config, st *store.Store, staticFS fs.FS) *Server {
 	{
 		// 图片静态只读资源：内容寻址哈希不可变强缓存，支持直接匿名访问与外链展示
 		publicV1.GET("/sessions/:id/images/:index", handler.GetSessionImage)
+		// 项目归档的一次性下载（#272）：调用方是脚本，不走登录；handler 自己校验 Bearer 令牌与票据（见 archive_mcp.go）。
+		publicV1.GET("/archive/download", handler.DownloadProjectArchive)
+		// 浏览器自报的崩溃通知（#290，Reporting API）：浏览器发送时不带登录令牌，所以是匿名只写入口，收得很克制（见 browser_diag.go）
+		publicV1.POST("/diag/browser-reports", handler.PostBrowserCrashReports)
 	}
 
 	// Protected / Business APIs
@@ -245,6 +266,7 @@ func NewServer(cfg *config.Config, st *store.Store, staticFS fs.FS) *Server {
 		v1.POST("/sessions/:id/cancel", handler.CancelSession)
 		v1.POST("/sessions/:id/keepalive", handler.KeepaliveSession)
 		v1.POST("/sessions/:id/archive", handler.ArchiveSession)
+		v1.POST("/sessions/:id/ack", handler.AckKeyNotice) // 确认「重点」级进度通知已收到（#275）；MCP 令牌一律 403
 		v1.POST("/sessions/:id/unarchive", handler.UnarchiveSession)
 		v1.POST("/sessions/:id/rename", handler.RenameSession)
 		v1.POST("/sessions/:id/prompt_wait", handler.UpdateSessionPromptWait)
@@ -254,6 +276,27 @@ func NewServer(cfg *config.Config, st *store.Store, staticFS fs.FS) *Server {
 
 		// 网页手动新建会话：占位会话 + 启动提示词（#174）
 		v1.POST("/workflows", handler.CreateWorkflow)
+
+		// 会话回收站（#292）：已归档会话的删除（整条移进回收站，保留期内可恢复）、预览、最近删除列表与恢复
+		v1.GET("/workflows/:workflow_id/trash-preview", handler.PreviewWorkflowTrash)
+		v1.POST("/workflows/:workflow_id/trash", handler.TrashWorkflow)
+		v1.GET("/trash/workflows", handler.ListWorkflowTrash)
+		v1.POST("/trash/workflows/:id/restore", handler.RestoreWorkflowTrash)
+		// 群聊回收站（#321）：已归档的群才能删；群级授权随之撤销且恢复不自动还原；没有 MCP 删除工具
+		v1.GET("/groups/:id/trash-preview", handler.PreviewGroupTrash)
+		v1.POST("/groups/:id/trash", handler.TrashGroup)
+		v1.GET("/trash/groups", handler.ListGroupTrash)
+		v1.POST("/trash/groups/:id/restore", handler.RestoreGroupTrash)
+		// 工作流级主机覆盖（#299）：会话页「编辑主机」——当前状态、预演、固定 / 清除；MCP 令牌一律 403（模型不能指定主机）
+		v1.GET("/workflows/:workflow_id/host", handler.GetWorkflowHost)
+		v1.POST("/workflows/:workflow_id/host/preview", handler.PreviewWorkflowHost)
+		v1.PUT("/workflows/:workflow_id/host", handler.SetWorkflowHost)
+		// 网页诊断模式的崩溃上报（#290，排障用的诊断设施，已决定保留，见 page_diag.go）
+		v1.POST("/diag/page-reports", handler.AddPageDiagReport)
+		v1.GET("/diag/page-reports", handler.ListPageDiagReports)
+		// 诊断面板的服务端状态与「接收浏览器自报崩溃」开关（#290）；浏览器自己投递崩溃通知的入口是下面 publicV1 里的匿名只写入口
+		v1.GET("/diag/config", handler.GetDiagConfig)
+		v1.PUT("/diag/config", handler.PutDiagConfig)
 
 		// 分支会话（#236）：全部关系、会话页的分支消息流、开放范围与抄送设置、结束分支
 		v1.GET("/branches", handler.ListBranches)
@@ -335,6 +378,39 @@ func NewServer(cfg *config.Config, st *store.Store, staticFS fs.FS) *Server {
 		v1.GET("/settings", handler.GetSettings)
 		v1.PUT("/settings", handler.UpdateSettings)
 
+		// 全文检索（#266）：六类内容一起搜；状态与开关
+		v1.GET("/search", handler.Search)
+		v1.GET("/search/status", handler.SearchStatus)
+		v1.PUT("/search/settings", handler.UpdateSearchSettings)
+		// 智能体检索开关（#274）：MCP 的 search 工具能不能用全文 / 语义检索；只有网页登录的用户能改。
+		v1.GET("/search/agent-access", handler.GetAgentSearchAccess)
+		v1.PUT("/search/agent-access", handler.UpdateAgentSearchAccess)
+		// 智能体检索额度（#303 C）：search 工具每个令牌每分钟最多查几次；只有网页登录的用户能改。
+		v1.GET("/search/agent-quota", handler.GetAgentSearchQuota)
+		v1.PUT("/search/agent-quota", handler.UpdateAgentSearchQuota)
+		// 相关线索（#303 D）：用户发消息时后台按含义找几条可能相关的旧内容，挂在消息上给智能体看；开关 / 条数 / 相似度下限 / 每小时上限；只有网页登录的用户能改。
+		v1.GET("/search/hints", handler.GetSearchHints)
+		v1.PUT("/search/hints", handler.UpdateSearchHints)
+
+		// 可选语义检索（#266 第 2 步）：配置、API Key（只写不读）、测试连接、用量
+		v1.GET("/search/semantic", handler.GetSemantic)
+		v1.PUT("/search/semantic", handler.UpdateSemantic)
+		v1.PUT("/search/semantic/key", handler.SetSemanticKey)
+		v1.DELETE("/search/semantic/key", handler.ClearSemanticKey)
+		v1.POST("/search/semantic/test", handler.TestSemantic)
+		v1.GET("/search/semantic/usage", handler.SemanticUsage)
+		// 语义检索的运行（2b）：总开关、范围、暂停 / 继续 / 立即检查、重建、清除向量、状态、查询。只给登录的人（V9）。
+		v1.GET("/search/semantic/status", handler.SemanticStatus)
+		v1.GET("/search/semantic/incomplete", handler.SemanticIncomplete)
+		v1.PUT("/search/semantic/enabled", handler.SetSemanticEnabled)
+		v1.PUT("/search/semantic/scope", handler.SetSemanticScope)
+		v1.POST("/search/semantic/pause", handler.SemanticRun("pause"))
+		v1.POST("/search/semantic/resume", handler.SemanticRun("resume"))
+		v1.POST("/search/semantic/rescan", handler.SemanticRun("rescan"))
+		v1.POST("/search/semantic/rebuild", handler.SemanticRebuild)
+		v1.DELETE("/search/semantic/vectors", handler.ClearSemanticVectors)
+		v1.GET("/search/semantic/query", handler.SemanticQuery)
+
 		// ntfy 推送设置（凭据只写不读，所以不放进上面的全局设置）
 		v1.GET("/notify/ntfy", handler.GetNtfy)
 		v1.PUT("/notify/ntfy", handler.UpdateNtfy)
@@ -345,6 +421,10 @@ func NewServer(cfg *config.Config, st *store.Store, staticFS fs.FS) *Server {
 		v1.PUT("/notify/prefs", handler.UpdateNotifyPrefs)
 		v1.PUT("/notify/conversations", handler.SetNotifyConversation)
 		v1.DELETE("/notify/conversations", handler.ResetNotifyConversation)
+
+		// 侧栏会话的手动顺序（#318）：存在服务器上，多设备一致；整表替换 + 乐观并发（base_version），变更后广播 sidebar_order_updated
+		v1.GET("/ui/sidebar-order", handler.GetSidebarOrder)
+		v1.PUT("/ui/sidebar-order", handler.PutSidebarOrder)
 
 		// User Norms (Skills)
 		v1.GET("/norms", handler.ListNorms)
@@ -403,6 +483,7 @@ func NewServer(cfg *config.Config, st *store.Store, staticFS fs.FS) *Server {
 		v1.POST("/projects", handler.CreateProject)
 		v1.GET("/projects/suggestions", handler.ProjectSuggestions)
 		v1.GET("/projects/:id", handler.GetProject)
+		v1.GET("/projects/:id/boards", handler.ProjectBoards) // 项目页「任务」页签：项目相关的任务板（#291，只读）
 		v1.PUT("/projects/:id", handler.UpdateProject)
 		v1.DELETE("/projects/:id", handler.ArchiveProject)
 		v1.POST("/projects/:id/dirs", handler.AddProjectDir)
@@ -414,6 +495,7 @@ func NewServer(cfg *config.Config, st *store.Store, staticFS fs.FS) *Server {
 		v1.GET("/projects/:id/docs", handler.ListProjectKnowledge)
 		v1.GET("/projects/:id/docs/search", handler.SearchProjectKnowledge)
 		v1.GET("/projects/:id/docs/export.zip", handler.ExportProjectKnowledgeZip)
+		v1.GET("/projects/:id/archive", handler.ExportProjectArchive)
 		v1.GET("/projects/:id/grants", handler.ListProjectGrants)
 		v1.POST("/projects/:id/grants", handler.CreateProjectGrant)
 		v1.DELETE("/projects/:id/grants/:grant_id", handler.RevokeProjectGrant)
@@ -445,6 +527,7 @@ func NewServer(cfg *config.Config, st *store.Store, staticFS fs.FS) *Server {
 		v1.POST("/work-items", handler.CreateWorkItem)
 		v1.GET("/work-items/assignees", handler.ListWorkItemAssignees)
 		v1.GET("/work-items/by-seq", handler.GetWorkItemBySeq)
+		v1.GET("/work-items/search", handler.SearchWorkItems)
 		v1.GET("/work-items/:id", handler.GetWorkItem)
 		v1.GET("/workflows/:workflow_id/work-updates", handler.GetWorkflowUpdates)
 
@@ -509,12 +592,16 @@ func NewServer(cfg *config.Config, st *store.Store, staticFS fs.FS) *Server {
 				f.Close()
 				// 缓存头见 static_cache.go：带哈希的产物缓存一年，其余 no-cache + ETag（回访省掉整套前端的重复下载）。
 				staticCacheHeaders(c.Writer.Header(), staticFS, name)
+				if name == "index.html" {
+					handler.setDocumentDiagHeaders(c)
+				}
 				fileServer.ServeHTTP(c.Writer, c.Request)
 				return
 			}
 
 			// SPA fallback to index.html（页面本身永远 no-cache：发新版后第一次打开就生效）
 			staticCacheHeaders(c.Writer.Header(), staticFS, "index.html")
+			handler.setDocumentDiagHeaders(c) // 浏览器崩溃自报要用的响应头（#290，见 browser_diag.go）；只有「首页」类响应带
 			c.Request.URL.Path = "/"
 			fileServer.ServeHTTP(c.Writer, c.Request)
 		})
@@ -545,6 +632,12 @@ func (s *Server) Start() {
 	}
 	s.startWorkItemMaintenance()
 	s.startDraftImageMaintenance()
+	s.startTrashMaintenance()
+	// 全文索引的后台协程（#266）：启动后几秒回填 / 对账一次，之后处理业务写入标出来的脏行并周期性对账。
+	// 开关关闭时协程空转（每个入口都先看开关）。
+	s.store.StartSearchIndexer(context.Background())
+	// 语义检索：按持久化的设置恢复上次的运行。默认关闭 / 没勾项目 / 没有可用密钥时什么都不会启动（零协程、零外呼）。
+	s.handler.semctl.Notify()
 	if s.exceptions != nil {
 		s.exceptions.start()
 	}
@@ -555,8 +648,19 @@ func (s *Server) Start() {
 // Shutdown 优雅关闭被 HTTP 服务器「劫持」的长连接（终端 WebSocket）：http.Server.Shutdown 不会处理它们，
 // 因此必须在 http.Server.Shutdown 之前调用，让终端连接带着关闭码结束。
 func (s *Server) Shutdown(ctx context.Context) {
+	// 第一步：排空 MCP 挂起的反馈等待（#307）。它们一次最长挂 120 秒，等不到自然收尾；以前的做法是 http.Server.Shutdown 等 5 秒后
+	// 强行断开，智能体看到的是传输错误。现在让它们立刻带着重启回执返回（回执写完才继续往下关闭）。必须排在 broker / 终端 Hub
+	// 之前关闭：叫醒的等待还要广播会话状态、读库。
+	if s.mcpServer != nil {
+		if rep := s.mcpServer.Drain(ctx, mcp.DefaultDrainWait); rep.Held > 0 || rep.Left > 0 {
+			log.Printf("MCP drain: %d held feedback wait(s) answered with a restart receipt in %v (%d still open)", rep.Held-rep.Left, rep.Waited.Round(time.Millisecond), rep.Left)
+		}
+	}
 	s.stopWorkItemMaintenance()
 	s.stopDraftImageMaintenance()
+	s.stopTrashMaintenance()
+	s.store.StopSearchIndexer()
+	s.handler.semctl.Close()
 	if s.exceptions != nil {
 		s.exceptions.stop()
 	}

@@ -53,6 +53,7 @@ type workflowContextArgs struct {
 
 	// inbox / inbox_peek / inbox_ack 动作（追加指令收件箱，见 inbox.go）。
 	IDs      looseIDList `json:"ids,omitempty"`      // inbox_ack：只确认这几条；不传就确认全部已读取的
+	ID       looseIDList `json:"id,omitempty"`       // inbox_get：要打开的追加编号（search 命中 kind=message 的 ref）；ids 也接受，一次最多 5 条
 	Reminder bool        `json:"reminder,omitempty"` // inbox_peek：这是 hook 在问「该不该提醒」，要按节奏记提醒次数
 	Recent   bool        `json:"recent,omitempty"`   // inbox：同时列出最近已确认的几条
 	Source   string      `json:"source,omitempty"`   // inbox_peek：调用方自报来源——hook（编辑器 hook 的轮询）/ check（安装检查）；智能体自己调用时不用填
@@ -130,6 +131,8 @@ func (s *Server) handleWorkflowContextWith(ctx context.Context, credCtx *Credent
 		return s.handleInboxPeek(ctx, args)
 	case "inbox_ack":
 		return s.handleInboxAck(ctx, args)
+	case "inbox_get":
+		return s.handleInboxGet(ctx, credCtx, args)
 	case "resident_get":
 		return s.handleResidentGet(ctx, args)
 	default:

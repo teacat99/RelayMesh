@@ -41,6 +41,9 @@ type Service struct {
 
 	oauthRL *oauthRateLimiter
 
+	// deny 给令牌端点的拒绝审计限频（#310）：同一类拒绝一分钟内只记第一条。
+	deny *denyGate
+
 	grantRefreshMu    sync.Mutex
 	grantRefreshLocks map[uint]*sync.Mutex
 }
@@ -58,6 +61,7 @@ func NewService(cfg *config.Config, st *store.Store, audit AuditFn, revoke Revok
 		revoke:            revoke,
 		dcrHits:           make(map[string][]time.Time),
 		oauthRL:           rl,
+		deny:              newDenyGate(),
 		grantRefreshLocks: make(map[uint]*sync.Mutex),
 	}
 }
@@ -272,13 +276,13 @@ func (s *Service) handleAuthorize(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "server_error"})
 		return
 	}
+	base, derived := s.issuerDerived(c.Request)
 	s.mem.putPending(&pendingRequest{
 		ID: id, ClientID: clientID, ClientName: clientName, Registered: registered, RedirectURI: redirectURI,
 		Resource: resource, Scope: scope, State: state,
 		CodeChallenge: codeChallenge, CodeChallengeMethod: codeChallengeMethod,
-		CreatedAt: s.now(), IP: ip,
+		CreatedAt: s.now(), IP: ip, Issuer: base,
 	})
-	base, derived := s.issuerDerived(c.Request)
 	s.applyDerivedHeaders(c, derived)
 	c.Header("X-Frame-Options", "DENY")
 	c.Header("Content-Security-Policy", "frame-ancestors 'none'")
@@ -339,19 +343,41 @@ func (s *Service) GetPending(id string) (*PendingRequestView, bool) {
 
 // ApproveDecision 用户批准授权（已通过 Web 登录与解锁校验）。
 type ApproveDecision struct {
+	// TerminalHosts / TerminalModeCap 是批准页明确给出的值；沿用旧授权（InheritFrom）时，nil / 空串表示「用旧凭据的」。
 	TerminalHosts   []string
 	TerminalModeCap string
 	Approve         bool
 	DenyReason      string
+	// InheritFrom 是要沿用设置的旧授权编号（0 = 不沿用，按批准页默认值建新凭据）；Supersede 是新授权**发出令牌之后**要撤销的旧授权编号（#294）。
+	// 两者都必须是同一个应用（client_id）名下还没撤销的授权，否则批准失败（ErrInvalidPreviousGrant）、待决请求保留，用户可以重新选择。
+	InheritFrom uint
+	Supersede   []uint
 }
 
 func (s *Service) Decide(ctx context.Context, reqID string, d ApproveDecision) (redirectURL string, err error) {
+	// 沿用 / 撤销的目标要在取走待决请求「之前」校验：校验失败时请求还在，用户可以改选后重新提交，不必回到连接器重新发起授权。
+	var sel *previousSelection
+	if d.Approve && (d.InheritFrom != 0 || len(d.Supersede) > 0) {
+		pp, ok := s.mem.getPending(reqID)
+		if !ok {
+			return "", fmt.Errorf("request expired")
+		}
+		if sel, err = s.resolvePrevious(ctx, pp.ClientID, d.InheritFrom, d.Supersede); err != nil {
+			return "", err
+		}
+	}
 	// 原子地取走待决请求（同时归还它占的限流名额）：并发到达的多个决定里只有一个能取到。
 	p, ok := s.mem.takePending(reqID)
 	if !ok {
 		return "", fmt.Errorf("request expired")
 	}
-	iss, _ := ResolvePublicBase(s.cfg, s.store, nil)
+	// iss 必须与元数据里的 issuer 逐字相同，客户端（RFC 9207）靠它防「授权服务器混淆」，不一致会直接拒绝这次授权。
+	// 这里没有原始请求可以推导：没配对外地址（环境变量与设置页都空）时，ResolvePublicBase(…, nil) 只能给出
+	// http://127.0.0.1，与元数据按请求头推导出的 https://域名 对不上——所以用发起授权时记下的那个。
+	iss := p.Issuer
+	if iss == "" {
+		iss, _ = ResolvePublicBase(s.cfg, s.store, nil)
+	}
 
 	if !d.Approve {
 		if s.audit != nil {
@@ -371,7 +397,7 @@ func (s *Service) Decide(ctx context.Context, reqID string, d ApproveDecision) (
 	if !scopeOK {
 		perms = model.Permissions{Terminal: true}
 	}
-	policy, _ := s.store.GetOAuthPolicy(ctx)
+	policy := s.policy(ctx)
 	idle := time.Duration(policy.RefreshIdleDays) * 24 * time.Hour
 	abs := time.Duration(policy.RefreshAbsoluteDays) * 24 * time.Hour
 	now := s.now()
@@ -396,6 +422,10 @@ func (s *Service) Decide(ctx context.Context, reqID string, d ApproveDecision) (
 		TerminalHosts:   model.StringList(d.TerminalHosts),
 		TerminalModeCap: d.TerminalModeCap,
 	}
+	if sel != nil && sel.sourceCred != nil {
+		// 沿用旧授权（#294）：以旧凭据现在的设置为底；批准页明确给出的主机 / 模式上限优先（见 inheritCredentialSettings）。
+		inheritCredentialSettings(cred, sel.sourceCred, d.TerminalHosts, d.TerminalModeCap, now)
+	}
 	if err := s.store.CreateHiddenOAuthCredential(ctx, grant.ID, credName, cred); err != nil {
 		return "", err
 	}
@@ -407,13 +437,27 @@ func (s *Service) Decide(ctx context.Context, reqID string, d ApproveDecision) (
 	if err != nil {
 		return "", err
 	}
-	s.mem.putCode(&authCodeEntry{
+	entry := &authCodeEntry{
 		Code: code, ClientID: p.ClientID, RedirectURI: p.RedirectURI, Resource: p.Resource,
 		Scope: p.Scope, CodeChallenge: p.CodeChallenge, CodeChallengeMethod: p.CodeChallengeMethod,
 		GrantID: grant.ID, ExpiresAt: now.Add(authCodeTTL),
-	})
+	}
+	detail := "client=" + p.ClientName
+	if sel != nil {
+		// 审计只记旧授权编号与条数：设置内容（主机、权限）不进审计。
+		entry.Supersede = sel.supersede
+		if sel.source != nil {
+			detail += fmt.Sprintf(" inherit=#%d", sel.source.ID)
+		}
+		if len(sel.supersede) > 0 {
+			detail += fmt.Sprintf(" supersede=%d", len(sel.supersede))
+		}
+	}
+	// 新授权的编号写在最后：之后在审计里看到这个编号的刷新 / 拒绝 / 撤销，就能一路对回是哪一次批准（#310）。
+	detail += " " + grantRef(grant.ID)
+	s.mem.putCode(entry)
 	if s.audit != nil {
-		s.audit("oauth_consent_granted", "ok", "client="+p.ClientName)
+		s.audit("oauth_consent_granted", "ok", detail)
 	}
 	u, _ := url.Parse(p.RedirectURI)
 	q := u.Query()
@@ -476,28 +520,32 @@ func (s *Service) tokenAuthorizationCode(c *gin.Context) {
 			}
 		}
 		if s.audit != nil {
-			s.audit("oauth_code_replay", "deny", "")
+			s.audit("oauth_code_replay", "deny", grantRef(entry.GrantID))
 		}
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_grant"})
 		return
 	}
 	if !ok {
+		s.auditDenied(grantTypeCode, denyCodeInvalid, 0, "")
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_grant"})
 		return
 	}
 	if entry.ClientID != clientID || !RedirectURIMatches(entry.RedirectURI, redirectURI) {
+		s.auditDenied(grantTypeCode, denyClientMismatch, entry.GrantID, "")
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_grant"})
 		return
 	}
 	if resource != "" && resource != entry.Resource {
+		s.auditDenied(grantTypeCode, denyResourceMismatch, entry.GrantID, "")
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_target"})
 		return
 	}
 	if !ValidateCodeVerifier(verifier) || !VerifyPKCE(entry.CodeChallenge, entry.CodeChallengeMethod, verifier) {
+		s.auditDenied(grantTypeCode, denyPKCEFailed, entry.GrantID, "")
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_grant"})
 		return
 	}
-	s.issueTokens(c, entry.GrantID)
+	s.issueTokens(c, entry.GrantID, entry.Supersede)
 }
 
 func (s *Service) tokenRefresh(c *gin.Context) {
@@ -508,15 +556,30 @@ func (s *Service) tokenRefresh(c *gin.Context) {
 	ctx := c.Request.Context()
 
 	grant, err := s.store.GetOAuthGrantByRefreshHash(ctx, hash)
-	if err != nil || grant == nil || grant.RevokedAt != nil {
+	if err != nil {
+		// 查库出错不是令牌的问题：回 5xx 让连接器稍后重试。回 400 invalid_grant 会被连接器当成「授权已失效」而丢掉整套授权，
+		// 用户就只能重新连接（#310）。
+		s.auditDenied(grantTypeRefresh, denyLookupError, 0, "")
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "server_error"})
+		return
+	}
+	if grant == nil {
+		s.auditDenied(grantTypeRefresh, denyUnknownToken, 0, "")
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_grant"})
+		return
+	}
+	if grant.RevokedAt != nil {
+		s.auditDenied(grantTypeRefresh, denyRevoked, grant.ID, timeRef("revoked_at", *grant.RevokedAt))
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_grant"})
 		return
 	}
 	if grant.ClientID != clientID {
+		s.auditDenied(grantTypeRefresh, denyClientMismatch, grant.ID, "")
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_grant"})
 		return
 	}
 	if resource != "" && resource != grant.Resource {
+		s.auditDenied(grantTypeRefresh, denyResourceMismatch, grant.ID, "")
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_target"})
 		return
 	}
@@ -525,10 +588,12 @@ func (s *Service) tokenRefresh(c *gin.Context) {
 
 	now := s.now()
 	if grant.RefreshExpiresAt != nil && now.After(*grant.RefreshExpiresAt) {
+		s.auditDenied(grantTypeRefresh, denyIdleExpired, grant.ID, timeRef("expired_at", *grant.RefreshExpiresAt))
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_grant"})
 		return
 	}
 	if grant.AbsoluteExpiresAt != nil && now.After(*grant.AbsoluteExpiresAt) {
+		s.auditDenied(grantTypeRefresh, denyAbsoluteExpired, grant.ID, timeRef("expired_at", *grant.AbsoluteExpiresAt))
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_grant"})
 		return
 	}
@@ -542,23 +607,18 @@ func (s *Service) tokenRefresh(c *gin.Context) {
 			s.revoke(grant.CredentialID, "oauth_refresh_replay")
 		}
 		if s.audit != nil {
-			s.audit("oauth_refresh_replay", "deny", "")
+			s.audit("oauth_refresh_replay", "deny", grantRef(grant.ID))
 		}
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_grant"})
 		return
 	}
 
+	policy := s.policy(ctx)
 	newRef, newHash, err := GenerateRefreshToken()
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "server_error"})
 		return
 	}
-	grace := now.Add(refreshGrace)
-	_ = s.store.UpdateOAuthGrantRefresh(ctx, grant.ID, newHash, &grace)
-	policy, _ := s.store.GetOAuthPolicy(ctx)
-	idle := now.Add(time.Duration(policy.RefreshIdleDays) * 24 * time.Hour)
-	_ = s.store.UpdateOAuthGrantRefreshIdle(ctx, grant.ID, &idle)
-
 	accessPlain, accessHash, err := GenerateAccessToken()
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "server_error"})
@@ -566,16 +626,32 @@ func (s *Service) tokenRefresh(c *gin.Context) {
 	}
 	ttl := time.Duration(policy.AccessTokenTTLMinutes) * time.Minute
 	exp := now.Add(ttl)
-	_ = s.store.InsertOAuthAccessToken(ctx, accessHash, grant.ID, exp)
+	grace := now.Add(refreshGrace)
+	idle := now.Add(time.Duration(policy.RefreshIdleDays) * 24 * time.Hour)
+	// 先写访问令牌、再轮换刷新令牌，任何一步写库失败都回 500、不给连接器任何新令牌，旧刷新令牌仍然有效，连接器稍后重试即可。
+	// 不能忽略写库错误：轮换没写进去却把新令牌交了出去，连接器手里的令牌库里根本没有，下一次刷新只能要求重新连接。
+	// 顺序也不能反过来：先轮换再写访问令牌，失败时旧令牌已退成「上一枚」，宽限期一过再用就会被当成重放而作废整条授权。
+	if err := s.store.InsertOAuthAccessToken(ctx, accessHash, grant.ID, exp); err != nil {
+		s.auditDenied(grantTypeRefresh, denyWriteError, grant.ID, "")
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "server_error"})
+		return
+	}
+	if err := s.store.RotateOAuthGrantRefresh(ctx, grant.ID, newHash, &grace, &idle); err != nil {
+		s.auditDenied(grantTypeRefresh, denyWriteError, grant.ID, "")
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "server_error"})
+		return
+	}
 	if s.audit != nil {
-		s.audit("oauth_token_refresh", "ok", "")
+		s.audit("oauth_token_refresh", "ok", grantRef(grant.ID))
 	}
 	s.writeTokenResponse(c, accessPlain, newRef, int(ttl.Seconds()), strings.Join([]string(grant.Scopes), " "))
 }
 
-func (s *Service) issueTokens(c *gin.Context, grantID uint) {
+// issueTokens 为刚批准的授权签发第一对令牌。supersede 是批准时勾选要撤销的旧授权（#294）：令牌已经写库、凭据已经启用之后
+// 才撤销它们，并且赶在把令牌交给连接器之前做完——连接器拿到新令牌时，旧的已经收掉，凭据页不会看到「新旧并存」的中间状态。
+func (s *Service) issueTokens(c *gin.Context, grantID uint, supersede []uint) {
 	ctx := c.Request.Context()
-	policy, _ := s.store.GetOAuthPolicy(ctx)
+	policy := s.policy(ctx)
 	ttl := time.Duration(policy.AccessTokenTTLMinutes) * time.Minute
 	now := s.now()
 	exp := now.Add(ttl)
@@ -585,10 +661,15 @@ func (s *Service) issueTokens(c *gin.Context, grantID uint) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "server_error"})
 		return
 	}
-	_ = s.store.InsertOAuthAccessToken(ctx, accessHash, grantID, exp)
+	// 写库失败一律回 500、不把令牌交给连接器（#310）：授权码已经用掉，连接器只能重新发起授权，
+	// 但总好过拿到一对库里根本没有的令牌——那样要等到它第一次刷新被拒才发现，表现成「用着用着要求重新连接」。
+	if err := s.store.InsertOAuthAccessToken(ctx, accessHash, grantID, exp); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "server_error"})
+		return
+	}
 
-	grant, _ := s.store.GetOAuthGrant(ctx, grantID)
-	if grant == nil {
+	grant, err := s.store.GetOAuthGrant(ctx, grantID)
+	if err != nil || grant == nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "server_error"})
 		return
 	}
@@ -598,14 +679,22 @@ func (s *Service) issueTokens(c *gin.Context, grantID uint) {
 		return
 	}
 	refHash := store.HashOAuthToken(refPlain)
-	policy, _ = s.store.GetOAuthPolicy(ctx)
 	idle := now.Add(time.Duration(policy.RefreshIdleDays) * 24 * time.Hour)
 	abs := grant.AbsoluteExpiresAt
-	_ = s.store.UpdateOAuthGrantRefreshMeta(ctx, grantID, refHash, &idle, abs)
-	_ = s.store.ActivateCredential(ctx, grant.CredentialID)
+	if err := s.store.UpdateOAuthGrantRefreshMeta(ctx, grantID, refHash, &idle, abs); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "server_error"})
+		return
+	}
+	if err := s.store.ActivateCredential(ctx, grant.CredentialID); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "server_error"})
+		return
+	}
 	s.store.TouchOAuthClient(ctx, grant.ClientID)
 	if s.audit != nil {
-		s.audit("oauth_token_issued", "ok", "")
+		s.audit("oauth_token_issued", "ok", grantRef(grantID))
+	}
+	if len(supersede) > 0 {
+		s.supersedeGrants(ctx, grant, supersede)
 	}
 	s.writeTokenResponse(c, accessPlain, refPlain, int(ttl.Seconds()), strings.Join([]string(grant.Scopes), " "))
 }
@@ -750,36 +839,52 @@ func (s *Service) handleRevoke(c *gin.Context) {
 		return
 	}
 	ctx := c.Request.Context()
+	// 刷新令牌与访问令牌同样以 rmo_ 开头（GenerateRefreshToken 复用了访问令牌的生成），不能靠前缀区分：
+	// 先按访问令牌找，找不到再按刷新令牌找。旧实现按前缀二选一，所有令牌都走「访问令牌」那一支，
+	// 连接器用刷新令牌调撤销接口（RFC 7009 最常见的写法）从来没有生效过（#310）。
+	var grant *model.OAuthGrant
 	if IsAccessTokenFormat(token) {
-		_, grant, cred, _ := s.store.FindOAuthAccessToken(ctx, token)
-		if grant != nil {
-			_ = s.store.RevokeOAuthGrant(ctx, grant.ID)
-			_ = s.store.DeleteOAuthAccessTokensForGrant(ctx, grant.ID)
-			if cred != nil {
-				_ = s.store.DeactivateCredential(ctx, cred.ID)
-				if s.revoke != nil {
-					s.revoke(cred.ID, "oauth_revoke")
-				}
-			}
-			if s.audit != nil {
-				s.audit("oauth_revoke", "ok", "")
-			}
-		}
-	} else {
+		_, grant, _, _ = s.store.FindOAuthAccessToken(ctx, token)
+	}
+	if grant == nil {
 		hash := store.HashOAuthToken(token)
-		grant, _ := s.store.GetOAuthGrantByRefreshHash(ctx, hash)
-		if grant != nil {
-			_ = s.store.RevokeOAuthGrant(ctx, grant.ID)
-			if s.revoke != nil {
-				s.revoke(grant.CredentialID, "oauth_revoke")
-			}
+		grant, _ = s.store.GetOAuthGrantByRefreshHash(ctx, hash)
+		// 按刷新令牌查授权时，「上一枚」令牌（宽限期与重放检测要用）也会命中。已被轮换掉的旧令牌在 RFC 7009 里属于已失效的令牌：
+		// 回 200、什么都不做。只有命中当前刷新令牌才撤销——否则连接器刷新之后顺手清理旧令牌，会把刚签发的整条授权一并撤掉（#314）。
+		if grant != nil && grant.RefreshTokenHash != hash {
+			grant = nil
 		}
 	}
+	s.revokeByConnector(ctx, grant)
 	c.Status(http.StatusOK)
+}
+
+// revokeByConnector 处理连接器自己调用 /oauth/revoke（RFC 7009）：授权此前还在用才处理、才写审计（已经撤销过的重复调用不重复记）。
+// 访问令牌与刷新令牌两种写法走同一条路：授权作废、访问令牌删除、凭据停用、断开它的会话——旧实现里刷新令牌那一支只作废授权，
+// 既不停用凭据也不写审计（#310）。
+func (s *Service) revokeByConnector(ctx context.Context, grant *model.OAuthGrant) {
+	if grant == nil || grant.RevokedAt != nil {
+		return
+	}
+	_ = s.store.RevokeOAuthGrant(ctx, grant.ID)
+	_ = s.store.DeleteOAuthAccessTokensForGrant(ctx, grant.ID)
+	_ = s.store.DeactivateCredential(ctx, grant.CredentialID)
+	if s.revoke != nil {
+		s.revoke(grant.CredentialID, "oauth_revoke")
+	}
+	if s.audit != nil {
+		s.audit("oauth_revoke", "ok", revokeDetail(grant.ID, RevokeSourceConnector))
+	}
 }
 
 // RevokeGrant 管理端撤销授权。
 func (s *Service) RevokeGrant(ctx context.Context, grantID uint) error {
+	return s.revokeGrantFrom(ctx, grantID, RevokeSourceAdmin)
+}
+
+// revokeGrantFrom 撤销一条授权并写 oauth_revoke 审计（详情带授权编号与来源，#310）：
+// 授权作废、访问令牌删除、凭据停用、断开它的会话。source 是 RevokeSource* 之一。
+func (s *Service) revokeGrantFrom(ctx context.Context, grantID uint, source string) error {
 	grant, err := s.store.GetOAuthGrant(ctx, grantID)
 	if err != nil || grant == nil {
 		return fmt.Errorf("not found")
@@ -793,7 +898,7 @@ func (s *Service) RevokeGrant(ctx context.Context, grantID uint) error {
 		s.revoke(grant.CredentialID, "oauth_revoke")
 	}
 	if s.audit != nil {
-		s.audit("oauth_revoke", "ok", "grant")
+		s.audit("oauth_revoke", "ok", revokeDetail(grantID, source))
 	}
 	return nil
 }

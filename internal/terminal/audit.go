@@ -97,6 +97,11 @@ const (
 	EvOAuthRevoke         = "oauth_revoke"
 	EvOAuthClientRegister = "oauth_client_register"
 	EvOAuthPolicyChanged  = "oauth_policy_changed"
+	// 新授权发出令牌之后，批准时勾选的旧授权被撤销（#294）：只记新旧授权编号与条数。
+	EvOAuthGrantSuperseded = "oauth_grant_superseded"
+	// 令牌端点拒绝了一次刷新 / 换码（#310）：只记授权编号、原因代码与时间点，不含令牌、授权码、应用名与来源地址；
+	// 找不到授权的未知令牌每分钟最多记一条（见 internal/oauth/denied_audit.go）。
+	EvOAuthTokenDenied = "oauth_token_denied"
 	// 管理员在「设置 → OAuth 授权」里的操作（#239）：开启 / 续期接入窗口、关闭接入窗口、删除一条还没授权的登记。
 	// 与上面的协议事件不同，它们有明确的操作者与来源地址（见 Hub.RecordOAuthAdmin）。
 	EvOAuthWindowOpen   = "oauth_window_open"

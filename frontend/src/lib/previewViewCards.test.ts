@@ -40,11 +40,13 @@ describe('预览视图阶段 C1：列表的接线', () => {
     }
   })
 
-  it('追加卡：在「间隙」里取代旧的追加气泡，状态由列表的 10 秒时钟算好后传入，撤回转成 revoke-queued', () => {
+  it('追加卡：在「间隙」里取代旧的追加气泡，状态由卡片自己按慢速时钟算（列表不再传 status，#287），撤回转成 revoke-queued', () => {
     const [attrs] = tagAttrs(tpl, 'PreviewInboxCard')
     assert.match(attrs, /v-else-if="block\.entry\.kind === 'inbox'"/)
     assert.match(attrs, /:q="block\.entry\.q"/)
-    assert.match(attrs, /:status="statusOf\(block\.entry\.q\)"/)
+    // 列表模板里不能再为每张追加卡算状态：那样列表的渲染读到时钟，时钟一跳整页的追加卡全部重画（生产 178 张约 80～100 ms / 10 s）
+    assert.ok(!/:status=/.test(attrs), '追加卡不再从列表接收 status')
+    assert.ok(!/statusOf|inboxStatus|inboxNow|inboxClock/.test(list), '列表里不再有页级的 10 秒追加时钟 / 状态函数')
     assert.match(attrs, /@revoke="emit\('revoke-queued', block\.entry\.q\.id\)"/)
     assert.ok(tpl.indexOf('<PreviewInboxCard') < tpl.indexOf('<CapsuleMarker'), '追加卡在恢复胶囊之前的分支里')
   })
@@ -183,6 +185,14 @@ describe('预览视图阶段 C1：您的追加卡', () => {
   const src = card('PreviewInboxCard')
   const tpl = templateOf(src)
 
+  it('状态由卡片自己算：读慢速共享时钟、经 stableComputed——显示没变整张卡不重画，列表不再每 10 秒把 178 张追加卡整体重画一遍（#287）', () => {
+    assert.match(src, /import \{ useCoarseNow \} from '\.\.\/\.\.\/\.\.\/composables\/useCoarseNow'/)
+    assert.match(src, /import \{ stableComputed \} from '\.\.\/\.\.\/\.\.\/lib\/stable'/)
+    assert.match(src, /const now = useCoarseNow\(\)/)
+    assert.match(src, /const status = stableComputed\(\(\) => inboxStatus\(props\.q, now\.value\)\)/)
+    assert.ok(!/status: InboxStatusView/.test(src), 'status 不再是 prop')
+  })
+
   it('套统一骨架：类型 append，没有标题；根上保留 inbox-item-<id> 与 data-state', () => {
     const [attrs] = tagAttrs(tpl, 'PreviewMessageCard')
     assert.match(attrs, /\btype="append"/)
@@ -237,7 +247,8 @@ describe('预览视图阶段 C1：您的话靠右、智能体的话靠左', () =
   it('您的话：左边让出 64px（手机 24px）、底色是色调的 5%、色条在右边；智能体的话：卡片底色、色条在左边', () => {
     assert.match(src, /const USER_CLASS = 'ml-6 bg-\[color:color-mix\(in_srgb,var\(--card-tone\)_5%,var\(--color-card\)\)\] sm:ml-16 border-r-\[3px\] border-r-\[color:var\(--card-tone\)\]'/)
     assert.match(src, /const AGENT_CLASS = 'bg-card border-l-\[3px\] border-l-\[color:var\(--card-tone\)\]'/)
-    assert.match(src, /meta\.value\.sender === 'user' \? USER_CLASS : AGENT_CLASS/)
+    // 发送方决定用哪一边的类；智能体一侧在「强调」时（#275 待确认的重点通知）整串换成 EMPHASIZED_CLASS，您的话不受影响
+    assert.match(src, /if \(meta\.value\.sender === 'user'\) return USER_CLASS\s*\n\s*return props\.emphasized \? EMPHASIZED_CLASS : AGENT_CLASS/)
   })
 
   it('根节点的静态类里没有 bg-card（否则和 5% 色底冲突），变体类由 alignClass 追加', () => {

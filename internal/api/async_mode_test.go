@@ -59,40 +59,46 @@ func TestAsyncModeREST_OnlyForWebUsers(t *testing.T) {
 	}
 }
 
-func TestAsyncModeREST_EnableNeedsHookThenWorksAndDegrades(t *testing.T) {
+func TestAsyncModeREST_EnableBeforeHookWaitsThenTakesEffectAndDegrades(t *testing.T) {
 	e := newCfEnv(t)
 
-	// 初始：没开启过、没见过 hook。
+	// 初始：没开启过、没见过 hook。开关永远能点（#271：can_enable 恒为 true，是否见过 hook 看 hook_last_seen_at）。
 	v := amView(t, e.call("GET", amPath(), nil))
-	if v["enabled"] != false || v["effective"] != false || v["mode"] != "sync" || v["can_enable"] != false {
+	if v["enabled"] != false || v["effective"] != false || v["mode"] != "sync" || v["can_enable"] != true {
 		t.Fatalf("初始状态不对: %v", v)
 	}
 	if _, has := v["reason"]; has {
 		t.Fatalf("从没开启过的工作流没有降级原因: %v", v)
+	}
+	if _, has := v["hook_last_seen_at"]; has {
+		t.Fatalf("没见过 hook 就没有 hook_last_seen_at: %v", v)
 	}
 	prof, _ := v["profile"].(map[string]any)
 	if prof["name"] != "标准授权" || prof["is_default"] != true {
 		t.Fatalf("应带默认档位: %v", prof)
 	}
 
-	// 没见过 hook：开启被拒绝（409），并且什么都没写进去。
+	// 没见过 hook 也能提前开启（#271）：开着、暂未生效，原因 no_hook，说明里写「自动生效」；开启时刻与「开启过」都已记下。
 	res := e.call("PUT", amPath(), map[string]any{"enabled": true})
-	if res.Code != http.StatusConflict || !strings.Contains(res.str("error"), "hook") {
-		t.Fatalf("没见过 hook 应 409 并说明: %d %s", res.Code, res.Raw)
-	}
-	if v := amView(t, e.call("GET", amPath(), nil)); v["enabled"] != false || v["ever_enabled"] != false {
-		t.Fatalf("被拒绝的开启不该留下痕迹: %v", v)
-	}
-
-	// 有 hook 事件之后可以开启，立刻生效；收件箱状态接口带同样的 async_mode。
-	e.srv.store.RecordHookSeen(amWF, time.Now())
-	res = e.call("PUT", amPath(), map[string]any{"enabled": true})
 	if res.Code != http.StatusOK {
-		t.Fatalf("开启失败: %d %s", res.Code, res.Raw)
+		t.Fatalf("没见过 hook 也应能提前开启: %d %s", res.Code, res.Raw)
 	}
 	v = amView(t, res)
+	if v["enabled"] != true || v["ever_enabled"] != true || v["effective"] != false || v["mode"] != "sync" || v["reason"] != "no_hook" || v["enabled_at"] == nil {
+		t.Fatalf("提前开启后应是「开着、暂未生效」: %v", v)
+	}
+	if !strings.Contains(fmt.Sprint(v["reason_text"]), "自动生效") {
+		t.Fatalf("原因说明应写明 hook 接入后自动生效: %v", v)
+	}
+
+	// hook 事件一出现就自动转成异步，不需要再点一次；收件箱状态接口带同样的 async_mode。
+	e.srv.store.RecordHookSeen(amWF, time.Now())
+	v = amView(t, e.call("GET", amPath(), nil))
 	if v["enabled"] != true || v["effective"] != true || v["mode"] != "async" || v["can_enable"] != true || v["enabled_at"] == nil {
-		t.Fatalf("开启后的状态不对: %v", v)
+		t.Fatalf("hook 出现后应自动生效: %v", v)
+	}
+	if _, has := v["reason"]; has {
+		t.Fatalf("生效后不该再有降级原因: %v", v)
 	}
 	if v["hook_fresh_minutes"] != float64(60) {
 		t.Fatalf("应告知 hook 新鲜度窗口: %v", v)

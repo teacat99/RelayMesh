@@ -2,13 +2,18 @@
 // 群聊页：/group 是全部群的列表（可新建），/group/:groupId 是一个群的聊天窗口。与会话页共用同一个壳，左侧栏不变。
 import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { Plus, Users } from 'lucide-vue-next'
+import { toast } from 'vue-sonner'
+import { Plus, Trash2, Users } from 'lucide-vue-next'
 import { isGroupId } from '../../api/conversations'
+import type { GroupSummary } from '../../api/groups'
+import type { GroupTrashResult } from '../../api/trash'
 import { groupPreviewLine } from '../../lib/group'
 import { clockTime } from '../../lib/chatView'
+import { groupTrashedToastText } from '../../lib/trash'
 import { useGroupStore } from '../../stores/groups'
 import GroupChatPane from './GroupChatPane.vue'
 import GroupCreateDialog from './GroupCreateDialog.vue'
+import TrashGroupDialog from './TrashGroupDialog.vue'
 import Button from '../ui/button/Button.vue'
 import PageHeader from '../shell/PageHeader.vue'
 import PageBackButton from '../shell/PageBackButton.vue'
@@ -35,6 +40,24 @@ function open(id: string) {
 function backToList() {
   void router.push({ name: 'group' })
 }
+
+// 删除已归档的群聊（#321）：不是立刻永久删除，而是先开确认框（预览范围 + 输入群名），确认后整个群移进回收站
+const trashTarget = ref<GroupSummary | null>(null)
+const trashOpen = computed({
+  get: () => trashTarget.value !== null,
+  set: (v: boolean) => {
+    if (!v) trashTarget.value = null
+  },
+})
+
+function askTrash(g: GroupSummary) {
+  trashTarget.value = g
+}
+
+function onTrashed(res: GroupTrashResult) {
+  // 刚删的条目离自动清理的天数就是保留天数
+  toast.success(groupTrashedToastText(res.item.title, res.item.group_id, res.item.days_left, res.revoked_grants.length))
+}
 </script>
 
 <template>
@@ -48,7 +71,7 @@ function backToList() {
       <template v-if="!groupId">
         <Users class="size-4 shrink-0 text-primary" aria-hidden="true" />
         <span class="shrink-0 text-sm font-semibold">群聊</span>
-        <label class="ml-1 flex min-w-0 cursor-pointer items-center gap-1.5 text-[11px] text-muted-foreground sm:ml-3">
+        <label class="ml-1 flex min-w-0 cursor-pointer items-center gap-1.5 text-[11px] text-muted-foreground max-md:min-h-11 sm:ml-3" data-testid="group-show-archived-label">
           <input type="checkbox" class="size-3 shrink-0" :checked="groups.includeArchived" data-testid="group-show-archived" @change="groups.setIncludeArchived(($event.target as HTMLInputElement).checked)" />
           <span class="truncate">显示已归档</span>
         </label>
@@ -94,10 +117,11 @@ function backToList() {
         </template>
       </PageState>
       <ul class="mx-auto max-w-2xl space-y-2" data-testid="group-list">
-        <li v-for="g in groups.list" :key="g.id">
+        <!-- 已归档的群行右侧有「删除」（先移进回收站，#321）；它是行按钮的兄弟节点——按钮里不能再嵌按钮 -->
+        <li v-for="g in groups.list" :key="g.id" class="flex items-stretch gap-2">
           <button
             type="button"
-            class="flex w-full cursor-pointer items-start gap-3 rounded-md border border-border/70 px-3 py-2.5 text-left hover:bg-accent/50"
+            class="flex min-w-0 flex-1 cursor-pointer items-start gap-3 rounded-md border border-border/70 px-3 py-2.5 text-left hover:bg-accent/50"
             :class="g.archived ? 'opacity-60' : ''"
             data-testid="group-item"
             :data-group-id="g.id"
@@ -119,10 +143,24 @@ function backToList() {
               <span v-else-if="g.unread > 0" class="rounded-full bg-primary px-1.5 text-[10px] font-medium text-primary-foreground" data-testid="group-item-unread">{{ g.unread > 99 ? '99+' : g.unread }}</span>
             </span>
           </button>
+          <button
+            v-if="g.archived"
+            type="button"
+            class="flex shrink-0 cursor-pointer items-center justify-center gap-1 rounded-md border border-border/70 px-2.5 text-[11px] text-muted-foreground hover:border-destructive/50 hover:bg-destructive/10 hover:text-destructive max-md:min-h-11 max-md:min-w-11"
+            title="删除这个群聊：先移进回收站，保留期内可以恢复"
+            aria-label="删除这个已归档群聊"
+            data-testid="group-item-delete"
+            :data-group-id="g.id"
+            @click="askTrash(g)"
+          >
+            <Trash2 class="size-3.5" aria-hidden="true" />
+            <span class="max-sm:sr-only">删除</span>
+          </button>
         </li>
       </ul>
     </div>
 
     <GroupCreateDialog v-model:open="createOpen" @created="open" />
+    <TrashGroupDialog v-if="trashTarget" v-model:open="trashOpen" :group-id="trashTarget.id" :title="trashTarget.title" @trashed="onTrashed" />
   </div>
 </template>

@@ -7,10 +7,12 @@ import AsrSettings from './settings/AsrSettings.vue'
 import PresetSettings from './settings/PresetSettings.vue'
 import AuthProfileSettings from './settings/AuthProfileSettings.vue'
 import SessionPromptSettings from './settings/SessionPromptSettings.vue'
+import SearchSettings from './settings/SearchSettings.vue'
 import AppearanceSettings from './settings/AppearanceSettings.vue'
 import SecurityMcpTab from './settings/SecurityMcpTab.vue'
 import OAuthSettingsPanel from './settings/OAuthSettingsPanel.vue'
 import DataSettings from './settings/DataSettings.vue'
+import DiagnosticsSettings from './settings/DiagnosticsSettings.vue'
 import AboutSettings from './settings/AboutSettings.vue'
 import ExecTerminalPrefs from './settings/ExecTerminalPrefs.vue'
 import ExecAccessSettings from './settings/ExecAccessSettings.vue'
@@ -73,6 +75,7 @@ watch(
         <PresetSettings v-else-if="ui.category === 'presets'" />
         <AuthProfileSettings v-else-if="ui.category === 'authProfiles'" />
         <SessionPromptSettings v-else-if="ui.category === 'sessionPrompts'" />
+        <SearchSettings v-else-if="ui.category === 'search'" />
         <DataSettings v-else-if="ui.category === 'sessionData'" scope="sessionData" />
         <ExecTerminalPrefs v-else-if="ui.category === 'termPrefs'" />
         <ExecAccessSettings v-else-if="ui.category === 'modelAccess'" />
@@ -81,6 +84,7 @@ watch(
         <SecurityMcpTab v-else-if="ui.category === 'security'" />
         <OAuthSettingsPanel v-else-if="ui.category === 'oauth'" />
         <DataSettings v-else-if="ui.category === 'backup'" scope="backup" />
+        <DiagnosticsSettings v-else-if="ui.category === 'diagnostics'" />
         <AboutSettings v-else-if="ui.category === 'about'" />
       </div>
     </div>

@@ -179,6 +179,20 @@ func (a WorkActor) branchAssignCheck(before, after *model.WorkItem) (ok bool, wh
 	return true, ""
 }
 
+// inheritedNote 是主会话任务板上的「客人」（WorkActor.InheritedFrom，见 BoardGuestOf）被拒绝时追加的一句：说明它在这张板上的权利边界，
+// 免得只看到「不是你创建的」却不知道为什么没有协商余地。不是客人时返回空串，文案与以前逐字一致。
+func (a WorkActor) inheritedNote() string {
+	if a.InheritedFrom == "" {
+		return ""
+	}
+	if a.InheritedEnded {
+		return "。你所在的分支已经结束，但你的任务仍留在主会话（" + a.InheritedFrom + "）的任务板上：对别人建的任务只读，只能新建、修改自己的任务；" +
+			"要改这条请让它的创建者改"
+	}
+	return "。你所在的分支沿用主会话（" + a.InheritedFrom + "）的任务板：对别人建的任务只读，可以新建自己的任务、接手指派给你的任务；" +
+		"要改这条请让它的创建者改，或请主会话把它指派给你"
+}
+
 // guard 按策略处理一类操作：允许就放行；不允许时 enforce 返回拒绝，audit 记入 res.Violations 后放行。
 // it 必须是这次写入之前的任务（角色相对「改动前」判定，否则撤销指派之类的操作会把自己的权利改没）；
 // after 是写入之后的任务，只有指派类操作用它取新承接者（见 branchAssignCheck）。
@@ -189,7 +203,7 @@ func (a WorkActor) guard(it, after *model.WorkItem, op workOp, res *WorkItemResu
 	if workRolesOf(a, it).allows(op, it) {
 		return nil
 	}
-	msg := denyMessage(op, it)
+	msg := denyMessage(op, it) + a.inheritedNote()
 	if op == workOpAssign {
 		ok, why := a.branchAssignCheck(it, after)
 		if ok {
@@ -293,16 +307,51 @@ func checkAssignee(ctx context.Context, tx *gorm.DB, boardKey, assignee string) 
 		return NewInvalidInputError("承接者的工作流编号过长")
 	}
 	if !isProjectBoard(boardKey) {
-		return NewInvalidInputError("这条任务在独立任务板上（它的工作流不属于任何项目），没有可指派的对象；先把工作流的目录归入项目")
+		return NewInvalidInputError(standaloneBoardMessage(ctx, tx, boardKey))
 	}
 	got, err := boardKeyOn(ctx, tx, assignee)
 	if err != nil {
 		return err
 	}
 	if got != boardKey {
-		return NewInvalidInputError(fmt.Sprintf("工作流「%s」不在这张任务板上（它的会话目录不属于本项目，或还没有会话），不能指派给它", assignee))
+		return NewInvalidInputError(notOnBoardMessage(ctx, tx, assignee))
 	}
 	return nil
+}
+
+// standaloneBoardMessage 是「任务在独立板上、没有可指派的对象」的说明。独立板的 key 里就带着它所属的工作流，按它的归板原因把话说准：
+// 名下已有任务的工作流登记目录也换不了板，不能再劝人「先把目录归入项目」。原因读不出来时退回原来的通用说法。
+func standaloneBoardMessage(ctx context.Context, tx *gorm.DB, boardKey string) string {
+	const generic = "这条任务在独立任务板上（它的工作流不属于任何项目），没有可指派的对象；先把工作流的目录归入项目"
+	_, owner, ok := ParseBoardKey(boardKey)
+	if !ok {
+		return generic
+	}
+	w, err := boardWhyOn(ctx, tx, owner)
+	if err != nil || w.Code == "" {
+		return generic
+	}
+	switch {
+	case IsBoardPinned(w.Code):
+		return "这条任务在独立任务板上，没有可指派的对象：" + w.Text("它所在的工作流") +
+			"；要派单需要用户决定：清空这个工作流名下的任务和规划节点后重建（旧编号作废），或等「并入项目板」功能上线"
+	case w.Code == BoardWhyProjectDir:
+		return generic
+	default:
+		return "这条任务在独立任务板上（" + w.Text("它所在的工作流") + "），没有可指派的对象；先把工作流的目录登记进项目，" +
+			"并且在登记完成之前不要先建任务或规划节点——已有任务会把它钉在独立板上，之后登记目录也不会自动换板"
+	}
+}
+
+// notOnBoardMessage 是「承接者不在这张任务板上」的说明：按承接者的归板原因讲清楚它在哪里、为什么，而不只是猜「目录不属于本项目或还没有会话」。
+// 原因读不出来时退回原来的通用说法。文案里始终带「不在这张任务板上」（调用方与端到端测试按它识别）。
+func notOnBoardMessage(ctx context.Context, tx *gorm.DB, assignee string) string {
+	head := fmt.Sprintf("工作流「%s」不在这张任务板上", assignee)
+	w, err := boardWhyOn(ctx, tx, assignee)
+	if err != nil || w.Code == "" {
+		return head + "（它的会话目录不属于本项目，或还没有会话），不能指派给它"
+	}
+	return head + "：" + w.Text("它") + "；不能指派给它"
 }
 
 // assignFields 写下一次指派的字段：承接者、派发者、接取状态与时间。

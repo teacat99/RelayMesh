@@ -354,7 +354,8 @@ describe('外壳件占位记忆（#246）：接线（组件不进单测，钉住
   it('侧栏「群聊」：群列表没回来之前按上次的行数画同样高的骨架行（对读屏隐藏）；取到后记下行数；取失败不占位', () => {
     const side = read('components/sidebar/SidebarGroups.vue')
     assert.ok(/readSidebarGroupRows\(\)/.test(side), '挂载时读上次的行数')
-    assert.ok(/groups\.loaded \|\| groups\.error \? 0 : rowsHint/.test(side), '取到了 / 取失败都不占位')
+    // 折叠时也不占位（#278：折叠时没有东西会晚到）；展开时的条件不变
+    assert.ok(/!expanded\.value \|\| groups\.loaded \|\| groups\.error \? 0 : rowsHint/.test(side), '折叠 / 取到了 / 取失败都不占位')
     assert.ok(/writeSidebarGroupRows\(n\)/.test(side) && /if \(loaded\)/.test(side), '取到之后记下这次的行数')
     assert.ok(/v-if="reservedRows > 0 && !shown\.length"[\s\S]{0,200}aria-hidden="true"|aria-hidden="true"[\s\S]{0,200}data-testid="sidebar-groups-reserved"/.test(side), '骨架对读屏隐藏，真行出来它就让位')
     // 骨架行与真行用同一组盒子样式（py-1、12px 字），行高才一致

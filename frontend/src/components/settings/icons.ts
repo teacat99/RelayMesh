@@ -11,9 +11,11 @@ import {
   MessageSquareQuote,
   PlugZap,
   ScrollText,
+  Search,
   Shield,
   ShieldCheck,
   Sparkles,
+  Stethoscope,
   Terminal
 } from 'lucide-vue-next'
 import type { SettingsCategoryId } from '../../lib/settingsRegistry'
@@ -27,6 +29,7 @@ export const SETTINGS_ICONS: Record<SettingsCategoryId, Component> = {
   presets: MessageSquareQuote,
   authProfiles: ShieldCheck,
   sessionPrompts: ScrollText,
+  search: Search,
   sessionData: Database,
   termPrefs: Terminal,
   modelAccess: Cpu,
@@ -35,5 +38,6 @@ export const SETTINGS_ICONS: Record<SettingsCategoryId, Component> = {
   security: Shield,
   oauth: PlugZap,
   backup: Download,
+  diagnostics: Stethoscope,
   about: Info
 }

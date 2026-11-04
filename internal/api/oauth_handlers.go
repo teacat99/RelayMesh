@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -52,7 +53,13 @@ func (h *APIHandler) oauthGetRequest(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "request not found or expired"})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"request": view})
+	// 同一个应用之前授权过的、还没撤销的授权（#294）：授权页据此提供「沿用旧设置」与「批准后撤销旧授权」。
+	// 读失败不挡授权本身：当作没有旧授权，授权页退回到只有「批准 / 拒绝」。新增的兄弟字段，旧前端忽略它。
+	previous, err := h.oauth.PreviousGrants(c.Request.Context(), view.ClientID)
+	if err != nil || previous == nil {
+		previous = []oauth.PreviousGrant{}
+	}
+	c.JSON(http.StatusOK, gin.H{"request": view, "previous": previous})
 }
 
 func (h *APIHandler) oauthDecision(c *gin.Context) {
@@ -62,6 +69,9 @@ func (h *APIHandler) oauthDecision(c *gin.Context) {
 		TerminalHosts   []string `json:"terminal_hosts"`
 		TerminalModeCap string   `json:"terminal_mode_cap"`
 		Nonce           string   `json:"nonce"`
+		// 同一个应用再次授权（#294）：inherit_from 沿用哪一条旧授权的设置，supersede 是新授权发出令牌之后要撤销的旧授权。
+		InheritFrom uint   `json:"inherit_from"`
+		Supersede   []uint `json:"supersede"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid body"})
@@ -76,10 +86,19 @@ func (h *APIHandler) oauthDecision(c *gin.Context) {
 	if body.Approve && !h.requireTerminalUnlock(c) {
 		return
 	}
-	redirect, err := h.oauth.Decide(c.Request.Context(), id, oauth.ApproveDecision{
+	d := oauth.ApproveDecision{
 		Approve: body.Approve, TerminalHosts: body.TerminalHosts, TerminalModeCap: body.TerminalModeCap,
-	})
+	}
+	if body.Approve {
+		// 拒绝只会减少授权：忽略它带来的沿用 / 撤销字段，免得一次「拒绝」去动旧授权。
+		d.InheritFrom, d.Supersede = body.InheritFrom, body.Supersede
+	}
+	redirect, err := h.oauth.Decide(c.Request.Context(), id, d)
 	if err != nil {
+		if errors.Is(err, oauth.ErrInvalidPreviousGrant) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error(), "code": "invalid_previous_grant"})
+			return
+		}
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
@@ -93,14 +112,22 @@ func (h *APIHandler) oauthListGrants(c *gin.Context) {
 		return
 	}
 	type row struct {
-		ID         uint     `json:"id"`
-		ClientName string   `json:"client_name"`
+		ID         uint   `json:"id"`
+		ClientName string `json:"client_name"`
+		// ClientKey 是「同一个应用」的不透明分组键（#294）：列表据此把同一个应用的多条授权归到一起，不依赖显示名（不同应用可能同名）。
+		ClientKey  string   `json:"client_key"`
 		Hosts      []string `json:"terminal_hosts"`
 		ModeCap    string   `json:"terminal_mode_cap"`
 		Revoked    bool     `json:"revoked"`
 		LastUsedAt *string  `json:"last_used_at"`
 		LastUsedIP string   `json:"last_used_ip"`
 		CreatedAt  string   `json:"created_at"`
+		// 这条授权对应的凭据（#286）：权限以它为准，在「MCP 凭据管理」里逐项修改，所以这里带上它的编号、当前启停与权限，
+		// 授权页据此显示「现在到底有哪些权限」，并能跳到凭据管理里调整。授权还没换过令牌（连接器没来取）时 live 为 false。
+		CredentialID uint               `json:"credential_id"`
+		IsActive     bool               `json:"is_active"`
+		Live         bool               `json:"live"`
+		Permissions  *model.Permissions `json:"permissions"`
 	}
 	out := make([]row, 0, len(grants))
 	for _, g := range grants {
@@ -109,6 +136,8 @@ func (h *APIHandler) oauthListGrants(c *gin.Context) {
 		mode := ""
 		var lastAt *string
 		lastIP := ""
+		var perms *model.Permissions
+		active := false
 		if cred != nil {
 			hosts = []string(cred.TerminalHosts)
 			mode = cred.TerminalModeCap
@@ -117,11 +146,16 @@ func (h *APIHandler) oauthListGrants(c *gin.Context) {
 				lastAt = &s
 			}
 			lastIP = cred.LastUsedIP
+			p := cred.Permissions
+			perms = &p
+			active = cred.IsActive
 		}
 		out = append(out, row{
-			ID: g.ID, ClientName: g.ClientDisplayName, Hosts: hosts, ModeCap: mode,
+			ID: g.ID, ClientName: g.ClientDisplayName, ClientKey: oauth.ClientGroupKey(g.ClientID), Hosts: hosts, ModeCap: mode,
 			Revoked: g.RevokedAt != nil, LastUsedAt: lastAt, LastUsedIP: lastIP,
-			CreatedAt: g.CreatedAt.Format("2006-01-02T15:04:05Z07:00"),
+			CreatedAt:    g.CreatedAt.Format("2006-01-02T15:04:05Z07:00"),
+			CredentialID: g.CredentialID, IsActive: active, Permissions: perms,
+			Live: g.RevokedAt == nil && g.RefreshTokenHash != "",
 		})
 	}
 	c.JSON(http.StatusOK, gin.H{"grants": out})
@@ -137,6 +171,8 @@ func (h *APIHandler) oauthRevokeGrant(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
 		return
 	}
+	// 授权被撤销，它在「MCP 凭据管理」里的那一行也要消失（#286）：通知开着的凭据页重新取。
+	h.broker.Broadcast("credentials_updated", gin.H{"grant_id": id, "action": "revoke"})
 	c.JSON(http.StatusOK, gin.H{"status": "ok"})
 }
 

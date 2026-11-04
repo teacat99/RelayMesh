@@ -174,6 +174,61 @@ func explicitFalse(raw json.RawMessage) bool {
 	return false
 }
 
+// parseNoticeLevel 解析 interactive_feedback 的 level（#275）：key = 重点通知；normal、缺省、null、空串 = 普通。
+// 大小写与首尾空白不敏感；其它写法（包括非字符串）都按普通处理，并把收到的原样（截短、去控制字符）交给调用方写进回执——
+// 宁可少强调，也不把一次手滑当成「重点」。
+func parseNoticeLevel(raw json.RawMessage) (key bool, unknown string) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return false, ""
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return false, shortenForReceipt(trimmed)
+	}
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", model.FeedbackNoticeLevelNormal:
+		return false, ""
+	case model.FeedbackNoticeLevelKey:
+		return true, ""
+	}
+	return false, shortenForReceipt(s)
+}
+
+// shortenForReceipt 把调用方传来的任意文本压成适合回显的一小段：去掉换行等控制字符，最多 24 个字。
+func shortenForReceipt(s string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(s) {
+		if r < 0x20 || r == 0x7f {
+			r = ' '
+		}
+		b.WriteRune(r)
+	}
+	out := []rune(strings.TrimSpace(b.String()))
+	if len(out) > 24 {
+		return string(out[:24]) + "…"
+	}
+	return string(out)
+}
+
+// levelUnknownNote 是 level 写成了不认识的值时的回执头说明（本次按普通通知 / 汇报处理）。
+func levelUnknownNote(got string) string {
+	return fmt.Sprintf("level_ignored: level 只认 \"normal\" 或 \"key\"，收到的是 %q，本次按普通处理。", got)
+}
+
+// keyLevelIgnoredNote 是传了 level:"key" 却没有发成通知（没传 wait:false，或异步对话没生效）时的回执头说明。
+func keyLevelIgnoredNote() string {
+	return "level_ignored: level:\"key\"（重点通知）只对不阻塞的进度通知有意义（wait:false 且异步对话生效）；本次是普通汇报，已忽略。"
+}
+
+// keyNoticeNote 是 level:"key" 的通知发布之后的回执头说明：发成了重点，或因为限速降成了普通。
+func keyNoticeNote(sess *model.FeedbackSession) string {
+	if sess != nil && sess.NoticeLevel == model.FeedbackNoticeLevelKey {
+		return "level: key（重点通知）已发布。网页上用户要滑动确认「已收到」；确认只是网页侧的记录——不会通知你、不进收件箱、不影响等待与收尾，不必等它，也不要因为没被确认而重发。"
+	}
+	return fmt.Sprintf("level_downgraded: 这个工作流一小时内的重点通知已达上限（每小时最多 %d 条），本条已按普通通知发布；请把要强调的内容合并成一条，过一会儿再用 level:\"key\"。", model.KeyNoticeLimitPerHour)
+}
+
 // joinHeaderNotes 把回执头里要追加的几行（锚点、wait_ignored……）拼起来，跳过空行。
 func joinHeaderNotes(notes ...string) string {
 	var out []string
@@ -213,13 +268,19 @@ func (s *Server) applyReportedPhase(ctx context.Context, workflowID, rawPhase st
 }
 
 // publishNotice 发布一条不阻塞的进度 / 回答气泡并立即返回。调用方已确认这个工作流处于有效的异步模式。
-func (s *Server) publishNotice(ctx context.Context, args interactiveFeedbackArgs, anchorHash, anchorSubject string, anchorOK, anchorWarn bool) (any, error) {
+//
+// levelNote 是 level 写成了不认识的值时的回执头说明（已由调用方生成）；想发重点通知（args.keyLevel）时改由发布结果决定：
+// 发成了重点，或因为限速降成了普通。两者互斥——不认识的值不会同时是「重点」。
+func (s *Server) publishNotice(ctx context.Context, args interactiveFeedbackArgs, anchorHash, anchorSubject string, anchorOK, anchorWarn bool, levelNote string) (any, error) {
 	session, err := s.createNotice(ctx, args, anchorHash, anchorSubject)
 	if err != nil {
 		return nil, err
 	}
 	anchorNote := s.anchorNoteFor(ctx, session, anchorHash, anchorSubject, anchorOK, anchorWarn)
-	return injectHeaderLine(s.formatNoticeResult(ctx, session), anchorNote), nil
+	if args.keyLevel {
+		levelNote = keyNoticeNote(session)
+	}
+	return injectHeaderLine(s.formatNoticeResult(ctx, session), joinHeaderNotes(anchorNote, levelNote)), nil
 }
 
 // createNotice 建一条 notice 会话并做好所有副作用（限流、阶段、网页刷新、通知闸），返回这条会话。
@@ -241,6 +302,10 @@ func (s *Server) createNotice(ctx context.Context, args interactiveFeedbackArgs,
 		credHostName = credCtx.HostName
 		credID = credCtx.CredentialID
 	}
+	level := ""
+	if args.keyLevel {
+		level = model.FeedbackNoticeLevelKey
+	}
 	session, err := s.store.CreateNoticeSession(ctx, store.CreateSessionInput{
 		WorkflowID:         wf,
 		CredentialID:       credID,
@@ -251,6 +316,10 @@ func (s *Server) createNotice(ctx context.Context, args interactiveFeedbackArgs,
 		Summary:            args.Summary,
 		GitCommit:          anchorHash,
 		GitSubject:         anchorSubject,
+		// 重点级（#275）：限速在事务里判定，超限时存下来的 NoticeLevel 是空串（降为普通）。
+		NoticeLevel:     level,
+		KeyNoticeLimit:  model.KeyNoticeLimitPerHour,
+		KeyNoticeWindow: time.Hour,
 	})
 	if err != nil {
 		return nil, err
@@ -262,8 +331,22 @@ func (s *Server) createNotice(ctx context.Context, args interactiveFeedbackArgs,
 	// 网页刷新照旧；另外把它作为 agent_text 交给通知闸（设计稿 07 §4）。没有人「在等」，所以不走 notifyNewRequest——
 	// 它受免打扰与会话静音约束，不像「有人在等你」那样穿透。
 	s.notifySessionUpdate(session.ID)
+	s.notifyKeyNoticeCount(ctx, session)
 	s.notifyNotice(session)
 	return session, nil
+}
+
+// notifyKeyNoticeCount 在发布了一条重点通知之后，把这个工作流「待确认的重点通知」总数推给网页（侧栏徽标据此校准，#275）。
+// 普通通知不发：它不影响这个数。
+func (s *Server) notifyKeyNoticeCount(ctx context.Context, sess *model.FeedbackSession) {
+	if s.onUpdate == nil || sess == nil || sess.NoticeLevel != model.FeedbackNoticeLevelKey {
+		return
+	}
+	n, err := s.store.CountUnackedKeyNotices(ctx, sess.WorkflowID)
+	if err != nil {
+		return // 只是侧栏徽标的校准；失败了下一次列表刷新会补上
+	}
+	s.onUpdate("key_notice_updated", map[string]any{"workflow_id": sess.WorkflowID, "unacked_key_notices": n})
 }
 
 // formatNoticeResult 是 wait:false 发布成功的回执：与普通回执同样的头（含 mode / auth 行），随后一句说明。

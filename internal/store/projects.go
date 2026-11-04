@@ -348,6 +348,16 @@ func (s *Store) ProjectOfWorkflow(ctx context.Context, workflowID string) (*mode
 	return s.ProjectOfDir(ctx, host, dir)
 }
 
+// latestSessionDirSQL 给每个工作流取「最近一条带目录的会话」的（主机，目录）：项目成员解析与项目建议都靠它。
+// 它要读 updated_at；那一列排在 summary / response_text 这些大文本列之后，没有覆盖索引就得逐行翻溢出页，
+// 所以分组与回查两处都走 idx_fs_wf_proj（workflow_id, updated_at, project_directory, host_name），见 projects_index_test.go。
+const latestSessionDirSQL = `
+		SELECT fs.workflow_id AS workflow_id, fs.host_name AS host_name, fs.project_directory AS project_directory
+		FROM feedback_sessions fs
+		JOIN (SELECT workflow_id, MAX(updated_at) AS mu FROM feedback_sessions WHERE project_directory <> '' AND workflow_id <> '' GROUP BY workflow_id) m
+		  ON m.workflow_id = fs.workflow_id AND m.mu = fs.updated_at
+		WHERE fs.project_directory <> ''`
+
 // ProjectWorkflowIDs 列出项目里所有工作流（最近一次汇报会话的目录落在项目目录里的），按编号排序。
 func (s *Store) ProjectWorkflowIDs(ctx context.Context, projectID uint) ([]string, error) {
 	dirs, err := s.ListProjectDirs(ctx, projectID)
@@ -359,13 +369,7 @@ func (s *Store) ProjectWorkflowIDs(ctx context.Context, projectID uint) ([]strin
 		HostName         string
 		ProjectDirectory string
 	}
-	// 每个工作流只看最近一条有目录的会话。
-	err = s.db.WithContext(ctx).Raw(`
-		SELECT fs.workflow_id AS workflow_id, fs.host_name AS host_name, fs.project_directory AS project_directory
-		FROM feedback_sessions fs
-		JOIN (SELECT workflow_id, MAX(updated_at) AS mu FROM feedback_sessions WHERE project_directory <> '' AND workflow_id <> '' GROUP BY workflow_id) m
-		  ON m.workflow_id = fs.workflow_id AND m.mu = fs.updated_at
-		WHERE fs.project_directory <> ''`).Scan(&rows).Error
+	err = s.db.WithContext(ctx).Raw(latestSessionDirSQL).Scan(&rows).Error
 	if err != nil {
 		return nil, err
 	}
@@ -410,12 +414,7 @@ func (s *Store) ProjectSuggestions(ctx context.Context) ([]ProjectSuggestion, er
 		HostName         string
 		ProjectDirectory string
 	}
-	err := s.db.WithContext(ctx).Raw(`
-		SELECT fs.workflow_id AS workflow_id, fs.host_name AS host_name, fs.project_directory AS project_directory
-		FROM feedback_sessions fs
-		JOIN (SELECT workflow_id, MAX(updated_at) AS mu FROM feedback_sessions WHERE project_directory <> '' AND workflow_id <> '' GROUP BY workflow_id) m
-		  ON m.workflow_id = fs.workflow_id AND m.mu = fs.updated_at
-		WHERE fs.project_directory <> ''`).Scan(&rows).Error
+	err := s.db.WithContext(ctx).Raw(latestSessionDirSQL).Scan(&rows).Error
 	if err != nil {
 		return nil, err
 	}

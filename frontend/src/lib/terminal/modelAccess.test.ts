@@ -40,6 +40,7 @@ const token = (over: Partial<AccessToken> = {}): AccessToken => ({
   name: 't',
   active: true,
   capability: false,
+  oauth: false,
   wildcard: false,
   files: false,
   hosts: [],
@@ -127,6 +128,19 @@ describe('矩阵的行', () => {
     assert.equal(rows[0].expired, true)
     assert.equal(rows[1].expired, false)
     assert.equal(rows[2].expired, false)
+  })
+
+  it('OAuth 授权创建的凭据也是行，并带着 oauth 标记；普通令牌没有', () => {
+    const oauth = { grant_id: 7, client_name: 'ChatGPT', scopes: ['exec'], granted_at: '2026-10-02T00:00:00Z', refresh_expires_at: null, absolute_expires_at: null }
+    const { rows } = accessTokens(
+      [
+        { id: 1, name: 'ChatGPT', is_active: true, permissions: { terminal: true }, terminal_hosts: ['RM-A'], oauth },
+        { id: 2, name: '手动令牌', is_active: true, permissions: { terminal: true }, terminal_hosts: ['RM-A'], oauth: null },
+        { id: 3, name: '旧后端', is_active: true, permissions: { terminal: true }, terminal_hosts: ['RM-A'] },
+      ],
+      now,
+    )
+    assert.deepEqual(rows.map(r => r.oauth), [true, false, false])
   })
 
   it('terminal_hosts 缺失或为 null 视为没有授权', () => {

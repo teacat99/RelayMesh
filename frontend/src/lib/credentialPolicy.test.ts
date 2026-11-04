@@ -4,6 +4,8 @@ import type { MCPCredential, MCPPermissions } from '../api/client'
 import {
   applyCapability,
   applyMode,
+  ARCHIVE_OPTIONS,
+  archiveScopeSummary,
   CAPABILITY_DEFAULT_DAYS,
   capabilityUrl,
   defaultCapabilityExpiry,
@@ -17,6 +19,7 @@ import {
   isoToLocalInput,
   LAUNCHER_OPTIONS,
   localInputToIso,
+  MAX_ARCHIVE_PROJECTS,
   modeCapLabel,
   modeOf,
   MAX_ALLOWED_PATHS,
@@ -34,6 +37,8 @@ import {
   terminalToolNames,
   tierLabel,
   tierOf,
+  toolSetChanged,
+  PERMISSION_RECONNECT_TEXT,
   validatePolicyForm
 } from './credentialPolicy'
 
@@ -607,5 +612,127 @@ describe('运行预设权限（#179）', () => {
     const cap = applyCapability(defaultPolicyForm(), true)
     const capWithLauncher = { ...cap, terminalHosts: ['host-a'], permissions: { ...cap.permissions, launcher: true } }
     assert.match(validatePolicyForm(capWithLauncher), /能力 URL.*运行预设/)
+  })
+})
+
+describe('权限变更后提醒客户端重连（#306）', () => {
+  it('权限位有增减才算工具变化：授予 / 撤销 / 切换兼容命名都算', () => {
+    const base = relayMeshPreset()
+    assert.equal(toolSetChanged(base, { ...base }), false)
+    assert.equal(toolSetChanged(base, { ...base, archive: true }), true)
+    assert.equal(toolSetChanged({ ...base, archive: true }, base), true)
+    assert.equal(toolSetChanged({ ...base, terminal: true }, { ...base, terminal: true, terminal_compat: true }), true)
+  })
+
+  it('缺省的位按「没有」处理：undefined 与 false 等价', () => {
+    const base = relayMeshPreset()
+    const stripped: Partial<MCPPermissions> = { ...base }
+    delete stripped.archive
+    assert.equal(toolSetChanged(stripped, { ...base, archive: false }), false)
+  })
+
+  it('任何一边没有权限对象就不提示（创建新令牌时没有「保存前」）', () => {
+    assert.equal(toolSetChanged(null, relayMeshPreset()), false)
+    assert.equal(toolSetChanged(relayMeshPreset(), undefined), false)
+    assert.equal(toolSetChanged(undefined, undefined), false)
+  })
+
+  it('提示语说明在哪里让客户端重连', () => {
+    assert.match(PERMISSION_RECONNECT_TEXT, /重新连接 MCP/)
+    assert.match(PERMISSION_RECONNECT_TEXT, /Cursor/)
+  })
+})
+
+describe('项目归档导出权限（#272）', () => {
+  const archiveOnly = (over: Partial<MCPPermissions> = {}): MCPPermissions => ({
+    ...relayMeshPreset(),
+    feedback: false,
+    sessions: false,
+    system_info: false,
+    skills: false,
+    configure: false,
+    execute: false,
+    archive: true,
+    ...over
+  })
+  const formWith = (perms: MCPPermissions, projects: number[] = [1]) => ({ ...defaultPolicyForm(), permissions: perms, archiveProjects: projects })
+
+  it('默认关闭：新令牌与两个档位预设都不含它；它在权限选项里单独成组', () => {
+    assert.equal(defaultPolicyForm().permissions.archive, false)
+    assert.deepEqual(defaultPolicyForm().archiveProjects, [])
+    assert.equal(relayMeshPreset().archive, false)
+    assert.equal(execMeshPreset().archive, false)
+    assert.deepEqual(ARCHIVE_OPTIONS.map(o => [o.key, o.tools]), [['archive', 'project_archive']])
+    assert.ok(!GOVERNANCE_OPTIONS.some(o => o.key === 'archive'), '它不是治理类工具权限')
+    assert.ok(!TERMINAL_OPTIONS.some(o => o.key === 'archive'), '它也不是终端工具权限')
+    assert.ok(!LAUNCHER_OPTIONS.some(o => o.key === 'archive'), '它也不是运行预设')
+  })
+
+  it('档位与服务端 TierForPermissions 一致：只带它是独立的「项目归档」档，别的工具在时仍按那些工具推导', () => {
+    assert.equal(tierOf(archiveOnly()), 'archive')
+    assert.equal(tierLabel('archive'), '项目归档')
+    assert.equal(tierOf({ ...relayMeshPreset(), archive: true }), 'relaymesh')
+    assert.equal(tierOf({ ...execMeshPreset(), archive: true }), 'execmesh')
+    assert.equal(tierOf({ ...relayMeshPreset(), terminal: true, archive: true }), 'hybrid')
+    assert.equal(tierOf({ ...archiveOnly(), archive: false }), 'none')
+  })
+
+  it('带它的权限是自定义模式；切换到预设档位会清掉它，选自定义时保留，能力 URL 会先把它收掉', () => {
+    assert.equal(modeOf(archiveOnly()), 'custom')
+    assert.equal(modeOf({ ...relayMeshPreset(), archive: true }), 'custom')
+    const f = formWith({ ...relayMeshPreset(), archive: true }, [3])
+    assert.equal(applyMode(f, 'relaymesh').permissions.archive, false)
+    assert.equal(applyMode(f, 'execmesh').permissions.archive, false)
+    assert.equal(applyMode(f, 'custom').permissions.archive, true)
+    assert.equal(applyCapability(f, true).permissions.archive, false)
+  })
+
+  it('读取已有凭据：旧凭据没有这些字段时为关闭 / 空名单；带上则原样还原，往返等价', () => {
+    const old = formFromCredential(credential())
+    assert.equal(old.permissions.archive, false)
+    assert.deepEqual(old.archiveProjects, [])
+    const c = credential({ permissions: archiveOnly(), archive_projects: [2, 5] })
+    const f = formFromCredential(c)
+    assert.equal(f.permissions.archive, true)
+    assert.deepEqual(f.archiveProjects, [2, 5])
+    const payload = payloadFromForm(f)
+    assert.equal(payload.permissions?.archive, true)
+    assert.deepEqual(payload.archive_projects, [2, 5])
+    // 读出来的名单是副本：改表单不会回写到凭据对象上。
+    f.archiveProjects.push(9)
+    assert.deepEqual(c.archive_projects, [2, 5])
+  })
+
+  it('载荷：关闭该权限时一律发送空名单（清掉残留）；不会带出终端配置', () => {
+    const off = payloadFromForm({ ...defaultPolicyForm(), archiveProjects: [4, 7] })
+    assert.deepEqual(off.archive_projects, [])
+    const on = payloadFromForm(formWith(archiveOnly(), [4, 7]))
+    assert.deepEqual(on.archive_projects, [4, 7])
+    assert.deepEqual(on.terminal_hosts, [])
+    assert.equal(on.terminal_mode_cap, '')
+    assert.deepEqual(on.terminal_limits, {})
+  })
+
+  it('校验：必须至少选一个项目、不能超过上限；能力 URL 凭据不能带它；只带它不需要治理类工具', () => {
+    assert.equal(validatePolicyForm(formWith(archiveOnly(), [1])), '')
+    assert.match(validatePolicyForm(formWith(archiveOnly(), [])), /项目归档导出.*至少选择一个/)
+    const many = Array.from({ length: MAX_ARCHIVE_PROJECTS + 1 }, (_, i) => i + 1)
+    assert.match(validatePolicyForm(formWith(archiveOnly(), many)), new RegExp(`最多 ${MAX_ARCHIVE_PROJECTS} 个`))
+    assert.equal(validatePolicyForm(formWith(archiveOnly(), many.slice(0, MAX_ARCHIVE_PROJECTS))), '')
+    const cap = applyCapability(defaultPolicyForm(), true)
+    const capWithArchive = { ...cap, terminalHosts: ['host-a'], archiveProjects: [1], permissions: { ...cap.permissions, archive: true } }
+    assert.match(validatePolicyForm(capWithArchive), /能力 URL.*项目归档导出/)
+    // 没有开启该权限时，残留的名单不影响校验。
+    assert.equal(validatePolicyForm({ ...defaultPolicyForm(), archiveProjects: [] }), '')
+  })
+
+  it('归档范围摘要：没有该权限为空；名单为空要提醒；项目不多时写出名字', () => {
+    const nameOf = (id: number) => ({ 1: '主站', 2: '后台', 3: '文档', 4: '实验' } as Record<number, string>)[id] ?? `项目#${id}`
+    assert.equal(archiveScopeSummary(credential(), nameOf), '')
+    assert.equal(archiveScopeSummary(credential({ permissions: archiveOnly() }), nameOf), '归档导出：未选择项目')
+    assert.equal(archiveScopeSummary(credential({ permissions: archiveOnly(), archive_projects: [1] }), nameOf), '归档导出：1 个项目（主站）')
+    assert.equal(archiveScopeSummary(credential({ permissions: archiveOnly(), archive_projects: [1, 2, 9] }), nameOf), '归档导出：3 个项目（主站、后台、项目#9）')
+    assert.equal(archiveScopeSummary(credential({ permissions: archiveOnly(), archive_projects: [1, 2, 3, 4] }), nameOf), '归档导出：4 个项目')
+    assert.equal(archiveScopeSummary(credential({ permissions: archiveOnly(), archive_projects: [1] })), '归档导出：1 个项目')
   })
 })

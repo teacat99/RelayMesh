@@ -1,10 +1,14 @@
 <script setup lang="ts">
 // 项目设置：名称与说明、权限档位（先审计、后强制）、归入的目录、归档。
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import { Trash2 } from 'lucide-vue-next'
 import { toast } from 'vue-sonner'
 import { projectErrorMessage, projectsApi, type ACLMode } from '../../api/projects'
 import { ACL_MODES, ENFORCE_WARNING, aclModeHint, aclModeLabel } from '../../lib/projects'
+import { archiveProgressText } from '../../lib/projectArchive'
+import { ARCHIVE_CONTENT_TEXT, ARCHIVE_EXPORT_ANCHOR, wantsArchiveExport } from '../../lib/exportEntry'
+import { useArchiveExport } from '../../composables/useArchiveExport'
 import { useProjectStore } from '../../stores/projects'
 import PageState from '../shell/PageState.vue'
 
@@ -14,6 +18,15 @@ const store = useProjectStore()
 
 const project = computed(() => store.detail?.project)
 const dirs = computed(() => store.detail?.dirs ?? [])
+
+// 设置页「备份与导出」的入口卡（#306）带着 #project-archive-export 过来：内容出来之后滚到「导出归档」区块。
+const route = useRoute()
+function scrollToExport() {
+  if (!wantsArchiveExport(route.hash)) return
+  void nextTick(() => document.getElementById(ARCHIVE_EXPORT_ANCHOR)?.scrollIntoView({ block: 'start', behavior: 'smooth' }))
+}
+onMounted(scrollToExport)
+watch([() => route.hash, project], scrollToExport, { flush: 'post' })
 
 const name = ref('')
 const description = ref('')
@@ -89,6 +102,12 @@ async function removeDir(id: number) {
   } catch (e) {
     toast.error(projectErrorMessage(e, '移出失败'))
   }
+}
+
+// 导出归档（#270）：服务端边打包边发送，页面只报「已收到多少」；离开页面时取消请求（流程与设置页「备份与导出」共用，见 useArchiveExport）。
+const { exporting, exportedBytes, run: runExport } = useArchiveExport()
+function exportArchive() {
+  void runExport(props.projectId)
 }
 
 async function archive() {
@@ -196,6 +215,25 @@ async function archive() {
           归入
         </button>
       </div>
+    </section>
+
+    <section :id="ARCHIVE_EXPORT_ANCHOR" class="scroll-mt-16 space-y-2 border-t border-border/60 pt-4" data-testid="project-archive-export">
+      <h3 class="text-[13px] font-semibold">导出归档（备份整个项目，含各分支会话）</h3>
+      <p class="text-[12px] text-muted-foreground">
+        把这个项目的内容打成一个压缩包，可以脱离 RelayMesh 单独保存与核对（清单里有每个文件的校验和）：{{ ARCHIVE_CONTENT_TEXT }}
+      </p>
+      <div class="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          :disabled="exporting"
+          class="h-8 cursor-pointer rounded-md border border-input px-3 text-[12px] hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
+          data-testid="project-export-archive"
+          @click="exportArchive"
+        >
+          {{ exporting ? `导出中，已收到 ${archiveProgressText(exportedBytes)}…` : '导出归档' }}
+        </button>
+      </div>
+      <p class="text-[11px] text-muted-foreground">这里导出的是整份；只要某个群新增的消息（按群续导），用接口参数 after_seq 与 group，格式与用法见文档「项目归档」。</p>
     </section>
 
     <section class="space-y-2 border-t border-border/60 pt-4">

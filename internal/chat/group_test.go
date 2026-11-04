@@ -197,6 +197,73 @@ func TestReadForAgent_VisibilityAndPeek(t *testing.T) {
 	}
 }
 
+// #269 端到端：A 没读完就回了一条——A 默认的 chat read 仍先读到 B 之前发的话，已读回执里 B 那条对 A 也还是「未读」；
+// A 读过之后再发，游标照旧跟到自己这一条。
+func TestReadForAgent_AfterSendStillReturnsUnreadPeerMessage(t *testing.T) {
+	svc, _, gid := newGroup(t, "wf-a", "wf-b")
+	ctx := context.Background()
+	if _, _, err := svc.PostAgent(ctx, gid, "wf-b", "B 先说的话", nil, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.PostAgent(ctx, gid, "wf-a", "A 没读就回了", nil, "", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	pg, err := svc.ListGroup(ctx, gid, ListParams{Limit: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checked := false
+	for _, m := range pg.Items {
+		if m.Text != "B 先说的话" {
+			continue
+		}
+		checked = true
+		if m.Reads == nil {
+			t.Fatal("B 的话应带已读回执")
+		}
+		inUnread, inReaders := false, false
+		for _, n := range m.Reads.Unread {
+			inUnread = inUnread || n == "wf-a"
+		}
+		for _, n := range m.Reads.Readers {
+			inReaders = inReaders || n == "wf-a"
+		}
+		if !inUnread || inReaders {
+			t.Fatalf("A 还没读 B 的话，已读回执里应显示 A 未读（而不是已读）: %+v", m.Reads)
+		}
+	}
+	if !checked {
+		t.Fatal("群里应能看到 B 的话")
+	}
+
+	rd, err := svc.ReadForAgent(ctx, gid, "wf-a", 0, 50, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var texts []string
+	for _, m := range rd.Items {
+		if m.Kind == KindText {
+			texts = append(texts, m.Text)
+		}
+	}
+	if len(texts) != 2 || texts[0] != "B 先说的话" || texts[1] != "A 没读就回了" {
+		t.Fatalf("A 默认的 chat read 应先读到 B 的话（再是自己的）: %v", texts)
+	}
+
+	// 读过之后再发：游标跟到自己这一条，下一次读不到任何旧消息。
+	if _, _, err := svc.PostAgent(ctx, gid, "wf-a", "读完再回", nil, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	rd, err = svc.ReadForAgent(ctx, gid, "wf-a", 0, 50, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rd.Items) != 0 {
+		t.Fatalf("读过之后再发，不该再读到旧消息: %d 条", len(rd.Items))
+	}
+}
+
 func TestGroupSummaries_UnreadAndMention(t *testing.T) {
 	svc, _, gid := newGroup(t, "wf-a")
 	ctx := context.Background()
@@ -347,4 +414,90 @@ func TestListGroup_BoardLineExpandsMemberNames(t *testing.T) {
 	if unread, mentioned, err := st.GroupUnread(ctx, gid, model.ConversationReaderWorkflow, "wf-b", time.Time{}); err != nil || unread != 0 || mentioned != 0 {
 		t.Errorf("系统行不算未读: %d %d %v", unread, mentioned, err)
 	}
+}
+
+// 项目页「群聊」页签（#291）：只列有成员属于这个项目的群，每个群带本项目成员数；口径（顺序 / 未读 / 摘要）与 GroupSummaries 一致。
+func TestProjectGroupSummaries_FiltersByProjectMembers(t *testing.T) {
+	svc, st := newService(t)
+	ctx := context.Background()
+	g1, err := st.CreateGroup(ctx, store.CreateGroupInput{Title: "联调群", Members: []string{"wf-a", "wf-b"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g2, err := st.CreateGroup(ctx, store.CreateGroupInput{Title: "别的项目的群", Members: []string{"wf-c"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.PostAgent(ctx, g1.ID, "wf-a", "点你", []string{"human"}, "", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	only := func(ws ...string) []GroupSummary {
+		t.Helper()
+		out, err := svc.ProjectGroupSummaries(ctx, ws, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	// 项目有 wf-a、wf-b：只有联调群，本项目成员数 2；摘要与全局列表同一口径（未读 / 点名 / 预览）
+	got := only("wf-a", "wf-b")
+	if len(got) != 1 || got[0].ID != g1.ID || got[0].ProjectMembers != 2 || got[0].OtherMembers != 0 {
+		t.Fatalf("应只有联调群、本项目成员 2、没有别处来的成员（「你」不算别处）: %+v", got)
+	}
+	all, err := svc.GroupSummaries(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range all {
+		if a.ID == g1.ID && (got[0].Unread != a.Unread || got[0].Mentioned != a.Mentioned || got[0].Preview != a.Preview || got[0].MemberCount != a.MemberCount) {
+			t.Fatalf("过滤后的摘要应与全局列表一致: %+v vs %+v", got[0], a)
+		}
+		if a.ProjectMembers != 0 || a.OtherMembers != 0 {
+			t.Fatalf("全局列表不带 project_members / other_members: %+v", a)
+		}
+	}
+	if got[0].Unread != 1 || got[0].Mentioned != 1 || got[0].Preview != "点你" {
+		t.Fatalf("未读 / 点名 / 预览不对: %+v", got[0])
+	}
+
+	// 跨项目的群出现在每个相关项目里；顺序与全局列表一致（最近有动静的在前）
+	both := only("wf-a", "wf-c")
+	if len(both) != 2 || both[0].ID != all[0].ID || both[1].ID != all[1].ID {
+		t.Fatalf("两个群都该出现、顺序同全局列表: %+v", both)
+	}
+	if both[0].ProjectMembers != 1 || both[1].ProjectMembers != 1 {
+		t.Fatalf("每个群里各有 1 个本项目成员: %+v", both)
+	}
+	// 联调群里 wf-b 不在这个项目里 → 别处来的 1 位；别的项目的群里只有 wf-c，没有别处来的
+	for _, b := range both {
+		want := 0
+		if b.ID == g1.ID {
+			want = 1
+		}
+		if b.OtherMembers != want {
+			t.Fatalf("群 %s 别处来的成员应是 %d: %+v", b.Title, want, b)
+		}
+	}
+
+	// 没有成员 / 没有交集：空列表（不是 nil：JSON 里是 []）
+	if none := only(); none == nil || len(none) != 0 {
+		t.Fatalf("没有成员应是空列表: %#v", none)
+	}
+	if none := only("nobody"); none == nil || len(none) != 0 {
+		t.Fatalf("没有交集应是空列表: %#v", none)
+	}
+
+	// 成员退群后不再算：wf-a 退出联调群，只剩 wf-b 属于项目
+	if err := st.RemoveGroupMember(ctx, g1.ID, "wf-a"); err != nil {
+		t.Fatal(err)
+	}
+	if left := only("wf-a"); len(left) != 0 {
+		t.Fatalf("已退群的成员不该让群出现: %+v", left)
+	}
+	if one := only("wf-a", "wf-b"); len(one) != 1 || one[0].ProjectMembers != 1 || one[0].OtherMembers != 0 {
+		t.Fatalf("退群之后本项目成员数应是 1、没有别处来的: %+v", one)
+	}
+	_ = g2
 }

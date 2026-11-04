@@ -17,6 +17,8 @@ const props = defineProps<{
   viewer?: string
   /** 这张板被多个工作流共用。 */
   sharedBoard?: boolean
+  /** 只读：行上不画快捷操作按钮（项目页「任务」页签，#291）。 */
+  readonly?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -78,6 +80,7 @@ const rowFx = computed(() => (animated.value ? 'work-row' : 'work-off'))
           :known="known"
           :viewer="viewer"
           :shared-board="sharedBoard"
+          :readonly="readonly"
           @open="id => emit('open', id)"
           @action="(item, to) => emit('action', item, to)"
           @toggle="row => emit('toggle', row)"

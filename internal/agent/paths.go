@@ -6,14 +6,35 @@ import (
 	"runtime"
 )
 
+const (
+	// OpenWrtReleaseFile 是 OpenWrt 系固件（QWRT、ImmortalWrt、iStoreOS 等）都带的版本文件，用它识别这类系统。
+	OpenWrtReleaseFile = "/etc/openwrt_release"
+	// OpenWrtDataDir 是 OpenWrt 上 root 的默认数据目录：它在 overlay（闪存）上，重启不丢。
+	OpenWrtDataDir = "/etc/relaymesh-agent"
+)
+
+// openWrtRelease 是实际检查的版本文件路径；测试里替换成临时文件。
+var openWrtRelease = OpenWrtReleaseFile
+
+// onOpenWrt 报告这是不是 OpenWrt 系固件。
+func onOpenWrt() bool {
+	_, err := os.Stat(openWrtRelease)
+	return err == nil
+}
+
 // DefaultDataDir 返回身份文件等持久数据的默认目录（按是否以管理员权限运行区分）。
 //
 //	Linux  root : /var/lib/relaymesh-agent          普通用户: $XDG_STATE_HOME 或 ~/.local/state 下的 relaymesh-agent
+//	OpenWrt root: /etc/relaymesh-agent              （OpenWrt 的 /var 指向 /tmp，是内存盘，放在那里重启就会丢掉身份）
 //	macOS  root : /Library/Application Support/RelayMesh Agent   普通用户: ~/Library/Application Support/RelayMesh Agent
 //	Windows 管理员: %ProgramData%\RelayMesh\Agent    普通用户: %LocalAppData%\RelayMesh\Agent
 func DefaultDataDir() string {
-	elevated := IsElevated()
-	switch runtime.GOOS {
+	return defaultDataDir(runtime.GOOS, IsElevated(), onOpenWrt())
+}
+
+// defaultDataDir 是 DefaultDataDir 的纯函数形式：系统、权限与是否 OpenWrt 都由参数给出，便于测试。
+func defaultDataDir(goos string, elevated, openWrt bool) string {
+	switch goos {
 	case "windows":
 		if elevated {
 			return filepath.Join(envOr("ProgramData", `C:\ProgramData`), "RelayMesh", "Agent")
@@ -26,6 +47,9 @@ func DefaultDataDir() string {
 		return filepath.Join(homeDir(), "Library", "Application Support", "RelayMesh Agent")
 	default:
 		if elevated {
+			if openWrt {
+				return OpenWrtDataDir
+			}
 			return "/var/lib/relaymesh-agent"
 		}
 		return filepath.Join(envOr("XDG_STATE_HOME", filepath.Join(homeDir(), ".local", "state")), "relaymesh-agent")

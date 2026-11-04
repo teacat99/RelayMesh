@@ -367,10 +367,15 @@ func (h *Hub) requestWebUpgrade(ctx context.Context, code, actor, ip string, con
 	if latest == "" {
 		return nil, newWebUpgradeError(http.StatusConflict, webUpgradeNoTarget, "服务端没有记录自带 Agent 的版本（缺少 VERSION 文件），无法判断该升到哪个版本")
 	}
-	if verdict := judgeUpgrade(from, a.meta.Rev, latest, h.dist.Rev()); !verdict.Available {
+	if verdict := judgeUpgrade(h.revs, agentGOOS(a.meta), from, a.meta.Rev, latest, h.dist.Rev()); !verdict.Available {
 		msg := "这台主机的 Agent 已经是服务端自带的版本（或更新）"
-		if verdict.SameCode {
+		switch {
+		case verdict.SameCode:
 			msg = "这台主机的 Agent 与服务端自带的 Agent 代码完全一致（版本号不同只是构建号不同），不需要升级"
+		case verdict.ConfirmedByLevel:
+			// 一键升级只在「确实该升」时提供；确认过无需升级的差异不提供，但管理员仍可手动升级（升级窗口里的命令不看这个判断）。
+			msg = "这台主机的 Agent 与服务端自带的代码有差异，但「升级级别」表已确认这些差异对这台主机无需升级" +
+				notesSummary("，涉及：", verdict.Notes, 3) + "。确实想升级时，请打开升级窗口、用里面的命令在主机上手动升级"
 		}
 		return nil, newWebUpgradeError(http.StatusConflict, webUpgradeUpToDate, msg)
 	}

@@ -8,7 +8,7 @@
 //   默认槽 = 正文；status = 头部里的状态标签；menu = 「⋯」菜单；footer = 脚注。
 // 根节点是一个 <article>，调用方传的 data-testid / data-* 会落在它上面。
 import { computed } from 'vue'
-import { CARD_CHIP_CLASS, CARD_HUE_TONE_CLASS, CARD_SENDERS, CARD_TONE_CLASS, CARD_TYPES, type CardType } from '../../../lib/messageCard'
+import { CARD_CHIP_CLASS, CARD_HUE_TONE_CLASS, CARD_SENDERS, CARD_TONE_CLASS, CARD_TYPES, type CardTone, type CardType } from '../../../lib/messageCard'
 
 const props = defineProps<{
   type: CardType
@@ -29,6 +29,16 @@ const props = defineProps<{
   hue?: number | null
   /** 不画类型标签：群里的话没有「汇报 / 回复」之分。 */
   hideType?: boolean
+  /**
+   * 色调覆盖：不取类型的默认色调（#275：待确认的重点通知用琥珀——约定里「需留意」的颜色——区别于普通进度的天蓝）。
+   * 群成员色（hue）优先于它。
+   */
+  tone?: CardTone
+  /**
+   * 强调卡（#275 重点通知）：底色略深、色条加宽、一圈描边与阴影，在满屏进度里一眼能找到。
+   * 只改外观，不改元素与顺序；仅智能体一侧的卡生效（您的话本来就靠右、窄一档，不需要强调）。
+   */
+  emphasized?: boolean
 }>()
 
 const meta = computed(() => CARD_TYPES[props.type])
@@ -37,7 +47,7 @@ const sender = computed(() => {
   return { avatar: props.senderAvatar || base.avatar, label: props.senderName || base.label }
 })
 const hued = computed(() => typeof props.hue === 'number' && Number.isFinite(props.hue))
-const toneClass = computed(() => (hued.value ? CARD_HUE_TONE_CLASS : CARD_TONE_CLASS[meta.value.tone]))
+const toneClass = computed(() => (hued.value ? CARD_HUE_TONE_CLASS : CARD_TONE_CLASS[props.tone ?? meta.value.tone]))
 const hueStyle = computed(() => (hued.value ? { '--card-hue': String(props.hue) } : undefined))
 const nameClass = computed(() =>
   props.senderName ? 'min-w-0 max-w-[8.5rem] truncate font-semibold text-foreground' : 'hidden shrink-0 font-semibold text-foreground sm:inline',
@@ -48,7 +58,12 @@ const nameClass = computed(() =>
 // 类名必须是字面量（Tailwind 才扫得到）；--color-card 是 bg-card 背后的变量，暗色主题自动跟着换。
 const USER_CLASS = 'ml-6 bg-[color:color-mix(in_srgb,var(--card-tone)_5%,var(--color-card))] sm:ml-16 border-r-[3px] border-r-[color:var(--card-tone)]'
 const AGENT_CLASS = 'bg-card border-l-[3px] border-l-[color:var(--card-tone)]'
-const alignClass = computed(() => (meta.value.sender === 'user' ? USER_CLASS : AGENT_CLASS))
+// 强调卡（#275）：整串替换 AGENT_CLASS 而不是叠加——bg-card 与带色的底色同时出现时，谁生效取决于样式表里的先后，不可控
+const EMPHASIZED_CLASS = 'bg-[color:color-mix(in_srgb,var(--card-tone)_8%,var(--color-card))] border-l-[5px] border-l-[color:var(--card-tone)] shadow-md ring-2 ring-[color:color-mix(in_srgb,var(--card-tone)_45%,transparent)]'
+const alignClass = computed(() => {
+  if (meta.value.sender === 'user') return USER_CLASS
+  return props.emphasized ? EMPHASIZED_CLASS : AGENT_CLASS
+})
 </script>
 
 <template>
@@ -58,6 +73,7 @@ const alignClass = computed(() => (meta.value.sender === 'user' ? USER_CLASS : A
     :style="hueStyle"
     :data-card-type="type"
     :data-card-sender="meta.sender"
+    :data-card-emphasized="emphasized && meta.sender !== 'user' ? 'true' : undefined"
   >
     <header class="flex min-h-8 items-center gap-2 px-3 pt-[5px] text-xs text-muted-foreground" data-testid="card-head">
       <!-- 头像：16px 色点 + 一个字，不用图片，亮 / 暗主题下都清晰；手机上名称让位给标题，只留头像 -->

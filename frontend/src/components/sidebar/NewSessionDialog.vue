@@ -398,7 +398,7 @@ const labelClass = 'text-[11px] font-bold text-muted-foreground uppercase tracki
                   spellcheck="false"
                   list="new-session-host-list"
                   :class="fieldClass"
-                  placeholder="留空则用默认主机标签"
+                  placeholder="留空则按凭据绑定的主机自动算"
                   data-testid="new-session-host"
                   :aria-invalid="!!errors.hostName"
                   :disabled="busy"
@@ -411,7 +411,7 @@ const labelClass = 'text-[11px] font-bold text-muted-foreground uppercase tracki
                   {{ errors.hostName }}
                 </p>
                 <p v-else class="text-[10px] text-muted-foreground leading-normal">
-                  会话归属的主机标签，侧栏按它分组；智能体接入后以它自己凭据绑定的主机为准。
+                  会话归属的主机标签，侧栏按它分组。填了就固定：智能体用哪个凭据汇报都不会再改它（之后可在会话右键菜单的「编辑主机」里改或清除）；不填则按凭据绑定的主机、全局设置等自动算，智能体第一次汇报时会被纠正成它实际所在的主机。
                 </p>
               </div>
             </div>

@@ -28,6 +28,13 @@ type interactiveFeedbackArgs struct {
 	// Wait 只有显式 false 才有意义：异步对话生效时发布不阻塞的进度通知；其余情况（缺省、true、
 	// 异步没生效）都按普通汇报阻塞等待。用原始 JSON 接收，只认明确的 false 写法，宁可多等也不误放行。
 	Wait json.RawMessage `json:"wait,omitempty"`
+	// Level 是进度通知的强调级别（#275）：只认 "key"（重点）与 "normal"（普通，等于没传），且只对 wait:false 发布的通知有意义。
+	// 同样用原始 JSON 接收并宽松解析：写错了不报错，按普通处理并在回执里说明——宁可少强调，也不因为一次手滑拒掉整条汇报。
+	Level json.RawMessage `json:"level,omitempty"`
+
+	// keyLevel 是 handleInteractiveFeedback 解析 Level 之后的结果（不来自 JSON）：要把这条通知发布成「重点」。
+	// chat(action:"send") 等其它走 createNotice 的入口不设它，也就永远是普通通知。
+	keyLevel bool
 }
 
 type continueFeedbackArgs struct {
@@ -95,6 +102,14 @@ func (s *Server) handleInteractiveFeedback(ctx context.Context, raw json.RawMess
 	anchorHash, anchorSubject, anchorOK := ParseAnchor(args.Commit)
 	anchorWarn := strings.TrimSpace(args.Commit) != "" && !anchorOK
 
+	// level（#275）：重点级只对 wait:false 发布的通知有意义；写错的值按普通处理并在回执头说明。
+	wantKey, levelUnknown := parseNoticeLevel(args.Level)
+	args.keyLevel = wantKey
+	levelNote := ""
+	if levelUnknown != "" {
+		levelNote = levelUnknownNote(levelUnknown)
+	}
+
 	// wait:false（异步对话）：生效就发布不阻塞的通知并立即返回；不生效就照常阻塞，并在回执头说明为什么没放行。
 	waitNote := ""
 	if explicitFalse(args.Wait) {
@@ -103,10 +118,14 @@ func (s *Server) handleInteractiveFeedback(ctx context.Context, raw json.RawMess
 		} else {
 			info, mErr := s.store.WorkflowModeInfo(ctx, wf, time.Now())
 			if mErr == nil && info.State.Effective {
-				return s.publishNotice(ctx, args, anchorHash, anchorSubject, anchorOK, anchorWarn)
+				return s.publishNotice(ctx, args, anchorHash, anchorSubject, anchorOK, anchorWarn, levelNote)
 			}
 			waitNote = waitIgnoredNote(info.State)
 		}
+	}
+	// 走到这里就是普通的阻塞汇报：想发重点通知的，说明这次没有生效（没有等同于「发了一条重点」的误会）。
+	if wantKey {
+		levelNote = keyLevelIgnoredNote()
 	}
 
 	timeoutSec := s.cfg.FeedbackTimeoutSeconds
@@ -139,8 +158,8 @@ func (s *Server) handleInteractiveFeedback(ctx context.Context, raw json.RawMess
 	}
 
 	// 回执里的 anchor_saved / anchor_warning 行（没有传 commit 时为空，回执与以前逐字节一致）；
-	// wait_ignored 行只在 wait:false 没放行时才有。
-	anchorNote := joinHeaderNotes(s.anchorNoteFor(ctx, session, anchorHash, anchorSubject, anchorOK, anchorWarn), waitNote)
+	// wait_ignored 行只在 wait:false 没放行时才有；level_ignored 行只在传了 level 但这次不是通知时才有。
+	anchorNote := joinHeaderNotes(s.anchorNoteFor(ctx, session, anchorHash, anchorSubject, anchorOK, anchorWarn), waitNote, levelNote)
 
 	s.applyReportedPhase(ctx, session.WorkflowID, args.Phase)
 
@@ -268,7 +287,8 @@ func (s *Server) handleContinueFeedbackSession(ctx context.Context, raw json.Raw
 	}
 
 	s.notifySessionUpdate(session.ID)
-	return s.waitForFeedback(ctx, session.ID, waitSec)
+	// 挂起前已经记了一次空等（次数 +1、时长累加）：被排空提前叫醒时要把这次记账退掉（#307）
+	return s.holdFeedback(ctx, session.ID, waitSec, waitSec)
 }
 
 func (s *Server) handleGetSystemInfo(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -287,14 +307,34 @@ func (s *Server) handleGetSystemInfo(ctx context.Context, raw json.RawMessage) (
 }
 
 func (s *Server) waitForFeedback(ctx context.Context, sessionID string, timeoutSec int) (any, error) {
+	return s.holdFeedback(ctx, sessionID, timeoutSec, 0)
+}
+
+// holdFeedback 是反馈长轮询（挂起等待用户回复）的实体。refundOnDrainSec > 0 表示这次挂起是 continue_feedback_session 发起的
+// （它在挂起前已经记了一次空等）：被排空叫醒时按这个时长把那次记账退掉，见 drain.go 的 drainOutcome。
+func (s *Server) holdFeedback(ctx context.Context, sessionID string, timeoutSec int, refundOnDrainSec int) (any, error) {
 	// 服务端挂起等待时长由业务层（WaitCountdownMinutes / TimeoutSeconds）动态配置严格驱动
 	effectiveWaitSec := timeoutSec
 	if effectiveWaitSec <= 0 {
 		effectiveWaitSec = 120
 	}
 
+	// Hub 已经在排空（正在退出）：不挂了，直接给重启回执（#307）。
+	if s.Draining() {
+		res, delivered, err := s.drainOutcome(ctx, sessionID, refundOnDrainSec)
+		if err != nil {
+			return nil, err
+		}
+		if !delivered {
+			s.RecordKeepaliveResponse(sessionID)
+		}
+		s.notifySessionUpdate(sessionID)
+		return res, nil
+	}
+
 	// Register waiter channel
 	waitCh := s.registerSessionWaiter(sessionID, effectiveWaitSec)
+	drainCh := s.drain.done()
 	// delivered：这次挂起以「把用户的回复（或取消）交给了智能体」收场。此时不能再记「空回执」时刻——
 	// 那是智能体没拿到回复就离开时才有的状态（空回执 / 客户端断开）。
 	delivered := false
@@ -321,6 +361,15 @@ func (s *Server) waitForFeedback(ctx context.Context, sessionID string, timeoutS
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
+
+		case <-drainCh:
+			// Hub 正在退出：叫醒这次挂起（#307）。用户的回复若刚好到了就交付回复，否则给一份重启回执。
+			res, wasDelivered, err := s.drainOutcome(ctx, sessionID, refundOnDrainSec)
+			if err != nil {
+				return nil, err
+			}
+			delivered = wasDelivered
+			return res, nil
 
 		case <-timer.C:
 			// 用户点了「+1 分钟」或正在输入：这次挂起还没到真正的期限，接着挂（#121）
@@ -588,6 +637,13 @@ func (s *Server) formatFeedbackResultWithCtx(ctx context.Context, sess *model.Fe
 	res := fmt.Sprintf("%s\n=== 用户反馈 ===\n%s", header, text)
 	// 用户写了【回复 …】/【恢复 …】的引用时，紧跟着说明引用的是哪一条（#106）。
 	if block := s.quotedRefsBlock(ctx, sess.WorkflowID, sess.ResponseText); block != "" {
+		res += "\n" + block
+	}
+	// 相关线索（#303 D）：这条回复上已经算好的、读它的这个智能体有权看到的线索；没算好的不带，也不等。
+	if block := s.hintsBlock(ctx, hintDelivery{
+		WorkflowID: sess.WorkflowID, HostName: sess.HostName, ProjectDirectory: sess.ProjectDirectory,
+		Hints: sess.ReplyHints, HintsAt: sess.ReplyHintsAt,
+	}); block != "" {
 		res += "\n" + block
 	}
 
@@ -963,11 +1019,8 @@ func (s *Server) groupSessionsByWorkflow(sessions []model.FeedbackSession, limit
 	}
 }
 
-type getSessionHistoryArgs struct {
-	WorkflowID string `json:"workflow_id"`
-	SessionID  string `json:"session_id"`
-}
-
+// handleGetSessionHistory 读一个工作流的历史（workflow_id），或只读其中一条会话的全文（只给 session_id）。
+// 工作流历史按「轮数 + 字符预算」从新往旧列，列不下的给游标翻页；详见 session_history.go（#303）。
 func (s *Server) handleGetSessionHistory(ctx context.Context, raw json.RawMessage) (any, error) {
 	var args getSessionHistoryArgs
 	if len(raw) > 0 {
@@ -981,65 +1034,93 @@ func (s *Server) handleGetSessionHistory(ctx context.Context, raw json.RawMessag
 		return nil, store.NewInvalidInputError("workflow_id or session_id is required. To read conversation history, provide the specific workflow_id (or session_id).")
 	}
 
-	var matchedSessions []model.FeedbackSession
-	if workflowID != "" {
-		sessions, err := s.store.GetSessionsByWorkflow(ctx, workflowID, 100)
-		if err != nil {
-			return nil, err
-		}
-		matchedSessions = sessions
-	} else if sessionID != "" {
+	// 只给 session_id：点名读这一条，默认给全文；给了 workflow_id 就按工作流读（与旧版一致，此时 session_id 不起作用）。
+	single := workflowID == ""
+	p := parseHistoryParams(args, single)
+	kindFilter, kindErr := parseHistoryKind(args.Kind) // 写错的 kind 一律报错；只读单条时它不起作用
+	if kindErr != nil {
+		return nil, kindErr
+	}
+	if !single {
+		p.Filter = kindFilter
+	}
+
+	var one *model.FeedbackSession
+	if single {
 		sess, err := s.store.GetFeedbackSession(ctx, sessionID)
 		if err != nil {
 			return nil, err
 		}
-		matchedSessions = []model.FeedbackSession{*sess}
-		if workflowID == "" {
-			workflowID = sess.WorkflowID
-		}
+		one = sess
+		workflowID = sess.WorkflowID
 	}
 
-	var matched []map[string]any
-	for _, sess := range matchedSessions {
-		item := map[string]any{
-			"session_id":        sess.ID,
-			"workflow_id":       sess.WorkflowID,
-			"title":             sess.Title,
-			"summary":           sess.Summary,
-			"status":            sess.Status,
-			"consumed_by_ai":    sess.ConsumedByAI,
-			"response_text":     sess.ResponseText,
-			"user_messages":     sess.UserMessages,
-			"created_at":        sess.CreatedAt,
-			"updated_at":        sess.UpdatedAt,
-			"host_name":         sess.HostName,
-			"project_directory": sess.ProjectDirectory,
+	// 用户追加有自己的预算（最多三分之一），剩下的才是汇报轮次的。
+	appended := s.appendedMessagesForHistory(ctx, workflowID, p.Appended, p.MaxChars/historyAppendedBudgetDiv)
+	budget := p.MaxChars - appended.Chars
+
+	var (
+		matched []map[string]any
+		rounds  int
+		notices int
+		page    *historyPage
+	)
+	if single {
+		item := sessionHistoryItem(one)
+		page = &historyPage{}
+		if historyRoundChars(one) > budget {
+			fitRoundItem(item, one, budget)
+			page.Truncated = 1
 		}
-		addAnchorFields(item, &sess)
-		addReplyTimeFields(item, &sess)
-		addKindField(item, &sess)
-		matched = append(matched, item)
+		matched = []map[string]any{item}
+		if one.Kind == model.FeedbackKindNotice {
+			notices = 1
+		} else {
+			rounds = 1
+		}
+	} else {
+		var err error
+		page, err = s.readWorkflowHistory(ctx, workflowID, p, budget)
+		if err != nil {
+			return nil, err
+		}
+		matched, rounds, notices = page.Items, page.Rounds, page.Notices
 	}
 
 	// rounds 只数真正的汇报轮次；异步模式下发布的进度通知（kind: notice）单独计数，没有通知时不出现。
-	notices := 0
-	for _, sess := range matchedSessions {
-		if sess.Kind == model.FeedbackKindNotice {
-			notices++
-		}
-	}
 	result := map[string]any{
 		"workflow_id": workflowID,
-		"rounds":      len(matched) - notices,
+		"rounds":      rounds,
 		"history":     matched,
 	}
 	if notices > 0 {
 		result["notices"] = notices
 	}
-	if appended := s.appendedMessagesForHistory(ctx, workflowID); len(appended) > 0 {
-		result["appended_messages"] = appended
+	if page.NextBefore != "" {
+		if p.Filter != store.SessionsNotices {
+			result["omitted_rounds"] = page.OmittedRounds
+		}
+		if p.Filter != store.SessionsRounds {
+			result["omitted_notices"] = page.OmittedNotices
+		}
+		result["next_before"] = page.NextBefore
+	}
+	if page.NoticesOmitted > 0 {
+		result["notices_omitted"] = page.NoticesOmitted
+	}
+	if note := historyNote(page, p); note != "" {
+		result["history_note"] = note
+	}
+	if len(appended.Items) > 0 {
+		result["appended_messages"] = appended.Items
 		result["appended_messages_note"] = "用户在你工作期间追加的消息（只读列表）。经 hook / 回执提示行 / inbox 读到的追加不会出现在 history 的轮次里，所以单独列在这里；" +
-			"state 为 queued 的是你还没读到的——请调用 workflow_context 的 inbox 读取并确认，不要只看这个列表。有图片时用 image_session_id 调 get_session_image 取图。"
+			"state 为 queued 的是你还没读到的——请调用 workflow_context 的 inbox 读取并确认，不要只看这个列表。有图片时用 image_session_id 调 get_session_image 取图。" +
+			"text_truncated 的或这里没列出的更早的追加，已读过的可以用 workflow_context(action: \"inbox_get\", id: <追加编号>) 打开全文（只读，不改状态），也可以用 search（kinds: [\"message\"]）按内容找。"
+	}
+	if appended.Omitted > 0 && len(appended.Items) > 0 {
+		result["appended_omitted"] = appended.Omitted
+		result["appended_omitted_note"] = fmt.Sprintf("还有 %d 条更早的追加没有列出（只列最近的 %d 条、且追加部分最多占字符预算的三分之一；调大 appended 可以多看，text_truncated: true 的是只给了开头一部分的长追加）。更早的、或被截断的已读追加，用 workflow_context(action: \"inbox_get\", id: <追加编号>) 打开全文，或用 search（kinds: [\"message\"]）按内容找；未读的追加不受影响，仍用 workflow_context 的 inbox 读取。",
+			appended.Omitted, len(appended.Items))
 	}
 	// 撤回记录（#199）：你读过或被提醒过的追加后来被撤回了，只留编号与时间（不含正文），免得上下文压缩之后又按它行动。
 	if workflowID != "" {
@@ -1048,46 +1129,16 @@ func (s *Server) handleGetSessionHistory(ctx context.Context, raw json.RawMessag
 			result["appended_retractions_note"] = "用户撤回了这些你读过或被提醒过的追加（只读列表，只有编号与时间，没有正文）：请忽略它们，不要再按它们行动。read 为 false 的表示你只被提醒过、没有读到全文。"
 		}
 	}
+	// 相关线索（#303 D）：工作流里最近一条用户消息上已经算好的线索。它不是历史的一部分，而是「接下来可能要看」的指向，
+	// 上下文被压缩之后重读历史时最有用；只在按工作流读历史时给（点名读单条会话时不给），没算好或没有权限看的就没有这个字段。
+	if !single && workflowID != "" {
+		if uh, err := s.store.LatestUserHints(ctx, workflowID); err == nil && uh != nil {
+			if block := s.hintsBlock(ctx, hintDelivery{WorkflowID: workflowID, Hints: uh.Hints, HintsAt: uh.HintsAt}); block != "" {
+				result["related_hints"] = block
+			}
+		}
+	}
 	return result, nil
-}
-
-// appendedMessagesForHistory 把工作流收件箱里的追加信息整理成历史查询的返回项（与 Web 会话页上的「您的追加信息」气泡一致）。
-// 只给图片张数与寻址编号，不带图片数据；列表本身只读，不改变任何一条的送达 / 确认状态。
-func (s *Server) appendedMessagesForHistory(ctx context.Context, workflowID string) []map[string]any {
-	if workflowID == "" {
-		return nil
-	}
-	items, err := s.store.ListInboxItems(ctx, workflowID)
-	if err != nil || len(items) == 0 {
-		return nil
-	}
-	out := make([]map[string]any, 0, len(items))
-	for _, q := range items {
-		m := map[string]any{
-			"id":         q.ID,
-			"state":      q.State,
-			"created_at": q.CreatedAt,
-			"text":       q.ResponseText,
-		}
-		if len(q.UserMessages) > 0 {
-			m["user_messages"] = []string(q.UserMessages)
-		}
-		if q.DeliveredAt != nil {
-			m["delivered_at"] = q.DeliveredAt
-		}
-		if q.AckedAt != nil {
-			m["acked_at"] = q.AckedAt
-		}
-		if q.DeliveredVia != "" {
-			m["delivered_via"] = q.DeliveredVia
-		}
-		if n := len(q.Images); n > 0 {
-			m["image_count"] = n
-			m["image_session_id"] = store.InboxSessionID(q.ID)
-		}
-		out = append(out, m)
-	}
-	return out
 }
 
 type getSessionImageArgs struct {

@@ -24,6 +24,8 @@ import { useWorkItemStore } from '../stores/workItems'
 import { useConfirmStore } from '../stores/confirms'
 import { sessionsApi } from '../api/client'
 import { settleDialogHistory } from '../composables/useDialogBackGesture'
+import { useImeFocusGuard } from '../composables/useImeFocusGuard'
+import { diag } from '../lib/pageDiag'
 import type { FeedbackSession, SessionImage } from '../api/types'
 import { toast } from 'vue-sonner'
 import { AlertTriangle, RefreshCw, WifiOff } from 'lucide-vue-next'
@@ -31,6 +33,7 @@ import { perfMark, perfMeasure } from '../utils/perf'
 import { appendedToast, retractedToast } from '../lib/inbox'
 import { isNotice, onlyRounds } from '../lib/asyncMode'
 import { isDeepLinkPending } from '../lib/notifyBus'
+import { setToastAnchor } from '../lib/toastAnchor'
 import {
   SIDEBAR_PREF_KEY,
   countVisibleWorkflows,
@@ -109,6 +112,9 @@ watch(sessionJumpRequest, req => {
   void nextTick(() => messageListRef.value?.scrollToSession(req.sessionId))
 })
 const inputDockRef = ref<InstanceType<typeof FeedbackInputDock> | null>(null)
+// 手机软键盘为「输入区之外的输入框」（确认卡里的文本框、搜索框……）弹起时，底部输入区让位、不跟着键盘上顶（#288；规则见 lib/imeGuard.ts）
+// 诊断开关 ime（#290，临时）：桌面默认关 = 退回 #288 之前（不挂守卫；守卫本来就只在触屏上动作）；触屏设备默认开（#296，Q180 = a），?rm_diag=off 可整体关掉；崩溃排查完再改回无条件挂载
+const { suspended: dockImeSuspended } = diag.on('ime') ? useImeFocusGuard() : { suspended: ref(false) }
 
 // 当前工作流的全部会话记录（含异步模式下的进度通知），按时间升序（最早在上、最新在下）
 const workflowTimeline = computed(() => {
@@ -404,7 +410,8 @@ function updateSidebarCssVar() {
   if (!isSidebarCollapsed.value && window.innerWidth >= 768) {
     w = window.innerWidth >= 1024 ? '20rem' : '16rem'
   }
-  document.documentElement.style.setProperty('--sidebar-current-width', w)
+  // 提示条按它避开左侧栏：写在提示条自己身上，不写到 <html>（整页重算样式，见 lib/toastAnchor.ts，#296）；值没变不会触发任何更新
+  setToastAnchor({ sidebarWidth: w })
 }
 
 function toggleSidebarCollapse() {
@@ -579,6 +586,7 @@ onUnmounted(() => {
         :sidebar-collapsed="isSidebarCollapsed"
         @open-mobile-sidebar="isMobileSidebarOpen = true"
         @expand-sidebar="toggleSidebarCollapse"
+        @open-workflow="openWorkflow"
       />
 
       <DocsPage
@@ -630,6 +638,7 @@ onUnmounted(() => {
         <!-- Bottom Feedback Submission Dock (常驻底部面板) -->
         <FeedbackInputDock
           ref="inputDockRef"
+          :class="{ 'dock-ime-suspended': dockImeSuspended }"
           :is-scrolled-up="isChatScrolledUp"
           :workflow-id="sessionStore.selectedSession?.workflow_id || sessionStore.selectedSession?.session_id || 'default'"
           @submit="handleSubmit"

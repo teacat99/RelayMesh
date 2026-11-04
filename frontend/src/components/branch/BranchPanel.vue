@@ -31,7 +31,9 @@ import {
   PARAMS_LEVELS,
   PARAMS_UNLOCK_NOTE,
   branchAssignStatus,
+  branchDecideStatus,
   branchLaunchStatus,
+  branchSayStatus,
   canCreateBranch,
   clampedNotice,
   exposeSummary,
@@ -45,6 +47,7 @@ import {
   widensExpose,
   type AssignKind,
   type LaunchKind,
+  type SwitchKind,
 } from '../../lib/branch'
 import { dotToneClass, stateView, textToneClass, type AgentStateView } from '../../lib/agentState'
 import { copyText } from '../../lib/terminal/clipboard'
@@ -208,6 +211,21 @@ const ASSIGN_TONE: Readonly<Record<AssignKind, string>> = {
 
 function assignOf(b: BranchBrief) {
   return branchAssignStatus(b)
+}
+
+// ---------- 发消息 / 替分支定夺请示的就绪度（#264 I-2）----------
+
+const SWITCH_TONE: Readonly<Record<SwitchKind, string>> = {
+  ready: 'border-emerald-500/50 text-emerald-600 dark:text-emerald-400',
+  off: 'border-border text-muted-foreground',
+}
+
+function sayOf(b: BranchBrief) {
+  return branchSayStatus(b)
+}
+
+function decideOf(b: BranchBrief) {
+  return branchDecideStatus(b)
 }
 
 /** 分支视角的「任务派单」说明（只在关系活动时有）。 */
@@ -633,7 +651,7 @@ const optionOff = 'border-border/80 bg-background text-muted-foreground hover:te
       <template v-else-if="role === 'main'">
         <DialogDescription class="text-[11px] text-muted-foreground leading-relaxed">
           这个会话有 {{ activeMain.length }} 个进行中的分支（最多 {{ MAX_ACTIVE_BRANCHES }} 个）。分支是独立的会话，各有自己的页面与智能体；
-          分支里的消息会出现在这个会话的对话里。
+          分支与主会话之间的消息只出现在分支自己的页面上，这个会话的对话里不重复显示；有分支在等你回答时，页头的「{{ activeMain.length }} 个分支」旁会出现「待答 N」。
         </DialogDescription>
 
         <div class="space-y-3" data-testid="branch-panel-as-main">
@@ -649,6 +667,12 @@ const optionOff = 'border-border/80 bg-background text-muted-foreground hover:te
                 <span class="min-w-0 flex-1 truncate font-bold text-foreground" :title="b.title">{{ b.title || b.branch_workflow_id }}</span>
                 <span v-if="b.status === 'closed'" :class="[chipClass, 'border-border text-muted-foreground']">已结束</span>
                 <span v-if="b.waiting" :class="[chipClass, 'border-amber-500/50 text-amber-600 dark:text-amber-400']" title="分支有一轮汇报在等你回复">等你回复</span>
+                <span
+                  v-if="b.status === 'active' && b.pending_asks"
+                  :class="[chipClass, 'border-violet-500/50 text-violet-600 dark:text-violet-400']"
+                  title="分支的智能体发了请示，先送主会话的智能体定夺；它定夺不了（或超时没答复）会转交给你"
+                  :data-testid="`branch-panel-asks-${b.branch_workflow_id}`"
+                >{{ b.pending_asks }} 个请示待主会话定夺</span>
                 <span v-if="b.unread_to_main" :class="[chipClass, 'border-sky-500/50 text-sky-600 dark:text-sky-400']" title="分支发给主会话、主会话的智能体还没读的消息">
                   {{ b.unread_to_main }} 条未读
                 </span>
@@ -678,6 +702,18 @@ const optionOff = 'border-border/80 bg-background text-muted-foreground hover:te
                   title="归属这个分支、还没做完的任务"
                   :data-testid="`branch-panel-tasks-${b.branch_workflow_id}`"
                 >{{ openTasksText(b.tasks) }}</span>
+                <span
+                  :class="[chipClass, SWITCH_TONE[sayOf(b).kind]]"
+                  :title="sayOf(b).hint"
+                  :data-kind="sayOf(b).kind"
+                  :data-testid="`branch-panel-say-chip-${b.branch_workflow_id}`"
+                >{{ sayOf(b).label }}</span>
+                <span
+                  :class="[chipClass, SWITCH_TONE[decideOf(b).kind]]"
+                  :title="decideOf(b).hint"
+                  :data-kind="decideOf(b).kind"
+                  :data-testid="`branch-panel-decide-chip-${b.branch_workflow_id}`"
+                >{{ decideOf(b).label }}</span>
                 <span
                   :class="[chipClass, LAUNCH_TONE[launchOf(b).kind]]"
                   :title="launchOf(b).hint"

@@ -81,7 +81,7 @@ func ReasonText(r Reason) string {
 	case ReasonDisabled:
 		return "用户已关闭异步对话"
 	case ReasonNoHook:
-		return "异步对话已开启但暂未生效：这个工作流还没收到编辑器 hook 的事件，追加指令与答复无法在你工作时实时送达"
+		return "异步对话已开启，等这个工作流的编辑器 hook 接入后自动生效：现在还没收到它的事件，追加指令与答复暂时无法在你工作时实时送达"
 	case ReasonHookStale:
 		return "异步对话已开启但暂未生效：编辑器 hook 已超过 60 分钟没有出现，追加指令与答复可能送不到你手里"
 	default:

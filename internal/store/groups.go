@@ -318,6 +318,39 @@ func (s *Store) ListGroupMembers(ctx context.Context, groupID string, includeLef
 	return list, nil
 }
 
+// GroupMemberCounts 对一批工作流统计：每个群里有几个（还没退出的）成员是这些工作流（群编号 → 个数；没有成员的群不出现）。
+// 项目页「群聊」页签按「群里有项目的成员」过滤用（#291）：一次扫描「工作流类、未退出」的成员行，在内存里对照集合，
+// 不把成百上千个工作流编号拼进 IN 子句（SQLite 的变量个数有上限）。群的数量是几十个量级，成员行同样很少。
+func (s *Store) GroupMemberCounts(ctx context.Context, workflowIDs []string) (map[string]int, error) {
+	out := map[string]int{}
+	if len(workflowIDs) == 0 {
+		return out, nil
+	}
+	want := make(map[string]struct{}, len(workflowIDs))
+	for _, wf := range workflowIDs {
+		if wf = strings.TrimSpace(wf); wf != "" {
+			want[wf] = struct{}{}
+		}
+	}
+	var rows []struct {
+		ConversationID string
+		MemberRef      string
+	}
+	err := s.db.WithContext(ctx).Model(&model.ConversationMember{}).
+		Select("conversation_id", "member_ref").
+		Where("member_kind = ? AND left_at IS NULL", model.MemberKindWorkflow).
+		Scan(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range rows {
+		if _, ok := want[r.MemberRef]; ok {
+			out[r.ConversationID]++
+		}
+	}
+	return out, nil
+}
+
 // GroupsOfWorkflow 列出一个工作流当前所在的（未归档的）群。
 func (s *Store) GroupsOfWorkflow(ctx context.Context, workflowID string) ([]model.Conversation, error) {
 	var list []model.Conversation
@@ -573,9 +606,19 @@ func (s *Store) PostGroupMessage(ctx context.Context, in PostGroupInput) (*PostG
 				res.Recipients = append(res.Recipients, ref)
 			}
 		}
-		// 自己发的话自己不算未读。
-		if err := advanceReadTx(tx, conv.ID, readerKindOf(in.SenderKind), in.SenderRef, seq); err != nil {
-			return err
+		// 自己发的话自己不算未读。你发消息等于看过整个群（网页上整段都摆在你眼前），游标直接推到这一条；
+		// Agent 不一样：默认的 chat read 只从游标往后取，别人先发、它还没读的话被游标越过去就再也读不到了（#269），
+		// 所以它的游标只推到「它还没读的、别人发的第一条文本」之前。
+		advanceTo := seq
+		if fromAgent {
+			if advanceTo, err = senderCursorTargetTx(tx, conv.ID, in.SenderKind, in.SenderRef, seq, byRef[in.SenderRef].JoinedAt); err != nil {
+				return err
+			}
+		}
+		if advanceTo > 0 {
+			if err := advanceReadTx(tx, conv.ID, readerKindOf(in.SenderKind), in.SenderRef, advanceTo); err != nil {
+				return err
+			}
 		}
 		return tx.Model(&model.Conversation{}).Where("id = ?", conv.ID).Update("updated_at", now).Error
 	})
@@ -590,6 +633,45 @@ func readerKindOf(senderKind string) string {
 		return model.ConversationReaderHuman
 	}
 	return model.ConversationReaderWorkflow
+}
+
+// senderCursorTargetTx 算 Agent 发出序号为 newSeq 的消息之后，它的已读游标该推到哪里；返回 0 表示游标不动。
+//
+// 「自己发的话自己不算未读」只对自己的话成立：游标之后、这条之前，只要还有别人发的、它看得见（入群之后）的文本消息没读，
+// 游标就停在最早那一条的前一格，下一次默认的 chat read 照样先读到它；已读回执也不会把这条标成「发送者已读」。
+// 系统行不算（和 GroupUnread 一致：未读只数别人的文本消息）。
+func senderCursorTargetTx(tx *gorm.DB, groupID, senderKind, senderRef string, newSeq int64, joinedAt time.Time) (int64, error) {
+	cur, err := readSeqTx(tx, groupID, readerKindOf(senderKind), senderRef)
+	if err != nil {
+		return 0, err
+	}
+	q := tx.Model(&model.ChatMessage{}).
+		Where("conversation_id = ? AND kind = ? AND seq > ? AND seq < ? AND NOT (sender_kind = ? AND sender_ref = ?)",
+			groupID, model.ChatKindText, cur, newSeq, senderKind, senderRef)
+	if !joinedAt.IsZero() {
+		q = q.Where("created_at >= ?", joinedAt.In(time.Local))
+	}
+	var first int64
+	if err := q.Select("COALESCE(MIN(seq), 0)").Scan(&first).Error; err != nil {
+		return 0, err
+	}
+	if first == 0 {
+		return newSeq, nil
+	}
+	if target := first - 1; target > cur {
+		return target, nil
+	}
+	return 0, nil
+}
+
+// readSeqTx 取读者在群里的已读序号；还没有记录算 0。
+func readSeqTx(tx *gorm.DB, groupID, readerKind, readerRef string) (int64, error) {
+	var r model.ConversationRead
+	err := tx.Where("conversation_id = ? AND reader_kind = ? AND reader_ref = ?", groupID, readerKind, readerRef).First(&r).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return 0, nil
+	}
+	return r.ReadSeq, err
 }
 
 // normalizeMentions 去重并校验：必须是 all / human / 群里的在职成员；发送者自己的名字直接忽略。
@@ -847,12 +929,7 @@ func senderKindOfReader(readerKind string) string {
 }
 
 func (s *Store) groupReadRow(ctx context.Context, groupID, readerKind, readerRef string) (int64, error) {
-	var r model.ConversationRead
-	err := s.db.WithContext(ctx).Where("conversation_id = ? AND reader_kind = ? AND reader_ref = ?", groupID, readerKind, readerRef).First(&r).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return 0, nil
-	}
-	return r.ReadSeq, err
+	return readSeqTx(s.db.WithContext(ctx), groupID, readerKind, readerRef)
 }
 
 // GroupLastMessage 取群里最新一条文本消息（会话列表的预览）；没有返回 nil。

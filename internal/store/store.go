@@ -6,6 +6,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -35,6 +36,12 @@ type Store struct {
 	// workRev 在每次任务写入（建 / 改 / 删）后加一，boardDigest 靠它判断缓存是否过期（见 work_board_digest.go）。
 	workRev     atomic.Uint64
 	boardDigest boardDigestCache
+
+	// search 是全文检索引擎（见 search_index.go）：业务写入经 GORM 回调标脏，后台协程批量同步进 FTS5 索引。
+	search *searchEngine
+
+	// dataDir 是数据库所在目录的绝对路径（内存库为空）：主密钥文件等「要跟着数据库走」的小文件放这里（见 embedding.go）。
+	dataDir string
 }
 
 func New(dbPath string) (*Store, error) {
@@ -93,6 +100,9 @@ func New(dbPath string) (*Store, error) {
 		&model.WorkflowPhaseState{},
 		&model.WorkflowCheckpoint{},
 		&model.WorkflowNote{},
+		&model.WorkflowTrash{},
+		&model.GroupTrash{},
+		&model.PageDiagReport{},
 		&model.TerminalHost{},
 		&model.TerminalAuditLog{},
 		&model.TerminalSession{},
@@ -133,6 +143,15 @@ func New(dbPath string) (*Store, error) {
 		&model.ChatMessage{},
 		&model.WorkflowBranch{},
 		&model.BranchParamEvent{},
+		&model.ArchiveBaseline{},
+		&model.SearchEntry{},
+		&model.SearchStale{},
+		&model.SearchState{},
+		&model.EmbedCredential{},
+		&model.EmbedUsage{},
+		&model.EmbedProject{},
+		&model.EmbedEntry{},
+		&model.EmbedChunk{},
 	); err != nil {
 		return nil, fmt.Errorf("failed to automigrate database tables: %w", err)
 	}
@@ -145,6 +164,12 @@ func New(dbPath string) (*Store, error) {
 		}).Error
 
 	s := &Store{db: db}
+	if dbPath != ":memory:" && !strings.HasPrefix(dbPath, "file:") {
+		if abs, err := filepath.Abs(filepath.Dir(dbPath)); err == nil {
+			s.dataDir = abs
+		}
+	}
+	s.initSearch(context.Background())
 	_ = s.SeedBuiltinNorms(context.Background())
 	_ = s.SeedDefaultAuthProfile(context.Background())
 	if n, err := s.refreshLegacyAuthProfileRules(context.Background()); err != nil {
@@ -173,6 +198,7 @@ func (s *Store) Close() error {
 	if s.db == nil {
 		return nil
 	}
+	s.StopSearchIndexer()
 	sqlDB, err := s.db.DB()
 	if err != nil {
 		return err

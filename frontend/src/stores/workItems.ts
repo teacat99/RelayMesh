@@ -23,6 +23,7 @@ import {
   inBoard,
   isWorkState,
   summarizeTracks,
+  type BoardWhy,
   type ModuleSelection,
   type TaskRow,
   type TaskSort,
@@ -122,6 +123,8 @@ export const useWorkItemStore = defineStore('workItems', () => {
   const unassigned = ref<WorkModuleStats | null>(null)
   /** 当前项目（任务页筛选的工作流）所在的任务板；同一个项目的工作流共用一张板，判断「任务属不属于当前清单」要看它。 */
   const boardKey = ref('')
+  /** 当前工作流的任务被钉在与目录归属不同的板上时的提示（#280）；平常是 null。 */
+  const boardWhy = ref<BoardWhy | null>(null)
   /** 清单被截断了（最近更新的取满了上限，更早更新的没显示）；页面据此如实说明。 */
   const truncated = ref(false)
   const loaded = ref(false)
@@ -175,6 +178,12 @@ export const useWorkItemStore = defineStore('workItems', () => {
     loaded: false,
     error: '',
   })
+
+  /**
+   * 任务数据有变化的信号（#279）：收到服务端事件 / 实时流重连（合并后的那一次刷新）、本页自己写入之后的校准，每发生一次加一。
+   * 任务页的检索结果视图监听它做静默刷新——检索结果是服务端按条件取回的另一份数据，不会随上面的 items 一起更新。
+   */
+  const changeTick = ref(0)
 
   let loadSeq = 0
   let detailSeq = 0
@@ -298,6 +307,7 @@ export const useWorkItemStore = defineStore('workItems', () => {
       applyOffered(res.offered)
       applyPlan({ modules: res.modules, unassigned: res.unassigned })
       boardKey.value = filter.workflowId ? res.board_key : ''
+      boardWhy.value = filter.workflowId ? res.board_why : null
       truncated.value = res.truncated
       if (!filter.workflowId) globalCounts.value = res.counts
       error.value = ''
@@ -446,6 +456,7 @@ export const useWorkItemStore = defineStore('workItems', () => {
     if (filter.workflowId === id) return
     filter.workflowId = id
     boardKey.value = ''
+    boardWhy.value = null
     truncated.value = false
     filter.selection = MODULE_ALL
     filter.query = ''
@@ -583,6 +594,7 @@ export const useWorkItemStore = defineStore('workItems', () => {
 
   /** 写入之后的校准：本地已经按返回值更新过，这里取一次服务端的计数、规划树统计与批次进度。 */
   async function refreshAfterWrite() {
+    changeTick.value++
     await load(true)
     if (selectedId.value) await openDetail(selectedId.value, true)
   }
@@ -629,6 +641,7 @@ export const useWorkItemStore = defineStore('workItems', () => {
     if (refreshTimer) clearTimeout(refreshTimer)
     refreshTimer = setTimeout(() => {
       refreshTimer = null
+      changeTick.value++
       if (loaded.value) void load(true)
       else void refreshCounts()
       if (feed.workflowId) void loadFeed(feed.workflowId, true)
@@ -654,11 +667,13 @@ export const useWorkItemStore = defineStore('workItems', () => {
     modules,
     unassigned,
     boardKey,
+    boardWhy,
     truncated,
     loaded,
     countsLoaded,
     loading,
     error,
+    changeTick,
     filter,
     batchExpanded,
     selectedId,

@@ -15,13 +15,17 @@ import {
   PARAMS_LEVELS,
   PARAMS_UNLOCK_NOTE,
   arrangeBranchTree,
+  attentionEventNeedsRefresh,
   branchAssignStatus,
+  branchAttention,
   branchCardView,
   branchChipView,
+  branchDecideStatus,
   branchEventChip,
   branchEventText,
   branchLaunchStatus,
   branchPreview,
+  branchSayStatus,
   canCreateBranch,
   clampedNotice,
   deliveryLabel,
@@ -198,6 +202,48 @@ describe('分支的状态：任务数与启动方式（#236 P4）', () => {
   })
 })
 
+describe('分支的状态：发消息 / 替分支定夺请示的就绪度（#264 I-2）', () => {
+  it('branchSayStatus：开放范围里「消息」开着 → ready；关着 → off，写明还缺什么与去哪里打开（不需要密码）', () => {
+    const on = branchSayStatus({ expose: COLLAB })
+    assert.equal(on.kind, 'ready')
+    assert.equal(on.label, '可发消息')
+    assert.match(on.hint, /branch\(say\)/)
+
+    const off = branchSayStatus({ expose: { ...COLLAB, say: false } })
+    assert.equal(off.kind, 'off')
+    assert.equal(off.label, '消息未开')
+    assert.match(off.hint, /现在不能给这个分支发消息/)
+    assert.match(off.hint, /分支发给主会话不受影响/, '关掉的只是主会话→分支这一个方向，要说清楚')
+    assert.match(off.hint, /主会话可以给分支发消息/, '要点名面板里真实存在的开关文字')
+    assert.match(off.hint, /不需要再验证密码/)
+  })
+
+  it('branchDecideStatus：开着 → 可代答（L2 只能转交）；关着 → 请示直达用户，并写明怎么打开', () => {
+    const on = branchDecideStatus({ expose: COLLAB })
+    assert.equal(on.kind, 'ready')
+    assert.equal(on.label, '可代答请示')
+    assert.match(on.hint, /L2/)
+    assert.match(on.hint, /先答复的算数/)
+
+    const off = branchDecideStatus({ expose: { ...COLLAB, decide: false } })
+    assert.equal(off.kind, 'off')
+    assert.equal(off.label, '请示直达你')
+    assert.match(off.hint, /直接由你定夺/)
+    assert.match(off.hint, /主会话可以替分支定夺请示/, '要点名面板里真实存在的开关文字')
+  })
+
+  it('预设对应的结果：仅可见两项都关；协作 / 托管两项都开（与服务端三个预设的取值一致）', () => {
+    const visible: BranchExpose = { history: 'summary', decide: false, say: false, params: 'off', launch: false, tasks: 'read' }
+    const managed: BranchExpose = { ...COLLAB, params: 'all', launch: true }
+    assert.equal(branchSayStatus({ expose: visible }).kind, 'off')
+    assert.equal(branchDecideStatus({ expose: visible }).kind, 'off')
+    for (const [name, e] of [['collab', COLLAB], ['managed', managed]] as const) {
+      assert.equal(branchSayStatus({ expose: e }).kind, 'ready', name)
+      assert.equal(branchDecideStatus({ expose: e }).kind, 'ready', name)
+    }
+  })
+})
+
 describe('分支的状态：任务派单（#236 P5）', () => {
   it('branchAssignStatus：关着 / 开着但不同板 / 开着且同板，各给芯片文字与下一步；说明里不夸大（不说「会叫醒它」）', () => {
     const off = branchAssignStatus({ assign: { open: false, board_shared: true }, expose: { ...COLLAB, tasks: 'read' } })
@@ -243,12 +289,19 @@ describe('分支的状态：任务派单（#236 P5）', () => {
     assert.equal(returnedTasksText([0, -1, Number.NaN]), '', '不是任务序号的值不写')
   })
 
-  it('派单的措辞与服务端 branch list 的 how 逐项对得上（读 Go 源码核对：同板的两种原因、不叫醒）', { skip: goSource('internal/mcp/tools_branch.go') === null }, () => {
-    const go = goSource('internal/mcp/tools_branch.go') ?? ''
-    assert.match(go, /不会因为派单被叫醒/)
-    assert.match(go, /它还没有会话/)
-    assert.match(go, /登记进你所在的项目/)
-  })
+  it(
+    '派单的措辞与服务端 branch list 的 how 逐项对得上（读 Go 源码核对：不叫醒、不同板的原因与下一步来自 store 里的同一处）',
+    { skip: goSource('internal/mcp/tools_branch.go') === null || goSource('internal/store/board_why.go') === null },
+    () => {
+      const go = goSource('internal/mcp/tools_branch.go') ?? ''
+      assert.match(go, /不会因为派单被叫醒/)
+      // 不同板时 how 里的「下一步」不再写死在 MCP 层，而是 store 的 NotSharedAdvice（#280）：原因不同，建议不同
+      assert.match(go, /NotSharedAdvice\("你所在的项目"\)/)
+      const why = goSource('internal/store/board_why.go') ?? ''
+      assert.match(why, /还没有带目录的会话/)
+      assert.match(why, /登记进"\s*\+\s*proj/)
+    },
+  )
 })
 
 describe('「改参数」：档位、放宽判断与说明（#236 P3）', () => {
@@ -455,6 +508,104 @@ describe('页头标签 branchChipView', () => {
     const chip = branchChipView(undefined, 3)
     assert.deepEqual([chip?.kind, chip?.text], ['main', '3 个分支'])
     assert.equal(branchChipView(undefined, 0), null)
+  })
+
+  it('没有等人的事时没有徽标，悬停说明保持原样（#285）', () => {
+    const plain = branchChipView(undefined, 3, { waiting: 0, asks: 0 })
+    assert.equal(plain?.badge, undefined)
+    assert.equal(plain?.title, '这个会话有 3 个进行中的分支：点一下查看')
+    assert.equal(branchChipView(undefined, 3)?.badge, undefined, '不传 attention 等同没有')
+  })
+
+  it('有分支在等你回答：芯片旁多一枚「待答 N」徽标，N 是在等你的分支数（#285）', () => {
+    const chip = branchChipView(undefined, 3, { waiting: 2, asks: 0 })
+    assert.equal(chip?.kind, 'main')
+    assert.equal(chip?.text, '3 个分支', '芯片文字不变，徽标是另一块')
+    assert.deepEqual(chip?.badge, { text: '待答 2', count: 2 })
+    assert.match(chip?.title ?? '', /其中 2 个在等你回答/)
+    assert.doesNotMatch(chip?.title ?? '', /请示/)
+  })
+
+  it('路由给主会话的请示不算「待答」：它在等主会话的智能体，不是等你；只在悬停说明里提到（#285）', () => {
+    const only = branchChipView(undefined, 2, { waiting: 0, asks: 3 })
+    assert.equal(only?.badge, undefined, '只有请示在等主会话的智能体时不亮徽标')
+    assert.match(only?.title ?? '', /3 个请示在等主会话的智能体定夺/)
+    assert.doesNotMatch(only?.title ?? '', /在等你回答/)
+    const both = branchChipView(undefined, 2, { waiting: 1, asks: 3 })
+    assert.deepEqual(both?.badge, { text: '待答 1', count: 1 })
+    assert.match(both?.title ?? '', /其中 1 个在等你回答，另有 3 个请示在等主会话的智能体定夺/)
+  })
+
+  it('分支页的芯片不带徽标（它自己就是被等的那个）；没有活动分支的主会话没有芯片，徽标也就没有（#285）', () => {
+    const asBranch = branchChipView(rel({ branch_workflow_id: 'b', parent_workflow_id: 'm', parent_title: '支付重构', waiting: true }), 0, { waiting: 5, asks: 5 })
+    assert.equal(asBranch?.kind, 'branch')
+    assert.equal(asBranch?.badge, undefined)
+    assert.equal(branchChipView(undefined, 0, { waiting: 2, asks: 1 }), null)
+  })
+
+  it('异常数字不会画出「待答 -1」：负数按 0 算（#285）', () => {
+    assert.equal(branchChipView(undefined, 1, { waiting: -3, asks: -1 })?.badge, undefined)
+  })
+})
+
+describe('主会话名下有什么在等人 branchAttention（#285）', () => {
+  it('只数活动的分支：等你回答的分支个数 + 待主会话定夺的请示总数', () => {
+    const list = [
+      rel({ branch_workflow_id: 'b1', parent_workflow_id: 'm', waiting: true, pending_asks: 2 }),
+      rel({ branch_workflow_id: 'b2', parent_workflow_id: 'm', waiting: true }),
+      rel({ branch_workflow_id: 'b3', parent_workflow_id: 'm', pending_asks: 1 }),
+      rel({ branch_workflow_id: 'b4', parent_workflow_id: 'm' }),
+    ]
+    assert.deepEqual(branchAttention(list), { waiting: 2, asks: 3 })
+  })
+
+  it('已结束的分支不算：它不在页头芯片的口径里（侧栏与分支页自己照常提醒）', () => {
+    const list = [
+      rel({ branch_workflow_id: 'b1', parent_workflow_id: 'm', status: 'closed', waiting: true, pending_asks: 4 }),
+      rel({ branch_workflow_id: 'b2', parent_workflow_id: 'm', waiting: true }),
+    ]
+    assert.deepEqual(branchAttention(list), { waiting: 1, asks: 0 })
+  })
+
+  it('没有分支 / 没有字段 / 异常数字都是 0；同一个分支的汇报再多也只算一个分支在等', () => {
+    assert.deepEqual(branchAttention([]), { waiting: 0, asks: 0 })
+    assert.deepEqual(branchAttention([rel({ branch_workflow_id: 'b1', parent_workflow_id: 'm', pending_asks: -2 })]), { waiting: 0, asks: 0 })
+    assert.deepEqual(branchAttention([rel({ branch_workflow_id: 'b1', parent_workflow_id: 'm', waiting: true, pending_asks: 2.9 })]), { waiting: 1, asks: 2 })
+  })
+})
+
+describe('哪些事件让关系列表重取 attentionEventNeedsRefresh（#285）', () => {
+  const rels = [
+    rel({ branch_workflow_id: 'b-live', parent_workflow_id: 'm' }),
+    rel({ branch_workflow_id: 'b-done', parent_workflow_id: 'm', status: 'closed' }),
+    rel({ branch_workflow_id: 'b-other', parent_workflow_id: 'm2' }),
+  ]
+
+  it('事件属于某个活动分支：重取，不论此刻看的是哪一页（在分支页答完回主会话，徽标已是新的）', () => {
+    assert.equal(attentionEventNeedsRefresh(rels, 'm', 'b-live'), true)
+    assert.equal(attentionEventNeedsRefresh(rels, 'b-live', 'b-live'), true)
+    assert.equal(attentionEventNeedsRefresh(rels, 'unrelated', 'b-live'), true)
+    assert.equal(attentionEventNeedsRefresh(rels, '', 'b-other'), true)
+  })
+
+  it('事件属于已结束的分支、主会话自己、没关系的会话：不重取', () => {
+    assert.equal(attentionEventNeedsRefresh(rels, 'm', 'b-done'), false)
+    assert.equal(attentionEventNeedsRefresh(rels, 'm', 'm'), false)
+    assert.equal(attentionEventNeedsRefresh(rels, 'm', 'wf-else'), false)
+    assert.equal(attentionEventNeedsRefresh([], 'm', 'b-live'), false)
+  })
+
+  it('事件没带工作流编号：只在正在看一个有活动分支的主会话时重取，别的页面不为不明来源的事件发请求', () => {
+    assert.equal(attentionEventNeedsRefresh(rels, 'm', undefined), true)
+    assert.equal(attentionEventNeedsRefresh(rels, 'm', null), true)
+    assert.equal(attentionEventNeedsRefresh(rels, 'm', ''), true)
+    assert.equal(attentionEventNeedsRefresh(rels, 'b-live', undefined), false, '分支页不是主会话')
+    assert.equal(attentionEventNeedsRefresh(rels, 'wf-else', undefined), false)
+    assert.equal(attentionEventNeedsRefresh(rels, '', undefined), false)
+    // 没有正在看的页面：不为不明来源的事件发请求——哪怕关系列表里混进一条主会话编号为空的脏数据，也不能把「空」当成「正在看的主会话」
+    assert.equal(attentionEventNeedsRefresh([...rels, rel({ branch_workflow_id: 'b-orphan', parent_workflow_id: '', status: 'active' })], '', undefined), false)
+    // 主会话下只剩已结束的分支：没有可校准的徽标
+    assert.equal(attentionEventNeedsRefresh([rel({ branch_workflow_id: 'b', parent_workflow_id: 'm', status: 'closed' })], 'm', undefined), false)
   })
 })
 

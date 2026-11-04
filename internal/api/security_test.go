@@ -210,6 +210,20 @@ func TestRedactRequestURI(t *testing.T) {
 		{"/icons/a.svg", "/icons/a.svg"},
 		{"/", "/"},
 		{"/x?", "/x?"},
+		// ?q= 是用户在搜索框 / 筛选框里敲的原文，可能就是一个想查「用在哪」的密钥：/api/ 下一律脱敏，其他参数保留
+		{"/api/v1/search?q=hunter2&limit=10", "/api/v1/search?q=***&limit=10"},
+		{"/api/v1/search?kinds=doc&Q=hunter2", "/api/v1/search?kinds=doc&Q=***"},
+		{"/api/v1/search?%71=hunter2&limit=5", "/api/v1/search?%71=***&limit=5"},
+		{"/api/v1/search/?q=hunter2", "/api/v1/search/?q=***"},
+		{"/api/v1/search/semantic/query?q=%E4%BB%A4%E7%89%8C+sk-LEAK&project_id=3", "/api/v1/search/semantic/query?q=***&project_id=3"},
+		{"/api/v1/work-items?q=hunter2&state=todo", "/api/v1/work-items?q=***&state=todo"},
+		{"/api/v1/groups/3/messages?before=9&q=hunter2", "/api/v1/groups/3/messages?before=9&q=***"},
+		{"/api/v1/search?q=a&token=b", "/api/v1/search?q=***&token=***"},
+		{"/api/v1/search?q", "/api/v1/search?q"},
+		{"/api/v1/search/status?limit=1", "/api/v1/search/status?limit=1"},
+		{"/api/v1/search?query=keep&qq=keep", "/api/v1/search?query=keep&qq=keep"},
+		{"/x?q=keep", "/x?q=keep"},
+		{"/assets/app.js?q=keep", "/assets/app.js?q=keep"},
 	}
 	for _, tc := range cases {
 		if got := RedactRequestURI(tc.in); got != tc.want {

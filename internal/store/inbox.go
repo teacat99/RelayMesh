@@ -97,9 +97,16 @@ func (s *Store) QueueWorkflowFeedback(ctx context.Context, input QueueFeedbackIn
 		if kind == "" {
 			kind = "append"
 		}
+		// 这个工作流的主机被用户固定过（#299）：追加也带固定的主机，与会话行保持一致。
+		hostName := input.HostName
+		if ov, err := workflowHostOverrideOn(tx, input.WorkflowID); err != nil {
+			return err
+		} else if ov != "" {
+			hostName = ov
+		}
 		q = model.QueuedFeedback{
 			WorkflowID:       input.WorkflowID,
-			HostName:         input.HostName,
+			HostName:         hostName,
 			ProjectDirectory: input.ProjectDirectory,
 			ResponseText:     input.ResponseText,
 			UserMessages:     model.StringArray(input.UserMessages),
@@ -329,6 +336,45 @@ func (s *Store) GetQueuedFeedback(ctx context.Context, id uint) (*model.QueuedFe
 	}
 	q.State = q.DeriveState()
 	return &q, nil
+}
+
+// InboxGetOutcome 是 InboxGetMessage 的结论。
+type InboxGetOutcome string
+
+const (
+	InboxGetOK        InboxGetOutcome = "ok"
+	InboxGetNotFound  InboxGetOutcome = "not_found" // 编号不存在、不属于这个工作流、不是人工追加，或撤回时智能体从未知道它：一律当作没有，不泄露存在与否
+	InboxGetUnread    InboxGetOutcome = "unread"    // 还在排队、没被读过：要先用 inbox 读取（读取会标为已送达，撤回的逻辑才知道它读过）
+	InboxGetRetracted InboxGetOutcome = "retracted" // 智能体知道它存在、之后被用户撤回：只告知撤回，不给正文
+)
+
+// InboxGetMessage 按编号取一条人工追加的全文，给 workflow_context(action: "inbox_get") 用。只读：不标已送达、不记提醒、不动任何状态。
+// 只给「智能体已经有权知道」的内容，与「用户追加」的检索口径一致（见 searchMessageLive）：
+// 系统投递的行（确认项答复、群聊 @、分支消息）不是追加；还在排队的、撤回的都不返回正文（返回的行为 nil，只给结论）。
+func (s *Store) InboxGetMessage(ctx context.Context, workflowID string, id uint) (*model.QueuedFeedback, InboxGetOutcome, error) {
+	var q model.QueuedFeedback
+	err := s.db.WithContext(ctx).Where("id = ? AND workflow_id = ?", id, workflowID).First(&q).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, InboxGetNotFound, nil
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	switch inboxMessageKind(q.Kind) {
+	case model.InboxKindAnswer, model.InboxKindChatMention, model.InboxKindBranch:
+		return nil, InboxGetNotFound, nil
+	}
+	switch {
+	case q.Status == "revoked":
+		if q.DeliveredAt != nil || q.RetractedAt != nil {
+			return nil, InboxGetRetracted, nil
+		}
+		return nil, InboxGetNotFound, nil
+	case q.Status == "pending" && q.DeliveredAt == nil:
+		return nil, InboxGetUnread, nil
+	}
+	q.State = q.DeriveState()
+	return &q, InboxGetOK, nil
 }
 
 // inboxBrief 是只为生成概况而读的几列。
@@ -631,6 +677,10 @@ type inboxMerge struct {
 	Count    int // 随「秒回」带走的条数（只算此前没读到的）
 	// First 是随「秒回」带走的追加里最早一条的创建时间（用户真正敲下它的时刻）；没有带走任何内容时是零值。
 	First time.Time
+	// Hints 是随「秒回」带走的那些追加上已经算好的相关线索（#303 D）：并集、按相似度从高到低、至多 MaxHintsMax 条；
+	// HintsAt 是其中最晚一份写入的时间。还没算好的追加这里没有它们——「不就绪不带」，也不会为它们等待。
+	Hints   model.Hints
+	HintsAt *time.Time
 }
 
 // consumeInboxTx 在创建新会话的事务里取走收件箱：
@@ -650,6 +700,7 @@ func consumeInboxTx(tx *gorm.DB, workflowID, sessionID string, now time.Time) (i
 		return merged, err
 	}
 	var texts []string
+	var hintGroups []model.Hints
 	for i := range rows {
 		q := &rows[i]
 		// 确认项答复只经 inbox / hook / 回执提示行送达，不并进 interactive_feedback 的秒回
@@ -668,6 +719,13 @@ func consumeInboxTx(tx *gorm.DB, workflowID, sessionID string, now time.Time) (i
 			if merged.First.IsZero() || q.CreatedAt.Before(merged.First) {
 				merged.First = q.CreatedAt
 			}
+			if len(q.Hints) > 0 {
+				hintGroups = append(hintGroups, q.Hints)
+				if q.HintsAt != nil && (merged.HintsAt == nil || q.HintsAt.After(*merged.HintsAt)) {
+					t := *q.HintsAt
+					merged.HintsAt = &t
+				}
+			}
 			updates["delivered_at"] = now
 			updates["delivered_via"] = InboxViaFeedback
 			if sessionID != "" {
@@ -679,6 +737,7 @@ func consumeInboxTx(tx *gorm.DB, workflowID, sessionID string, now time.Time) (i
 		}
 	}
 	merged.Text = strings.Join(texts, "\n\n")
+	merged.Hints = model.MergeHints(MaxHintsMax, hintGroups...)
 	return merged, nil
 }
 

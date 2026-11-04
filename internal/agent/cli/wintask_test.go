@@ -226,6 +226,9 @@ type fakeWin struct {
 	failOn   map[string]error
 	outOn    map[string]string
 	procsHit int
+	// ignoreRuns：接下来对 Agent 任务的几次 /Run 报成功却不起进程——模拟刚 /End 之后，任务计划程序因
+	// 「实例已存在则忽略」吞掉启动请求（TM1801 的第一次真实升级就是这样）。
+	ignoreRuns int
 }
 
 // newFakeWin 构造一个假的 Windows：所有目录都在临时目录里，schtasks 由内存里的假实现回答。
@@ -297,6 +300,9 @@ func newFakeWin(t *testing.T, elevated bool) *fakeWin {
 			image := "relaymesh-agentw.exe"
 			if strings.HasPrefix(task, winHolderTaskName) {
 				image = "relaymesh-agent-holderw.exe"
+			} else if f.ignoreRuns > 0 {
+				f.ignoreRuns--
+				break // 命令报成功，但什么也没起来
 			}
 			for _, p := range []string{
 				filepath.Join(f.w.localApp, "Programs", "RelayMesh Agent", image),

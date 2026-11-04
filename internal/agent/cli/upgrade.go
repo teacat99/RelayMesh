@@ -132,6 +132,9 @@ func (s sysOps) installedScope(wantUser bool) (serviceScope, error) {
 	if _, ok := s.systemScope(); !ok {
 		return serviceScope{}, errNoSystem
 	}
+	if wantUser && s.onProcdHost() {
+		return serviceScope{}, errProcdNoUser
+	}
 	installed := func(sc serviceScope) bool {
 		_, err := os.Stat(s.p(sc.unitPath))
 		return err == nil
@@ -176,7 +179,7 @@ func (s sysOps) waitOnline(dataDir string, timeout time.Duration, accept func(ag
 	return ok && accept(m)
 }
 
-// doUpgrade 是手动升级：用当前运行的程序替换已安装的可执行文件并重启 Agent 服务（Linux systemd / macOS launchd）。
+// doUpgrade 是手动升级：用当前运行的程序替换已安装的可执行文件并重启 Agent 服务（Linux systemd / OpenWrt procd / macOS launchd）。
 func doUpgrade(env Env, s sysOps, wantUser bool) (upgradeResult, error) {
 	return doUpgradeWith(env, s, upgradeOptions{wantUser: wantUser})
 }
@@ -202,6 +205,14 @@ func doUpgradeWith(env Env, s sysOps, o upgradeOptions) (upgradeResult, error) {
 	scope, err := s.installedScope(o.wantUser)
 	if err != nil {
 		return res, err
+	}
+	mgr := s.manager()
+	if mgr == nil {
+		return res, errNoSystem
+	}
+	if o.autoRollback && mgr.kind() != svcSystemd {
+		// 自动回滚靠 systemd-run 把升级进程放到 Agent 的进程树之外，其他服务管理器没有等价物。
+		return res, errors.New("--auto-rollback 目前只支持 systemd 管理的服务；这台主机请用手动升级（不带这个选项）")
 	}
 	res.User, res.UnitPath = scope.user, scope.unitPath
 	res.BinPath = filepath.Join(scope.binDir, installedName(env))
@@ -268,21 +279,8 @@ func doUpgradeWith(env Env, s sysOps, o upgradeOptions) (upgradeResult, error) {
 	}
 
 	// 只重启 Agent。守护进程不动：它里面有正在运行的会话。
-	var cmds []svcCmd
-	switch s.goos {
-	case "linux":
-		cmds = append(cmds, svcCmd{argv: systemctlArgs(scope, "restart", systemdUnitName), tag: "agent-restart"})
-	case "darwin":
-		domain, target := launchdDomainTarget(s, scope, launchdLabel)
-		cmds = append(cmds,
-			svcCmd{argv: []string{"launchctl", "bootout", target}, tag: "agent-bootout", ignoreErr: true}, // 未加载时会报错，属正常
-			svcCmd{argv: []string{"launchctl", "bootstrap", domain, scope.unitPath}, tag: "agent-bootstrap"},
-			svcCmd{argv: []string{"launchctl", "enable", target}, tag: "agent-enable"},
-			svcCmd{argv: []string{"launchctl", "kickstart", "-k", target}, tag: "agent-restart"},
-		)
-	}
 	restartFailure := ""
-	for _, cmd := range cmds {
+	for _, cmd := range mgr.upgradeRestartCmds(s, scope) {
 		res.Commands = append(res.Commands, strings.Join(cmd.argv, " "))
 		out, err := s.run(cmd.argv[0], cmd.argv[1:]...)
 		if err == nil || cmd.ignoreErr {
@@ -303,19 +301,11 @@ func doUpgradeWith(env Env, s sysOps, o upgradeOptions) (upgradeResult, error) {
 		return o.settle(env, s, scope, res, fromVersion, restartFailure, note)
 	}
 
-	if s.goos == "linux" {
-		// 给新进程一点时间起来，再看一眼状态：能立刻发现「换上去就崩」的情况，而不是报喜不报忧。
-		s.wait(2 * time.Second)
-		argv := systemctlArgs(scope, "is-active", systemdUnitName)
-		out, _ := s.run(argv[0], argv[1:]...)
-		res.State = describeSystemdState(out)
-		if strings.TrimSpace(out) != "active" {
-			journal := "journalctl -u " + systemdUnitName + " -n 50"
-			if scope.user {
-				journal = "journalctl --user -u " + systemdUnitName + " -n 50"
-			}
-			res.Notes = append(res.Notes, "重启后服务的状态是 "+res.State+"，不是运行中：请查看日志："+cmdLine(journal))
-		}
+	// 给新进程一点时间起来，再看一眼状态：能立刻发现「换上去就崩」的情况，而不是报喜不报忧。
+	state, hint := mgr.afterUpgradeCheck(s, scope)
+	res.State = state
+	if hint != "" {
+		res.Notes = append(res.Notes, hint)
 	}
 	return res, nil
 }

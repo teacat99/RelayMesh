@@ -3,7 +3,7 @@
 // 分支是一个独立的会话，侧栏里收在主会话下面（一层树）；会话页里分支与主会话之间的消息用「具名卡」显示，
 // 分清是谁说的——主会话的智能体、分支的智能体、用户在分支页里说的（抄送），还是系统。
 
-import type { BranchBrief, BranchExpose, BranchFeed, BranchFeedItem, BranchParamEvent, BranchPreset, BranchTasks } from '../api/branches'
+import type { BranchAssign, BranchBrief, BranchExpose, BranchFeed, BranchFeedItem, BranchParamEvent, BranchPreset, BranchTasks } from '../api/branches'
 
 /** 一个主会话最多同时有几个活动分支（与服务端 MaxActiveBranches 一致；这里只用来提前提示，真正的校验在服务端）。 */
 export const MAX_ACTIVE_BRANCHES = 8
@@ -79,6 +79,42 @@ export interface AssignStatus {
 
 const ASSIGN_OFF_HOW = '到这个分支的会话页「分支」面板里选「协作」或「托管」预设，或在「逐项设置」里打开「主会话可以给分支派任务」（不需要再验证密码）'
 
+const UNSHARED_HEAD = '「任务」派单已打开，但这个分支和主会话不在同一张任务板上（派单要求同一个项目的板）：'
+
+/**
+ * 「任务」派单开着、但两边不在同一张任务板上时的说明与下一步（#280）。按服务端给的归板原因说话：
+ * 已有任务 / 规划节点的分支（pinned_*）登记目录也换不了板，不能再劝人「去登记目录」；还没有任务的才是「先登记目录、再建任务」。
+ * 服务端没给原因（旧服务端、读不出来）时退回通用说法，同样提醒别只盯着目录。
+ */
+export function unsharedAssignHint(a: Pick<BranchAssign, 'board_reason' | 'main_board_reason' | 'board_note'>): string {
+  const note = a.board_note ? `${a.board_note}。` : ''
+  if (a.main_board_reason) {
+    // 主会话自己名下已有任务 / 规划节点（pinned_*）：登记目录换不了它的板，要用户来定
+    if (a.main_board_reason === 'pinned_by_tasks' || a.main_board_reason === 'pinned_by_modules') {
+      return `${UNSHARED_HEAD}${note}主会话自己名下已有任务或规划节点把它钉在了现在这张板上，登记目录换不了板，要派单需要你来决定：清空主会话名下的任务和规划节点后重建（旧编号作废），或等「并入项目板」功能上线。`
+    }
+    // 分支沿用的就是主会话的板（#284）：只要主会话落到项目板上，没有自己任务的分支就跟着到同一张板，不用再登记分支的目录
+    if (a.board_reason === 'inherited') {
+      return `${UNSHARED_HEAD}${note}在项目页把主会话的会话目录登记进项目之后才能派单；分支名下没有自己的任务时会自动沿用主会话的板，不需要再登记分支的目录。登记完成之前，不要让主会话或分支先建任务或规划节点——已有任务会把工作流钉在独立板上，之后登记目录也不会自动换板。`
+    }
+    return `${UNSHARED_HEAD}${note}在项目页把主会话与分支的目录登记进同一个项目之后才能派单。`
+  }
+  switch (a.board_reason) {
+    case 'inherited':
+      return `${UNSHARED_HEAD}${note}分支沿用的是主会话的板，而主会话自己不在项目任务板上：在项目页把主会话的会话目录登记进项目之后才能派单。`
+    case 'pinned_by_tasks':
+    case 'pinned_by_modules':
+      return `${UNSHARED_HEAD}${note}登记目录换不了板，这个分支暂时派不了单；要让它能被派单需要你来决定：清空它名下的任务和规划节点后重建（旧编号作废），或等「并入项目板」功能上线。`
+    case 'project_dir':
+      return `${UNSHARED_HEAD}${note}在项目页把它的目录改登记到主会话所在的项目之后才能派单。`
+    case 'dir_not_registered':
+    case 'no_session_dir':
+      return `${UNSHARED_HEAD}${note}在项目页把目录登记进主会话所在的项目之后才能派单；登记完成之前不要让它先建任务或规划节点——已有任务会把它钉在独立板上，之后登记目录也不会自动换板。`
+    default:
+      return `${UNSHARED_HEAD}分支里的智能体还没有连上来（还没有会话），或它的会话目录没有登记进主会话所在的项目。在项目页把目录登记进去之后才能派单（分支名下已有任务或规划节点时，登记目录也不会自动换板）。`
+  }
+}
+
 /**
  * 分支的派单状态怎么说：开放范围里「任务」开着没有，加上两边是不是同一张任务板（派单要求同板）。
  * 服务端没给 assign 时，开放范围里「任务」是只读的照样说得准（不可派单），其余按未知处理，不假装可用。
@@ -93,11 +129,7 @@ export function branchAssignStatus(b: Pick<BranchBrief, 'assign' | 'expose'>): A
     return { kind: 'unknown', label: '派单状态未知', hint: '暂时读不到派单的状态，稍后再看。' }
   }
   if (!a.board_shared) {
-    return {
-      kind: 'unshared',
-      label: '可派单 · 不同板',
-      hint: '「任务」派单已打开，但这个分支和主会话不在同一张任务板上（派单要求同一个项目的板）：分支里的智能体还没有连上来（还没有会话），或它的会话目录没有登记进主会话所在的项目。在项目页把目录登记进去之后才能派单。',
-    }
+    return { kind: 'unshared', label: '可派单 · 不同板', hint: unsharedAssignHint(a) }
   }
   return {
     kind: 'ready',
@@ -159,6 +191,43 @@ export function branchLaunchStatus(b: Pick<BranchBrief, 'launch' | 'expose'>): L
     label: l.presets > 1 ? `可启动 · ${l.presets} 条预设` : '可启动',
     hint: `主会话的智能体可以用 preset_run 运行${named || '预设'}${count}唤醒这个分支。运行仍要主机在线、受频率与权限限制；你关掉「启动」后，主会话下一次调用立刻被拒。`,
   }
+}
+
+// ---------- 状态：发消息 / 替分支定夺请示（#264 I-2）----------
+
+/**
+ * 「主会话能不能给分支发消息」「主会话能不能替分支定夺请示」只取决于开放范围里对应那一项开没开（没有别的前置条件），
+ * 所以状态只有两种：ready 开着；off 没开。与服务端 `readiness`（MCP branch list 同口径）说的是同一件事。
+ */
+export type SwitchKind = 'off' | 'ready'
+
+export interface SwitchStatus {
+  kind: SwitchKind
+  /** 芯片上的短文字。 */
+  label: string
+  /** 一句话说明与下一步（主会话行的悬停提示用它）。 */
+  hint: string
+}
+
+const SAY_OFF_HOW = '到这个分支的会话页「分支」面板里选「协作」或「托管」预设，或在「逐项设置」里打开「主会话可以给分支发消息」（不需要再验证密码）'
+const DECIDE_OFF_HOW = '要让主会话的智能体先替它定夺，到这个分支的会话页「分支」面板里选「协作」或「托管」预设，或在「逐项设置」里打开「主会话可以替分支定夺请示」（不需要再验证密码）'
+
+export function branchSayStatus(b: Pick<BranchBrief, 'expose'>): SwitchStatus {
+  if (b.expose?.say) {
+    return { kind: 'ready', label: '可发消息', hint: '主会话的智能体可以用 branch(say) 给这个分支发消息：进分支的收件箱，不阻塞、不需要回复；有频率与未读上限。' }
+  }
+  return { kind: 'off', label: '消息未开', hint: `主会话的智能体现在不能给这个分支发消息（分支发给主会话不受影响）：${SAY_OFF_HOW}。` }
+}
+
+export function branchDecideStatus(b: Pick<BranchBrief, 'expose'>): SwitchStatus {
+  if (b.expose?.decide) {
+    return {
+      kind: 'ready',
+      label: '可代答请示',
+      hint: '分支的请示会先交给主会话的智能体定夺（风险 L2 的它只能转交给你）；你随时可以直接答复，先答复的算数。',
+    }
+  }
+  return { kind: 'off', label: '请示直达你', hint: `分支的请示不会先交给主会话的智能体，直接由你定夺。${DECIDE_OFF_HOW}。` }
 }
 
 // ---------- 「改参数」：主会话的智能体能不能改分支的参数（#236 P3）----------
@@ -364,17 +433,66 @@ export function arrangeBranchTree<T extends TreeItem>(
 
 // ---------- 页头标签 ----------
 
+/** 主会话页头芯片上的「待答 N」徽标（#285）。 */
+export interface BranchChipBadge {
+  /** 徽标上的字，如「待答 2」。 */
+  text: string
+  /** 有一轮汇报在等你回答的分支数。 */
+  count: number
+}
+
 export interface BranchChipView {
   kind: 'branch' | 'main'
   text: string
   title: string
+  /** 只有主会话芯片、而且有分支在等你回答时才有。 */
+  badge?: BranchChipBadge
 }
 
 /**
- * 页头标题行上的分支标记：分支显示「分支 · 主会话「X」」（点一下回到主会话）；主会话有活动分支时显示「N 个分支」（点一下打开分支面板）；
+ * 主会话名下的分支里，有什么在等人（#285）：主会话页不再显示分支的消息与事件，页头芯片靠这两个数提醒你。
+ * waiting：有一轮汇报在等你回答的活动分支数（要你动手，徽标「待答 N」数的就是它）；
+ * asks：路由给主会话、还在等主会话的智能体定夺的请示总数（暂时不要你动手，只在悬停说明与面板里提到）。
+ * 只算活动的分支——已结束的分支不在页头芯片的口径里（侧栏与分支页自己照常提醒）。
+ */
+export interface BranchAttention {
+  waiting: number
+  asks: number
+}
+
+export function branchAttention(branches: ReadonlyArray<Pick<BranchBrief, 'status' | 'waiting' | 'pending_asks'>>): BranchAttention {
+  let waiting = 0
+  let asks = 0
+  for (const b of branches) {
+    if (b.status !== 'active') continue
+    if (b.waiting) waiting++
+    asks += Math.max(0, Math.floor(b.pending_asks ?? 0))
+  }
+  return { waiting, asks }
+}
+
+/**
+ * 一条会话 / 确认项事件要不要让关系列表重取（#285）：分支开始等你回答、请示路由给主会话，服务端都不发 branch_changed / branch_message，
+ * 主会话页头芯片上的「待答 N」只能靠这两类事件校准。事件带着工作流编号时，只有它是某个活动分支才重取（不论你此刻在看哪一页：
+ * 在分支页答完回到主会话时，徽标已经是新的）；没带编号（来源不明）时只在「正在看一个有活动分支的主会话」才重取。
+ * 纯函数，仓库的 onAttentionEvent 直接用它，单测钉住取舍。
+ */
+export function attentionEventNeedsRefresh(
+  relations: ReadonlyArray<Pick<BranchBrief, 'status' | 'branch_workflow_id' | 'parent_workflow_id'>>,
+  viewedWorkflowId: string,
+  eventWorkflowId?: string | null,
+): boolean {
+  if (eventWorkflowId) return relations.some(r => r.status === 'active' && r.branch_workflow_id === eventWorkflowId)
+  if (!viewedWorkflowId) return false
+  return relations.some(r => r.status === 'active' && r.parent_workflow_id === viewedWorkflowId)
+}
+
+/**
+ * 页头标题行上的分支标记：分支显示「分支 · 主会话「X」」（点一下回到主会话）；主会话有活动分支时显示「N 个分支」（点一下打开分支面板），
+ * 有分支在等你回答时旁边多一枚「待答 N」徽标（#285：主会话页不再重复显示分支的消息，要靠它知道该去分支页）；
  * 没有关系、或只剩已结束的分支时不出现——没用到分支的会话页头上不多任何标签。
  */
-export function branchChipView(asBranch: BranchBrief | undefined, activeBranches: number): BranchChipView | null {
+export function branchChipView(asBranch: BranchBrief | undefined, activeBranches: number, attention?: BranchAttention): BranchChipView | null {
   if (asBranch) {
     const parent = quoted(asBranch.parent_title || '', asBranch.parent_workflow_id)
     const closed = asBranch.status === 'closed'
@@ -385,7 +503,18 @@ export function branchChipView(asBranch: BranchBrief | undefined, activeBranches
     }
   }
   if (activeBranches > 0) {
-    return { kind: 'main', text: `${activeBranches} 个分支`, title: `这个会话有 ${activeBranches} 个进行中的分支：点一下查看` }
+    const waiting = Math.max(0, attention?.waiting ?? 0)
+    const asks = Math.max(0, attention?.asks ?? 0)
+    const notes: string[] = []
+    if (waiting > 0) notes.push(`其中 ${waiting} 个在等你回答`)
+    if (asks > 0) notes.push(`${notes.length > 0 ? '另有' : ''} ${asks} 个请示在等主会话的智能体定夺`.trim())
+    const chip: BranchChipView = {
+      kind: 'main',
+      text: `${activeBranches} 个分支`,
+      title: `这个会话有 ${activeBranches} 个进行中的分支：点一下查看${notes.length > 0 ? `（${notes.join('，')}）` : ''}`,
+    }
+    if (waiting > 0) chip.badge = { text: `待答 ${waiting}`, count: waiting }
+    return chip
   }
   return null
 }

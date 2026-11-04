@@ -9,7 +9,7 @@
  *     （#239 起；窗口与登记清单的逻辑在 oauthWindow.ts）。
  */
 import type { OAuthEffective, OAuthGrantRow, OAuthPolicy, TerminalModeCap } from '../api/client'
-import { modeCapLabel } from './credentialPolicy'
+import { GOVERNANCE_OPTIONS, LAUNCHER_OPTIONS, modeCapLabel } from './credentialPolicy'
 import { relativeTime } from './terminal/format'
 
 export type Tone = 'ok' | 'warn' | 'danger' | 'muted'
@@ -442,15 +442,40 @@ export function formatLocalMinute(iso: string | null | undefined): string {
   return `${t.getFullYear()}-${pad2(t.getMonth() + 1)}-${pad2(t.getDate())} ${pad2(t.getHours())}:${pad2(t.getMinutes())}`
 }
 
-/** 「可在 host1、host2 上执行命令 · 执行模式上限：自动执行」 */
-export function grantPermissionText(g: Pick<OAuthGrantRow, 'terminal_hosts' | 'terminal_mode_cap'>): string {
+/**
+ * 「可在 host1、host2 上执行命令 · 执行模式上限：自动执行」。
+ *
+ * 带 permissions（凭据现在的权限，#286）时按它说：没有终端权限就不说「可执行命令」，只有文件权限说「读写文件」，
+ * 终端以外还开了别的工具（治理类、运行预设）时补一句「另含」，免得授权页给出「它只能执行命令」的错误印象；
+ * 不带时（旧后端）保持原来的说法。
+ */
+export function grantPermissionText(g: Pick<OAuthGrantRow, 'terminal_hosts' | 'terminal_mode_cap'> & Partial<Pick<OAuthGrantRow, 'permissions'>>): string {
+  const perms = g.permissions ?? null
+  const others = perms ? [...GOVERNANCE_OPTIONS, ...LAUNCHER_OPTIONS].filter(o => perms[o.key]).map(o => o.label).join('、') : ''
+  if (perms && !perms.terminal && !perms.terminal_files) {
+    return others ? `没有终端权限 · 工具：${others}` : '没有授予任何工具'
+  }
+  const action = !perms || perms.terminal ? (perms?.terminal_files ? '执行命令与读写文件' : '执行命令') : '读写文件'
   const hosts = (g.terminal_hosts ?? []).filter(Boolean)
-  const where = hosts.includes('*') ? '可在全部主机上执行命令' : hosts.length ? `可在 ${hosts.join('、')} 上执行命令` : '没有授予任何主机的执行权限'
-  return `${where} · 执行模式上限：${modeCapLabel((g.terminal_mode_cap ?? '') as TerminalModeCap)}`
+  const where = hosts.includes('*') ? `可在全部主机上${action}` : hosts.length ? `可在 ${hosts.join('、')} 上${action}` : '没有授予任何主机的执行权限'
+  const base = `${where} · 执行模式上限：${modeCapLabel((g.terminal_mode_cap ?? '') as TerminalModeCap)}`
+  return others ? `${base} · 另含：${others}` : base
 }
 
 export function grantCreatedText(g: Pick<OAuthGrantRow, 'created_at'>): string {
   return `授权于 ${formatLocalMinute(g.created_at)}`
+}
+
+/**
+ * 授权行上的状态小标签：已撤销 / 等待连接器来取令牌（批准了但还没换过令牌，没有任何访问能力）/
+ * 已停用（在凭据管理里被停用：令牌被拒绝，授权还在，重新启用即恢复）；正常为空串。
+ * 旧后端没有 live / is_active 字段，此时只有「已撤销」。
+ */
+export function grantStateText(g: Pick<OAuthGrantRow, 'revoked' | 'is_active' | 'live'>): string {
+  if (g.revoked) return '已撤销'
+  if (g.live === false) return '等待连接器取令牌'
+  if (g.is_active === false) return '已停用'
+  return ''
 }
 
 /** 「最近使用 3 小时前 · 来自 203.0.113.9」或「尚未使用」。 */

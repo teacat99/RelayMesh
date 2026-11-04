@@ -7,6 +7,7 @@
 // （请求头由 lib/terminal/unlockRetry 的 carriesUnlock 决定带不带）；终端不可用时服务端不拒绝，而是把放宽的项压回原值并在响应里带 clamped。
 
 import { api } from './client'
+import type { BoardWhyCode } from '../lib/workItems'
 
 /** 向主会话开放的范围（只有人能改）；与 internal/model/branch.go 的 BranchExpose 逐字段一致。 */
 export interface BranchExpose {
@@ -61,15 +62,33 @@ export interface BranchBrief {
   launch?: BranchLaunch
   /** 「任务」派单的状态（#236 P5；只有活动关系才有，关系很多时服务端只给前面一批）。 */
   assign?: BranchAssign
+  /**
+   * 主会话用「发消息 / 代答请示 / 启动 / 派单 / 改常驻规则」五项能力的就绪度（#264 I-2；改常驻规则是 #302 加的；只有活动关系才有；依据的数据没读出来的项不给）。
+   * MCP 的 branch list 带同一份。面板上的四枚芯片（消息 / 请示 / 启动 / 派单）由 lib/branch.ts 里的各项 status 函数按开放范围、launch、assign 现算，
+   * 说的是同一件事；「改常驻规则」没有单独的芯片，「主会话改参数」的档位已写在开放范围的摘要里。
+   */
+  readiness?: BranchReadiness[]
+}
+
+/** 一项能力的就绪度：ready 现在就能用；否则 missing 逐条写还缺什么。params = 主会话能不能用 session_params 为这个分支写常驻规则。 */
+export interface BranchReadiness {
+  key: 'say' | 'decide' | 'launch' | 'assign' | 'params'
+  ready: boolean
+  missing?: string[]
 }
 
 /**
  * 分支的「任务」派单状态：open 是开放范围里「任务」= 派单（主会话的智能体能把它自己建的任务指派给这个分支）；
  * board_shared 是分支与主会话是否在同一张项目任务板上——派单要求同板，分支还没有会话、或会话目录没登记进主会话所在的项目时为假。
+ * 不同板时（#280）多三项说明「为什么」：board_reason 是分支一侧的归板原因；main_board_reason 只在主会话自己不在项目板上时有；
+ * board_note 是一句话事实说明。同板的行没有这三项。已有任务的分支（pinned_*）登记目录也换不了板，要把话说准。
  */
 export interface BranchAssign {
   open: boolean
   board_shared: boolean
+  board_reason?: BoardWhyCode
+  main_board_reason?: BoardWhyCode
+  board_note?: string
 }
 
 export interface BranchTasks {

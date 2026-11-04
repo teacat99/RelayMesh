@@ -10,6 +10,7 @@ import {
   upgradeBadge,
   upgradeBlock,
   upgradeBlockText,
+  upgradeNotesText,
   upgradePlatform,
   upgradeSummary,
   upgradeTargetOS,
@@ -116,6 +117,65 @@ describe('指纹相关的徽标与版本说明（#143）', () => {
 
     assert.equal(agentVersionNote(host()), null) // 服务端没写版本
     assert.equal(agentVersionNote(host({ latest_agent_version: 'v1.6.0' })), null) // 版本一致
+  })
+})
+
+describe('「升级级别」登记表的说明（#301）', () => {
+  it('upgradeNotesText：不多时全列出来，多了说「等共 N 项」，服务端折叠的那一句按它说的项数计', () => {
+    assert.equal(upgradeNotesText(undefined), '')
+    assert.equal(upgradeNotesText([]), '')
+    assert.equal(upgradeNotesText(['甲', '乙']), '甲；乙')
+    assert.equal(upgradeNotesText(['甲', '乙', '丙']), '甲；乙；丙')
+    assert.equal(upgradeNotesText(['甲', '乙', '丙', '丁']), '甲；乙；丙 等共 4 项')
+    assert.equal(upgradeNotesText(['甲', '乙', '丙', '丁'], 2), '甲；乙 等共 4 项')
+    // 服务端最多给 8 条，更早的折成最后一句：8 + 3 = 11 项；折叠的那一句本身不当作一项改动列出来
+    assert.equal(upgradeNotesText(['1', '2', '3', '4', '5', '6', '7', '8', '另有 3 项更早的改动']), '1；2；3 等共 11 项')
+    assert.equal(upgradeNotesText(['另有 3 项更早的改动']), '共 3 项')
+  })
+
+  it('可升级时悬停多一行「升级后得到」（徽标、摘要、版本说明都有）；没有说明时与以前完全一致', () => {
+    const base = { latest_agent_version: 'v1.7.0', upgrade_available: true, upgrade_kind: 'older' } as const
+    const plain = upgradeBadge(host(base))
+    assert.equal(plain?.title, '当前 v1.6.0，服务端自带 v1.7.0；点击查看如何升级')
+    const withNotes = upgradeBadge(host({ ...base, upgrade_notes: ['通用的新功能', 'Windows 的修复'] }))
+    assert.equal(withNotes?.text, '可升级')
+    assert.equal(withNotes?.title, '当前 v1.6.0，服务端自带 v1.7.0；点击查看如何升级\n升级后得到：通用的新功能；Windows 的修复')
+    assert.equal(
+      upgradeSummary(host({ ...base, upgrade_notes: ['通用的新功能'] })),
+      '当前 Agent v1.6.0，服务端自带 v1.7.0（更新）；升级后得到：通用的新功能',
+    )
+    assert.equal(agentVersionNote(host({ ...base, upgrade_notes: ['通用的新功能'] }))?.title, '服务端自带的版本更新\n升级后得到：通用的新功能')
+    // 代码有更新（版本号无法比较新旧）时也一样
+    const changed = upgradeBadge(host({ latest_agent_version: 'v1.7.0-dev-20261016-bbbbbbb', agent_version: 'v1.7.0-dev-20261016-aaaaaaa', upgrade_available: true, upgrade_kind: 'changed', upgrade_notes: ['通用的新功能'] }))
+    assert.equal(changed?.text, '代码有更新')
+    assert.ok(changed?.title.endsWith('\n升级后得到：通用的新功能'), changed?.title)
+    // 没有登记表记录的（版本号不同、至少一边没有指纹）不会有说明，也不该凭空多一行
+    const different = upgradeBadge(host({ agent_version: 'e14958f', latest_agent_version: 'v1.7.0', upgrade_available: true, upgrade_kind: 'different', upgrade_notes: ['不该出现'] }))
+    assert.doesNotMatch(different?.title ?? '', /升级后得到/)
+  })
+
+  it('已确认无需升级：没有徽标，不提供一键升级，摘要与版本说明如实说差异在哪', () => {
+    const level = host({
+      agent_rev: '1234abcd5678',
+      latest_agent_version: 'v1.7.0',
+      up_to_date_by_level: true,
+      upgrade_notes: ['只改了 Windows 的启动逻辑'],
+    })
+    assert.equal(upgradeBadge(level), null)
+    assert.equal(
+      upgradeSummary(level),
+      '当前 Agent v1.6.0，服务端自带 v1.7.0：两边的 Agent 代码有差异，但已确认这些差异对这台主机的系统无需升级（差异：只改了 Windows 的启动逻辑），不需要升级',
+    )
+    const note = agentVersionNote(level)
+    assert.equal(note?.text, '（与服务端自带的 v1.7.0 有差异，已确认无需升级）')
+    assert.equal(note?.tone, 'ok')
+    assert.ok(note?.title.includes('1234abcd5678') && note.title.includes('差异：只改了 Windows 的启动逻辑'), note?.title)
+    // 与「代码一致」是两回事：代码一致优先，且不会冒出「差异」
+    assert.doesNotMatch(agentVersionNote(host({ latest_agent_version: 'v1.7.0', up_to_date_by_rev: true }))?.text ?? '', /差异/)
+    // 没有说明（老版本的服务端 / 说明被省略）时不留空括号，也不出现 undefined
+    const bare = host({ latest_agent_version: 'v1.7.0', up_to_date_by_level: true })
+    assert.doesNotMatch(upgradeSummary(bare), /差异：|undefined/)
+    assert.doesNotMatch(agentVersionNote(bare)?.title ?? '', /差异：|undefined/)
   })
 })
 

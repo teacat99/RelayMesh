@@ -75,6 +75,28 @@ func (h *APIHandler) GetProject(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"project": projectView{Project: *p, Stats: st}, "dirs": dirs, "modules": mods, "workflows": wfs})
 }
 
+// ProjectBoards GET /api/v1/projects/:id/boards
+//
+// 项目页「任务」页签用（#291）：项目自己的任务板，加上成员工作流名下任务所在的其它板；每张板给一个代表工作流，
+// 任务清单的接口（/work-items?workflow_id=…）按它解析到板。只读，不合并板。
+func (h *APIHandler) ProjectBoards(c *gin.Context) {
+	id, ok := projectID(c)
+	if !ok {
+		return
+	}
+	ctx := c.Request.Context()
+	if _, err := h.store.GetProject(ctx, id); err != nil {
+		respondDocError(c, err)
+		return
+	}
+	list, err := h.store.ProjectBoardsOf(ctx, id)
+	if err != nil {
+		respondDocError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, list)
+}
+
 // CreateProject POST /api/v1/projects
 func (h *APIHandler) CreateProject(c *gin.Context) {
 	var req struct {

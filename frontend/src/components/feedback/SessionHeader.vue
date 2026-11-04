@@ -25,14 +25,17 @@ import {
   FileText,
   GitBranch,
   ListChecks,
-  SquareTerminal
+  Server,
+  SquareTerminal,
+  MousePointerClick
 } from 'lucide-vue-next'
 import { toast } from 'vue-sonner'
+import EditHostDialog from '../sidebar/EditHostDialog.vue'
 import { legacyDocsLocation, projectKbLocation, resolveOwnerPatiently, retryWithBackoff } from '../../lib/docNav'
 import { ownerProjects, ownerProjectIdWithin, ownerProjectName } from '../../lib/docNavClient'
 import { reportChunkFailure } from '../../utils/chunkFailure'
 import { PHONE_MEDIA } from '../../lib/pendingSessions'
-import { branchChipView } from '../../lib/branch'
+import { branchAttention, branchChipView } from '../../lib/branch'
 import type { FeedbackSession } from '../../api/types'
 
 const props = defineProps<{
@@ -58,6 +61,8 @@ const terminalStore = useTerminalStore()
 const router = useRouter()
 
 const isSheetDrawerOpen = ref(false)
+// 编辑主机（#299）：为这个会话固定主机，或清除固定；宽屏的入口在路径旁边，手机在「⋯」菜单里
+const editHostOpen = ref(false)
 
 // 手机宽度：次要动作（提醒、工作表）收进「⋯」菜单，状态徽章挪到第二行，把页头宽度让给标题（#156 批 1）
 const isPhone = useMediaQuery(PHONE_MEDIA)
@@ -103,6 +108,15 @@ const HEADER_BTN =
 const HEADER_ICON = 'size-4 md:size-3.5 text-primary'
 const launcherTitle = '续聊预设：点「运行」由 Hub 在预设的主机和目录里接着原对话运行一次（不开终端）；也能在这里看到其他非交互运行'
 
+// 「GUI 唤醒」入口（#300）：把唤醒词输进装着 Cursor 的那台主机上「Agents」窗口里的这个会话（续聊，只在人点发送时发生一次）。
+// 与「终端」同一个条件（服务端终端总闸开着）；弹窗点开才加载，关着不发任何请求。手机上这个入口在「⋯」菜单里。
+const guiWakeOpen = ref(false)
+const { component: GuiWakeWindow, ensure: ensureGuiWake } = useLazyComponent(() => import('../terminal/GuiWakeDialog.vue'), 'GUI 唤醒窗口')
+async function openGuiWake() {
+  if (await ensureGuiWake()) guiWakeOpen.value = true
+}
+const guiWakeTitle = 'GUI 唤醒：把唤醒词输进装着 Cursor 的那台主机上「Agents」窗口里的这个会话（续聊）；先看预览、勾确认、再点发送，只在你点发送时发生一次'
+
 // 「任务」入口：进入这个会话所属项目（workflow）的任务清单整页。
 const sessionWorkflowId = computed(() => sessionStore.selectedSession?.workflow_id || sessionStore.currentSession?.workflow_id || '')
 
@@ -130,7 +144,7 @@ function openWork() {
 
 // 「分支」入口与标签（#236）：把一块工作拆成独立的分支会话。入口按钮（手机上在「⋯」里）始终在；
 // 标签只在这个会话有分支关系时出现（分支页上写「分支 · 主会话「X」」，主会话上写「N 个分支」），没用到分支的会话页头上不多任何标签。
-// 关系表由分支仓库统一取（切到会话时 viewWorkflow 会确保取过一次），实时流校准；没有关系的会话切过去不发额外的消息流请求。
+// 关系表由分支仓库统一取（切到会话时 viewWorkflow 会确保取过一次），实时流校准；只有分支页才取与主会话之间的消息流，别的会话切过去不发额外请求。
 const branchStore = useBranchStore()
 const branchPanelOpen = ref(false)
 const newBranchOpen = ref(false)
@@ -148,7 +162,9 @@ const branchOf = computed(() => (sessionWorkflowId.value ? branchStore.asBranch(
 const activeBranchCount = computed(() =>
   sessionWorkflowId.value ? branchStore.asMain(sessionWorkflowId.value).filter(b => b.status === 'active').length : 0,
 )
-const branchChip = computed(() => branchChipView(branchOf.value, activeBranchCount.value))
+// 主会话页不再显示分支的消息与事件（#285，它们在分支自己的页面上）：有分支在等你回答时，芯片上的「待答 N」是唯一的提醒
+const branchAttentionView = computed(() => branchAttention(sessionWorkflowId.value ? branchStore.asMain(sessionWorkflowId.value) : []))
+const branchChip = computed(() => branchChipView(branchOf.value, activeBranchCount.value, branchAttentionView.value))
 const branchEntryTitle = computed(() =>
   activeBranchCount.value > 0
     ? `分支会话：这个会话有 ${activeBranchCount.value} 个进行中的分支`
@@ -302,6 +318,20 @@ const displayProjectDirectory = computed(() => {
             <span class="truncate">{{ displayProjectDirectory }}</span>
           </button>
 
+          <!-- 编辑主机（#299）：固定这个会话归属的主机；手机上这个入口在「⋯」菜单里 -->
+          <button
+            v-if="sessionWorkflowId && !isPhone"
+            type="button"
+            class="hidden sm:inline-flex items-center gap-1 font-mono text-[10px] sm:text-[11px] text-muted-foreground hover:text-foreground hover:bg-muted/70 px-1.5 py-0.5 rounded cursor-pointer transition-colors shrink-0 group"
+            title="编辑主机：固定这个会话归属的主机（侧栏按它分组，项目成员按「主机 + 目录」认）"
+            aria-label="编辑主机"
+            data-testid="session-edit-host-entry"
+            @click="editHostOpen = true"
+          >
+            <Server class="w-3 h-3 text-muted-foreground shrink-0 group-hover:text-primary transition-colors" />
+            <span class="hidden lg:inline">编辑主机</span>
+          </button>
+
           <!-- 2. Workflow ID（点击直接复制） -->
           <button
             v-if="sessionStore.selectedSession?.workflow_id"
@@ -342,6 +372,20 @@ const displayProjectDirectory = computed(() => {
       >
         <SquareTerminal :class="HEADER_ICON" />
         <span class="hidden md:inline font-medium">终端</span>
+      </button>
+
+      <!-- GUI 唤醒入口（#300）：PC 是页头上的按钮；手机收进「⋯」菜单（见下） -->
+      <button
+        v-if="terminalStore.gateOpen && sessionWorkflowId && !isPhone"
+        type="button"
+        :class="HEADER_BTN"
+        :title="guiWakeTitle"
+        aria-label="GUI 唤醒"
+        data-testid="session-gui-wake-entry"
+        @click="openGuiWake"
+      >
+        <MousePointerClick :class="HEADER_ICON" />
+        <span class="hidden lg:inline font-medium">GUI 唤醒</span>
       </button>
 
       <!-- 任务清单入口：点击后整个会话页切换为这个项目的任务清单页 -->
@@ -416,9 +460,12 @@ const displayProjectDirectory = computed(() => {
         :project-title="projectEntryTitle"
         :docs-count="docsBadge"
         :branch-count="activeBranchCount"
+        :gui-wake="terminalStore.gateOpen"
         @open-project="openProject"
         @open-sheet="isSheetDrawerOpen = true"
         @open-branch="openBranchPanel"
+        @edit-host="editHostOpen = true"
+        @gui-wake="openGuiWake"
       />
 
       <!-- 这个会话的提醒策略（#115）：全部提醒 / 静音一段时间 / 一直静音 -->
@@ -447,8 +494,14 @@ const displayProjectDirectory = computed(() => {
     :workflow-id="sessionStore.selectedSession?.workflow_id || sessionStore.currentSession?.workflow_id"
   />
 
+  <!-- 编辑主机（#299）：打开时才读现状，关着不发请求 -->
+  <EditHostDialog v-if="sessionWorkflowId" v-model:open="editHostOpen" :workflow-id="sessionWorkflowId" :title="sessionTitle" />
+
   <!-- 终端启动器：第一次点「终端」时才加载并挂载 -->
   <component :is="launcherComponent" v-if="launcherComponent" v-model:open="launcherOpen" :workflow-id="sessionWorkflowId" />
+
+  <!-- GUI 唤醒（#300）：第一次点开时才加载并挂载；打开时才读目标与预览 -->
+  <component :is="GuiWakeWindow" v-if="GuiWakeWindow && sessionWorkflowId" v-model:open="guiWakeOpen" :workflow-id="sessionWorkflowId" />
 
   <!-- 分支面板与新建分支（#236）：第一次点开时才加载并挂载（懒加载分块） -->
   <component

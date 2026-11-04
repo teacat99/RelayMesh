@@ -13,6 +13,7 @@ import {
   formatLocalMinute,
   grantCreatedText,
   grantPermissionText,
+  grantStateText,
   grantUsageText,
   policyDirty,
   PRESET_TOGGLE_LABELS,
@@ -390,6 +391,37 @@ describe('已授权的应用：人话描述', () => {
     assert.equal(grantPermissionText(grant({ terminal_hosts: ['*'], terminal_mode_cap: 'auto' })), '可在全部主机上执行命令 · 执行模式上限：自动执行')
     assert.equal(grantPermissionText(grant({ terminal_hosts: [], terminal_mode_cap: '' })), '没有授予任何主机的执行权限 · 执行模式上限：跟随主机')
     assert.equal(grantPermissionText(grant({ terminal_hosts: undefined, terminal_mode_cap: 'readonly' })), '没有授予任何主机的执行权限 · 执行模式上限：只读')
+  })
+
+  it('权限（#286）：带凭据现在的权限时按它说——没有终端权限不说「可执行命令」，文件权限与别的工具都如实写出', () => {
+    const base = { feedback: false, sessions: false, system_info: false, skills: false, configure: false, execute: false }
+    // 只有终端：与不带 permissions 时一致
+    assert.equal(grantPermissionText(grant({ permissions: { ...base, terminal: true } })), '可在 host-a、host-b 上执行命令 · 执行模式上限：需人工批准')
+    // 终端 + 文件
+    assert.equal(grantPermissionText(grant({ permissions: { ...base, terminal: true, terminal_files: true } })), '可在 host-a、host-b 上执行命令与读写文件 · 执行模式上限：需人工批准')
+    // 只有文件
+    assert.equal(grantPermissionText(grant({ permissions: { ...base, terminal_files: true } })), '可在 host-a、host-b 上读写文件 · 执行模式上限：需人工批准')
+    // 终端以外还开了治理工具 / 运行预设：补一句「另含」
+    assert.equal(
+      grantPermissionText(grant({ permissions: { ...base, terminal: true, feedback: true, sessions: true, launcher: true } })),
+      '可在 host-a、host-b 上执行命令 · 执行模式上限：需人工批准 · 另含：沟通反馈、会话查询、运行预设'
+    )
+    // 管理员把终端权限都关掉了：不再说它能执行命令
+    assert.equal(grantPermissionText(grant({ permissions: { ...base } })), '没有授予任何工具')
+    assert.equal(grantPermissionText(grant({ permissions: { ...base, feedback: true } })), '没有终端权限 · 工具：沟通反馈')
+    // permissions 为 null（旧后端 / 取不到）退回原来的说法
+    assert.equal(grantPermissionText(grant({ permissions: null })), '可在 host-a、host-b 上执行命令 · 执行模式上限：需人工批准')
+  })
+
+  it('状态小标签（#286）：已撤销 > 等待取令牌 > 已停用；正常与旧后端为空', () => {
+    assert.equal(grantStateText(grant()), '')
+    assert.equal(grantStateText(grant({ revoked: true, live: true, is_active: true })), '已撤销')
+    assert.equal(grantStateText(grant({ live: false, is_active: false })), '等待连接器取令牌')
+    assert.equal(grantStateText(grant({ live: true, is_active: false })), '已停用')
+    assert.equal(grantStateText(grant({ live: true, is_active: true })), '')
+    // 旧后端没有 live / is_active：只认「已撤销」
+    assert.equal(grantStateText({ revoked: false }), '')
+    assert.equal(grantStateText({ revoked: true }), '已撤销')
   })
 
   it('使用情况：尚未使用 / 带 IP / 不带 IP', () => {

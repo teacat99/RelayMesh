@@ -36,6 +36,11 @@ func doWebUpgrade(s sysOps, action, dataDir string, wantUser bool) (webUpgradeRe
 		if s.goos != "linux" {
 			return res, errors.New("这个系统暂不支持从 Web 一键升级（目前只有 Linux 上由 systemd 管理的常驻服务支持）；仍可以用 Web 上的「升级窗口」拿到命令，在主机上手动升级")
 		}
+		if mgr := s.manager(); mgr != nil {
+			if err := mgr.selfUpgradeBlocker(); err != nil {
+				return res, err
+			}
+		}
 		if _, err := s.installedScope(wantUser); err != nil {
 			if errors.Is(err, errNothingToUpgrade) {
 				return res, errors.New("没有检测到已安装的 RelayMesh Agent 常驻服务：只有装成常驻服务（install）的 Agent 才能从 Web 一键升级，前台运行的不行")

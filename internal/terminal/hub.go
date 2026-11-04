@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/teacat99/RelayMesh/v2/internal/agentrev"
 	"github.com/teacat99/RelayMesh/v2/internal/installer"
 	"github.com/teacat99/RelayMesh/v2/internal/secure"
 	"github.com/teacat99/RelayMesh/v2/internal/store"
@@ -168,6 +169,9 @@ type Hub struct {
 	ssh   *sshBackend  // SSH 后端：为装不了 Agent 的主机提供同一套执行接口
 	local *localEngine // Hub 本地会话：Hub 直连 SSH 主机的人工终端（见 localterm.go）
 
+	// guiWake 是 GUI 客户端接管式唤醒（#295）：把唤醒词输进装着 Cursor 的主机上 Cursor 窗口的会话里，见 gui_wake.go。
+	guiWake *guiWakeService
+
 	recAudit recordAuditGate // 记录读取审计的去重（同一人对同一会话的连续读取只记一条）
 	prefs    prefsCache      // 终端偏好（宽度保持、终端限高）的内存副本，见 prefs.go
 
@@ -175,6 +179,10 @@ type Hub struct {
 	tlsSPKI string // 内置 HTTPS 叶子证书的公钥指纹（curl --pinnedpubkey 格式，自签名证书下校验安装文件的下载）
 	tlsPort int    // 内置 HTTPS 端口（可选，展示给 Agent 安装命令）
 	tlsMu   sync.RWMutex
+
+	// revs 是「升级级别」登记表（编进二进制，见 internal/agentrev 与 agent_version.go 的 judgeUpgrade）：
+	// 主机与服务端自带的 Agent 指纹都在表里时，按级别判断这段差异要不要升级；nil（表坏了的兜底）= 只比指纹 / 版本号。
+	revs *agentrev.History
 
 	// 服务端自带的 Agent 安装源（/i/:ticket/:name）。票据跟随发现窗口的纪元换发，见 installer_rest.go。
 	dist           *installer.Dist
@@ -246,6 +254,12 @@ func NewHub(opts Options) (*Hub, error) {
 		installLimit: newInstallLimiter(now),
 		installSem:   make(chan struct{}, installMaxTransfers),
 	}
+	if revs, err := agentrev.LoadEmbedded(); err != nil {
+		// 编进二进制的登记表有测试把关，这里只是兜底：回退到只比指纹 / 版本号（引入登记表之前的行为），不让一张坏表拖垮服务端。
+		log.Printf("[terminal] 「升级级别」登记表不可用，升级提醒回退到只比代码指纹与版本号: %v", err)
+	} else {
+		h.revs = revs
+	}
 	h.idx = newSessionIndexer(h)
 	h.guardian = newGuardService(h)
 	h.screens = newScreenService(h)
@@ -253,6 +267,7 @@ func NewHub(opts Options) (*Hub, error) {
 	h.local = newLocalEngine(h)
 	h.exec = newExecService(h, opts.ExecEnabled)
 	h.files = newFileService(h, opts.FilesEnabled && opts.ExecEnabled)
+	h.guiWake = newGuiWakeService(h)
 	h.disc.always = opts.DiscoveryAlways
 	h.tickets.SetClock(now)
 	h.unlocks.SetClock(now)

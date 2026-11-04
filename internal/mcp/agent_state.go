@@ -142,7 +142,7 @@ func (s *Server) touchAgentIdentity(ctx context.Context, credCtx *CredentialCont
 // isQueryCall 判断一次调用是不是「读类」：只看信息、不改东西（收件箱、会话列表、文档读取、清单概览……）。
 func isQueryCall(tool, action string) bool {
 	switch tool {
-	case "list_sessions", "get_session_history", "get_session_image", "get_system_info", "terminal_targets", "usage_guide":
+	case "list_sessions", "get_session_history", "get_session_image", "get_system_info", "terminal_targets", "usage_guide", "search":
 		return true
 	case "workflow_context", "task_board", "project_docs", "async_ask", "chat", "branch", "manage_skills":
 		return isReadAction(action)

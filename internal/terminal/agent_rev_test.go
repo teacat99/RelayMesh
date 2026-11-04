@@ -55,8 +55,9 @@ func TestJudgeUpgrade(t *testing.T) {
 		{"服务端指纹不合规", older, revA, latest, "xyz", true, false, upgradeKindOlder},
 	}
 	for _, c := range cases {
-		got := judgeUpgrade(c.curVer, c.curRev, c.latestVer, c.latestRev)
-		if got.Available != c.wantAvail || got.Kind != c.wantKind || got.SameCode != c.wantSameCode {
+		// 没有登记表（nil）：只比指纹 / 版本号，这些是引入登记表之前就有的规则（用登记表的用例见 upgrade_levels_test.go）。
+		got := judgeUpgrade(nil, "", c.curVer, c.curRev, c.latestVer, c.latestRev)
+		if got.Available != c.wantAvail || got.Kind != c.wantKind || got.SameCode != c.wantSameCode || got.ConfirmedByLevel || got.Notes != nil {
 			t.Errorf("%s：得到 %+v，想要 available=%v kind=%q sameCode=%v", c.name, got, c.wantAvail, c.wantKind, c.wantSameCode)
 		}
 	}

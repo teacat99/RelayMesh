@@ -30,6 +30,16 @@ const (
 // BranchCreatedByAgent 拼出「某个主会话 Agent 创建」的 created_by。
 func BranchCreatedByAgent(workflowID string) string { return branchCreatedByAgent + workflowID }
 
+// BranchCreatorOfAgent 是 BranchCreatedByAgent 的逆：从 created_by 里取出建这个分支的主会话工作流编号；
+// 不是「agent:<主会话>」这一形态（human / migrate / 空）时 ok 为 false。
+func BranchCreatorOfAgent(createdBy string) (workflowID string, ok bool) {
+	rest, found := strings.CutPrefix(strings.TrimSpace(createdBy), branchCreatedByAgent)
+	if !found || rest == "" {
+		return "", false
+	}
+	return rest, true
+}
+
 // ValidBranchCreatedBy 判断 created_by 是不是三种形态之一。
 func ValidBranchCreatedBy(v string) bool {
 	switch {
@@ -158,6 +168,49 @@ func (e BranchExpose) PresetName() string {
 		}
 	}
 	return ""
+}
+
+// exposeRank 把各项取值换成可比较的档位（越大越宽）；不认识的取值返回 -1，调用方按「超出」处理（宁紧勿松）。
+func exposeRank(field, v string) int {
+	ranks := map[string]map[string]int{
+		"history": {ExposeHistoryOff: 0, ExposeHistorySummary: 1, ExposeHistoryFull: 2},
+		"params":  {ExposeParamsOff: 0, ExposeParamsResident: 1, ExposeParamsResidentPhase: 2, ExposeParamsAll: 3},
+		"tasks":   {ExposeTasksRead: 0, ExposeTasksAssign: 1},
+	}
+	if r, ok := ranks[field][v]; ok {
+		return r
+	}
+	return -1
+}
+
+// ExceedsCeiling 列出 e 比 ceiling 放得更宽的各项（每项一句人话；空 = 没有放宽，即 e 只是收窄或相等）。
+// history / params / tasks 按档位高低比；decide / say / launch 只有「ceiling 里是关、e 里是开」才算放宽。
+// 用在主会话的 Agent 自己建分支时：它只能收窄开放范围，放宽只能由用户在网页上做（#264 I-3）。
+func (e BranchExpose) ExceedsCeiling(ceiling BranchExpose) []string {
+	var out []string
+	for _, f := range []struct{ name, want, max string }{
+		{"history", e.History, ceiling.History},
+		{"params", e.Params, ceiling.Params},
+		{"tasks", e.Tasks, ceiling.Tasks},
+	} {
+		w, m := exposeRank(f.name, f.want), exposeRank(f.name, f.max)
+		if w < 0 || w > m {
+			out = append(out, fmt.Sprintf("%s: %s（上限 %s）", f.name, f.want, f.max))
+		}
+	}
+	for _, f := range []struct {
+		name      string
+		want, max bool
+	}{
+		{"decide", e.Decide, ceiling.Decide},
+		{"say", e.Say, ceiling.Say},
+		{"launch", e.Launch, ceiling.Launch},
+	} {
+		if f.want && !f.max {
+			out = append(out, fmt.Sprintf("%s: true（上限 false）", f.name))
+		}
+	}
+	return out
 }
 
 // ParamsSummary 是「改参数」这一项在摘要里的写法（P3 起生效）：写明主会话能改哪些，不认识的取值按「不可改」写（宁紧勿松）。

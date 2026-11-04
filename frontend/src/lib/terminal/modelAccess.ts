@@ -31,6 +31,8 @@ export interface AccessToken {
   name: string
   active: boolean
   capability: boolean
+  /** OAuth 授权创建的凭据（#286）：连接器经授权获得，权限与普通令牌一样在这里调整。 */
+  oauth: boolean
   /** 令牌写的是「全部主机」。 */
   wildcard: boolean
   /** 带文件权限（无论是否同时带终端权限）。 */
@@ -47,6 +49,8 @@ type CredLike = {
   permissions: { terminal?: boolean; terminal_files?: boolean }
   terminal_hosts?: string[] | null
   capability?: boolean
+  /** 服务端给 OAuth 授权创建的凭据带上授权信息，其余为空。 */
+  oauth?: object | null
   expires_at?: string | null
 }
 
@@ -92,6 +96,7 @@ export function accessTokens(creds: readonly CredLike[], now: number = Date.now(
       name: c.name,
       active: c.is_active,
       capability: !!c.capability,
+      oauth: !!c.oauth,
       wildcard: list.includes(ALL_HOSTS),
       files: !!c.permissions.terminal_files,
       hosts: list.filter(h => h !== ALL_HOSTS),

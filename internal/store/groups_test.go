@@ -375,6 +375,104 @@ func TestGroupReads_UnreadAndVisibility(t *testing.T) {
 	}
 }
 
+// #269：Agent 发消息不能把「别人先发、自己还没读」的话悄悄标成已读——默认的 chat read 从游标往后取，被越过去就再也读不到。
+func TestPostGroupMessage_AgentCursorKeepsUnreadPeerMessages(t *testing.T) {
+	st := newGroupStore(t)
+	ctx := context.Background()
+	g := mkGroup(t, st, "wf-a", "wf-b")
+	cursorOf := func(wf string) int64 {
+		t.Helper()
+		reads, err := st.GroupReadSeqs(ctx, g.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return reads[model.ConversationReaderWorkflow+":"+wf]
+	}
+	unreadOf := func(wf string) int {
+		t.Helper()
+		n, _, err := st.GroupUnread(ctx, g.ID, model.ConversationReaderWorkflow, wf, time.Time{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	// B 先说两句、你也插了一句，A 都没读就回了一条。
+	b1 := post(t, st, g, "workflow", "wf-b", "B 的第一句").Message
+	b2 := post(t, st, g, "workflow", "wf-b", "B 的第二句").Message
+	h1 := post(t, st, g, "human", "user", "你插的一句").Message
+	a1 := post(t, st, g, "workflow", "wf-a", "A 没读完就回了").Message
+
+	if got, want := cursorOf("wf-a"), b1.Seq-1; got != want {
+		t.Fatalf("A 的游标应停在 B 第一句的前一格 %d（已读回执才不会把它标成已读），实际 %d", want, got)
+	}
+	if n := unreadOf("wf-a"); n != 3 {
+		t.Fatalf("A 的未读应是 B 的 2 句 + 你的 1 句 = 3，自己的话不算: %d", n)
+	}
+	// 默认的 chat read（游标之后）一条不丢，顺序不变。
+	rows, _, err := st.GroupMessagesAfterSeq(ctx, g.ID, cursorOf("wf-a"), 50, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSeqs := []int64{b1.Seq, b2.Seq, h1.Seq, a1.Seq}
+	if len(rows) != len(wantSeqs) {
+		t.Fatalf("游标之后应是 %d 条，实际 %d", len(wantSeqs), len(rows))
+	}
+	for i, r := range rows {
+		if r.Seq != wantSeqs[i] {
+			t.Fatalf("第 %d 条应是序号 %d，实际 %d", i, wantSeqs[i], r.Seq)
+		}
+	}
+
+	// 连着再发几条自己的话：游标还是停在原地，不会因为「自己发的」就越过去。
+	post(t, st, g, "workflow", "wf-a", "A 又补一句")
+	if got, want := cursorOf("wf-a"), b1.Seq-1; got != want {
+		t.Fatalf("连发自己的话，游标应保持 %d，实际 %d", want, got)
+	}
+
+	// A 读完之后再发：和以前一样，游标跟到自己这一条。
+	last, _ := st.GroupLastSeq(ctx, g.ID)
+	if err := st.AdvanceGroupRead(ctx, g.ID, model.ConversationReaderWorkflow, "wf-a", last); err != nil {
+		t.Fatal(err)
+	}
+	a3 := post(t, st, g, "workflow", "wf-a", "读完之后再回").Message
+	if got := cursorOf("wf-a"); got != a3.Seq {
+		t.Fatalf("读完之后发消息，游标应跟到自己这一条 %d，实际 %d", a3.Seq, got)
+	}
+	if n := unreadOf("wf-a"); n != 0 {
+		t.Fatalf("读完之后未读应为 0: %d", n)
+	}
+
+	// 没有别人的未读时，第一次发消息（还没有游标记录）也直接跟到自己这一条。
+	st2 := newGroupStore(t)
+	g2 := mkGroup(t, st2, "wf-a", "wf-b")
+	only := post(t, st2, g2, "workflow", "wf-a", "我是第一个说话的").Message
+	reads, _ := st2.GroupReadSeqs(ctx, g2.ID)
+	if reads[model.ConversationReaderWorkflow+":wf-a"] != only.Seq {
+		t.Fatalf("没有别人的未读，游标应是 %d: %v", only.Seq, reads)
+	}
+}
+
+// 入群之前的消息 Agent 本来就读不到，不能因为它们「没读」而把游标卡住。
+func TestPostGroupMessage_AgentCursorIgnoresMessagesBeforeJoin(t *testing.T) {
+	st := newGroupStore(t)
+	ctx := context.Background()
+	g := mkGroup(t, st, "wf-a")
+	post(t, st, g, "human", "user", "wf-c 入群之前的旧消息")
+	time.Sleep(5 * time.Millisecond) // 入群时刻要严格晚于旧消息
+	if err := st.AddGroupMembers(ctx, g.ID, GroupHumanRef, []string{"wf-c"}); err != nil {
+		t.Fatal(err)
+	}
+	mine := post(t, st, g, "workflow", "wf-c", "我刚入群就发言").Message
+	reads, err := st.GroupReadSeqs(ctx, g.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reads[model.ConversationReaderWorkflow+":wf-c"]; got != mine.Seq {
+		t.Fatalf("入群之前的消息看不见，不该卡住游标：期望 %d，实际 %d", mine.Seq, got)
+	}
+}
+
 // 群聊 @ 提醒不是「你追加的话」：不进追加列表、不并入秒回、不占追加额度。
 func TestChatMention_NotInOneToOneInbox(t *testing.T) {
 	st := newGroupStore(t)

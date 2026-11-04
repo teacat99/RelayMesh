@@ -155,17 +155,30 @@ func (s *Store) ListOAuthGrants(ctx context.Context) ([]model.OAuthGrant, error)
 	return list, err
 }
 
+// ListLiveOAuthGrantsForClient 列出同一个应用（client_id）名下还没撤销的授权，新的在前（#294）。
+// 授权页「你之前授权过这个应用」那一栏、批准时对「沿用 / 撤销」目标的校验、签发令牌之后的收尾撤销都靠它认「同一个应用」。
+func (s *Store) ListLiveOAuthGrantsForClient(ctx context.Context, clientID string) ([]model.OAuthGrant, error) {
+	var list []model.OAuthGrant
+	err := s.db.WithContext(ctx).Where("client_id = ? AND revoked_at IS NULL", clientID).
+		Order("created_at DESC, id DESC").Find(&list).Error
+	return list, err
+}
+
 func (s *Store) RevokeOAuthGrant(ctx context.Context, id uint) error {
 	now := time.Now()
 	return s.db.WithContext(ctx).Model(&model.OAuthGrant{}).Where("id = ? AND revoked_at IS NULL", id).
 		Update("revoked_at", now).Error
 }
 
-func (s *Store) UpdateOAuthGrantRefresh(ctx context.Context, id uint, newHash string, graceUntil *time.Time) error {
+// RotateOAuthGrantRefresh 在一条语句里完成刷新令牌轮换：当前令牌退为「上一枚」（带宽限期）、写入新令牌、顺延闲置到期时间。
+// 一条语句意味着要么全成要么全不成：旧写法分两条，第二条（闲置到期）失败会留下「新令牌已生效、闲置期限却是旧值」的半截状态；
+// 调用方也必须检查返回的错误——写失败时不能把新令牌交给连接器，否则它手里的令牌库里根本没有，下一次刷新就只能要求重新连接（#310）。
+func (s *Store) RotateOAuthGrantRefresh(ctx context.Context, id uint, newHash string, graceUntil, idleUntil *time.Time) error {
 	return s.db.WithContext(ctx).Model(&model.OAuthGrant{}).Where("id = ?", id).Updates(map[string]any{
 		"previous_refresh_hash": gorm.Expr("refresh_token_hash"),
 		"refresh_token_hash":    newHash,
 		"refresh_grace_until":   graceUntil,
+		"refresh_expires_at":    idleUntil,
 		"updated_at":            time.Now(),
 	}).Error
 }
@@ -215,7 +228,7 @@ func (s *Store) DeleteOAuthAccessTokensForGrant(ctx context.Context, grantID uin
 
 func (s *Store) CreateHiddenOAuthCredential(ctx context.Context, grantID uint, name string, cred *model.MCPCredential) error {
 	cred.Hidden = true
-	cred.OAuthSource = "oauth"
+	cred.OAuthSource = model.CredentialSourceOAuth
 	gid := grantID
 	cred.OAuthGrantID = &gid
 	if cred.Token == "" {
@@ -251,10 +264,6 @@ func (s *Store) UpdateOAuthGrantRefreshMeta(ctx context.Context, grantID uint, h
 		"refresh_expires_at":  idle,
 		"absolute_expires_at": abs,
 	}).Error
-}
-
-func (s *Store) UpdateOAuthGrantRefreshIdle(ctx context.Context, grantID uint, idle *time.Time) error {
-	return s.db.WithContext(ctx).Model(&model.OAuthGrant{}).Where("id = ?", grantID).Update("refresh_expires_at", idle).Error
 }
 
 func (s *Store) DeactivateCredential(ctx context.Context, id uint) error {

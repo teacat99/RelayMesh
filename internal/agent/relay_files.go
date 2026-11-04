@@ -32,18 +32,22 @@ func (r *relay) failFile(req uint32, code, msg string) {
 
 func (r *relay) failFileErr(req uint32, e *files.Error) { r.failFile(req, e.Code, e.Msg) }
 
-// filesVetoed 判断本机是否一票否决了模型对文件的访问：Agent 自己的 --deny-model-exec，
-// 或守护进程上的同名选项（外置守护进程可能单独设置了它）。还没有见过守护进程的状态时按否决处理——
-// 宁可短暂拒绝，也不在没有确认本机策略的情况下放行。
-func (r *relay) filesVetoed() (bool, string) {
+// modelVetoed 判断本机是否一票否决了模型对本机的访问（what 是被否决范围里的一项，用于说明，如「文件」「界面唤醒」）：
+// Agent 自己的 --deny-model-exec，或守护进程上的同名选项（外置守护进程可能单独设置了它）。
+// 还没有见过守护进程的状态时按否决处理——宁可短暂拒绝，也不在没有确认本机策略的情况下放行。
+// 文件访问与 GUI 唤醒共用这一票：主机所有者只有一个「模型不许动我这台机器」的开关。
+func (r *relay) modelVetoed(what string) (bool, string) {
 	switch {
 	case r.denyExec, r.holderDeny.Load():
-		return true, "本机用 --deny-model-exec 禁止了模型访问（包括文件）"
+		return true, "本机用 --deny-model-exec 禁止了模型访问（包括" + what + "）"
 	case !r.holderKnown.Load():
 		return true, "会话守护进程尚未就绪，无法确认本机策略，请稍后重试"
 	}
 	return false, ""
 }
+
+// filesVetoed 是 modelVetoed 在文件访问上的写法。
+func (r *relay) filesVetoed() (bool, string) { return r.modelVetoed("文件") }
 
 // handleFileReq 受理一次文件请求：在独立协程里执行，绝不阻塞 Hub 连接的读循环。
 // 路径授权（允许目录、符号链接、特殊文件）全部在 files 包里强制执行；这里只做形状校验、一票否决与并发约束。

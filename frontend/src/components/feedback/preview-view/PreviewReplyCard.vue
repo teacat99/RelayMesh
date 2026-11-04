@@ -5,6 +5,7 @@
 // （待读取 / 已读〔预览视图的状态词汇表 lib/statusWords，经典仍是「待 AI 提取 / AI 已接收」〕，悬停看几点取走、隔了多久）· ⋯；正文依次是预设标签、回复文字、附件缩略图。
 // 智能体还没取走的回复可以撤回（内容退回输入框重新编辑）：按钮放在脚注，取走后消失。
 // 提交时间取「您提交回复的时刻」（replySentAt），不是智能体取走它的时刻。
+// 回复上如果挂了相关线索（#303 D），正文下面多一条「相关线索」（PreviewHints）。
 import { computed } from 'vue'
 import { CheckCheck, Clock, Undo2 } from 'lucide-vue-next'
 import type { FeedbackSession } from '../../../api/types'
@@ -17,6 +18,7 @@ import { copyWithToast } from './cardCopy'
 import PreviewAttachments from './PreviewAttachments.vue'
 import PreviewBodyGate from './PreviewBodyGate.vue'
 import PreviewCardMenu from './PreviewCardMenu.vue'
+import PreviewHints from './PreviewHints.vue'
 import PreviewMessageCard from './PreviewMessageCard.vue'
 
 const props = defineProps<{
@@ -85,6 +87,8 @@ const menuItems = computed<CardMenuItem[]>(() => props.session.body_omitted
         </div>
         <LinkedText class="whitespace-pre-wrap [overflow-wrap:anywhere] leading-relaxed text-foreground" :text="bodyText" :workflow-id="session.workflow_id" />
         <PreviewAttachments :images="session.images" :key-prefix="session.session_id" :fallback-name="`第 ${turn} 轮用户附件`" />
+        <!-- 相关线索（#303 D）：这条回复上挂的「可能相关的旧内容」；没有就不渲染 -->
+        <PreviewHints kind="reply" :hints="session.reply_hints" :hints-at="session.reply_hints_at" :read-at="session.consumed_at" />
       </div>
     </PreviewBodyGate>
 

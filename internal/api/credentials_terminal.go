@@ -128,17 +128,17 @@ func permissionsFromBody(body map[string]any) *model.Permissions {
 	return &p
 }
 
-// credentialUpdateNeedsUnlock 判断一次令牌更新是否会授予或放宽终端能力，需要二次解锁。
+// credentialUpdateNeedsUnlock 判断一次令牌更新是否会授予或放宽终端能力（或项目归档导出能力，#272），需要二次解锁。
 //
-//   - 请求把终端权限位打开：一律需要（授予）；
-//   - 令牌更新前已带终端能力：除「纯收紧」外（改名 / 备注、停用、清空主机授权、关闭终端权限位）都需要，
-//     这包括重新启用、延长有效期、改来源白名单、改模式上限与限额——它们都可能放宽可用范围；
-//   - 与终端无关的令牌：不需要。
+//   - 请求把终端 / 运行预设 / 项目归档导出权限位打开：一律需要（授予）；
+//   - 令牌更新前已带这类能力：除「纯收紧」外（改名 / 备注、停用、清空主机授权、关闭权限位、缩小项目名单）都需要，
+//     这包括重新启用、延长有效期、改来源白名单、改模式上限与限额、扩大项目名单——它们都可能放宽可用范围；
+//   - 与它们无关的令牌：不需要。
 func credentialUpdateNeedsUnlock(before *model.MCPCredential, body map[string]any) bool {
-	if p := permissionsFromBody(body); p != nil && (p.Terminal || p.TerminalFiles || p.Launcher) {
+	if p := permissionsFromBody(body); p != nil && (p.Terminal || p.TerminalFiles || p.Launcher || p.Archive) {
 		return true
 	}
-	if before == nil || !carriesTerminal(before) {
+	if before == nil || !(carriesTerminal(before) || carriesArchive(before)) {
 		return false
 	}
 	for k, v := range body {
@@ -152,6 +152,10 @@ func credentialUpdateNeedsUnlock(before *model.MCPCredential, body map[string]an
 		case "terminal_hosts":
 			if list, ok := v.([]any); !ok || len(list) > 0 {
 				return true // 清空 = 收紧；其他任何值都可能放宽
+			}
+		case "archive_projects":
+			if !archiveListTightens(before, v) {
+				return true // 只有「新名单是旧名单的子集」才算收紧；新增任何项目都是授予
 			}
 		default:
 			// terminal_mode_cap / terminal_limits / expires_at / allowed_cidrs 以及未知字段：按保守处理。

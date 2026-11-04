@@ -35,6 +35,7 @@ var Dirs = []string{
 	"internal/agent",
 	"internal/agent/cli",
 	"internal/agent/files",
+	"internal/agent/guiwake",
 	"internal/agent/holder",
 	"internal/agent/ptyhost",
 	"internal/agent/record",

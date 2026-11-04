@@ -176,7 +176,7 @@ func installWindows(_ context.Context, env Env, c common, _ resolved) int {
 	if res.Started {
 		env.printf("  状态      : 运行中\n")
 	} else {
-		env.printf("  状态      : 计划任务已创建，但几秒内没有看到 Agent 进程；请查看上面的日志文件，或运行下面这条命令：%s\n", cmdLine(env.Prog+" status"))
+		printAgentNotSeen(env, res.TaskName, 1)
 	}
 	if res.WithHolder {
 		holderState := "运行中"
@@ -237,24 +237,7 @@ func upgradeWindows(_ context.Context, env Env, user bool) int {
 		env.errorf("升级失败: %v\n", err)
 		return 1
 	}
-	env.printf("✅ 已升级 RelayMesh Agent 到 %s 并重新启动计划任务\n", env.Version)
-	env.printf("  计划任务  : %s（定义未改动）\n", res.TaskName)
-	env.printf("  可执行文件: %s\n", res.BinPath)
-	if res.Started {
-		env.printf("  状态      : 运行中\n")
-	} else {
-		env.printf("  状态      : 计划任务已启动，但几秒内没有看到 Agent 进程；请查看日志，或运行下面这条命令：%s\n", cmdLine(env.Prog+" status"))
-	}
-	switch res.HolderState {
-	case "kept":
-		env.printf("  会话守护进程: 正在运行，没有动它（终端会话不受影响）\n")
-	case "refreshed":
-		env.printf("  会话守护进程: 当前没在运行，已换上新版本的程序\n")
-	}
-	for _, n := range res.Notes {
-		env.printf("提示：%s\n", n)
-	}
-	env.printf("机器码与启用状态不变，不需要在 Web 上重新启用；几秒后主机列表里的版本会更新。\n")
+	printWindowsUpgrade(env, res)
 	return 0
 }
 

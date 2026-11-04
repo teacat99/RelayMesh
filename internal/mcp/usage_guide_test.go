@@ -432,6 +432,7 @@ func TestManualDocumentsEveryPermissionBit(t *testing.T) {
 func TestManualCoversToolActionEnums(t *testing.T) {
 	all := model.AllPermissions()
 	all.Launcher = true
+	all.Archive = true
 	defs := map[string]ToolDefinition{}
 	for _, d := range GetToolDefinitionsForPermissions(all) {
 		defs[d.Name] = d
@@ -467,6 +468,8 @@ func TestManualCoversToolActionEnums(t *testing.T) {
 	check("task_board", "stage", "shared-task-board")
 	check("task_board", "states", "shared-task-board")
 	check("preset_run", "action", "credentials-and-permissions")
+	check("project_archive", "action", "project-archive")
+	check("project_archive", "include", "project-archive")
 	check("usage_guide", "action", "overview")
 }
 

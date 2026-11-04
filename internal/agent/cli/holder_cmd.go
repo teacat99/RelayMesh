@@ -456,6 +456,9 @@ func cmdHolderStop(ctx context.Context, args []string, env Env, expectRestart bo
 		return 1
 	case expectRestart:
 		manager := "系统服务的状态（用户级安装加 --user；macOS 看 launchd）：" + cmdLine("systemctl status relaymesh-holder")
+		if s, serr := realSys(); serr == nil && s.onProcdHost() {
+			manager = "日志（OpenWrt 上服务由 procd 管理；Agent 与守护进程的日志都在里面）：" + cmdLine("logread -e relaymesh-agent")
+		}
 		if runtime.GOOS == "windows" {
 			manager = "任务计划程序里的 RelayMeshHolder 任务（兜底的看门狗触发器最迟 5 分钟内会把它拉起来）。"
 		}

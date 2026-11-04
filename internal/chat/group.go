@@ -495,6 +495,13 @@ type GroupSummary struct {
 	Preview      string    `json:"preview,omitempty"`
 	CrossProject bool      `json:"cross_project"`
 	UpdatedAt    time.Time `json:"updated_at"`
+	// ProjectMembers 只在按项目过滤的列表里出现（项目页的「群聊」页签，#291）：群里有几个（还没退出的）成员属于这个项目。
+	ProjectMembers int `json:"project_members,omitempty"`
+	// OtherMembers 同样只在按项目过滤的列表里出现：群里不属于这个项目的智能体成员数（来自别的项目、或不属于任何项目）；没有就不出现。
+	// MemberCount 含「你」自己，用它减 ProjectMembers 会把你算成「别处来的」，所以单独给这个数。
+	OtherMembers int `json:"other_members,omitempty"`
+	// agents 是还没退出的智能体成员数（不含你），只给 ProjectGroupSummaries 算 OtherMembers 用，不进 JSON。
+	agents int
 }
 
 // GroupSummaries 列出群及未读（最近有动静的在前）。
@@ -505,31 +512,78 @@ func (s *Service) GroupSummaries(ctx context.Context, includeArchived bool) ([]G
 	}
 	out := make([]GroupSummary, 0, len(groups))
 	for _, g := range groups {
-		e, err := s.loadGroup(ctx, g.ID)
+		sum, err := s.summarizeGroup(ctx, g)
 		if err != nil {
 			return nil, err
-		}
-		info := e.info()
-		active := 0
-		for _, m := range info.Members {
-			if !m.Left {
-				active++
-			}
-		}
-		sum := GroupSummary{ID: g.ID, Title: g.Title, Archived: g.ArchivedAt != nil, MemberCount: active, CrossProject: info.CrossProject, UpdatedAt: g.UpdatedAt}
-		// 点名数按「你」的已读游标算：unread 里点名了人类读者的条数
-		sum.Unread, sum.Mentioned, err = s.Store.GroupUnread(ctx, g.ID, model.ConversationReaderHuman, store.GroupHumanRef, time.Time{})
-		if err != nil {
-			return nil, err
-		}
-		if last, err := s.Store.GroupLastMessage(ctx, g.ID); err == nil && last != nil {
-			m := e.message(*last, nil)
-			sum.Last = &m
-			sum.Preview = Preview(m, 80)
 		}
 		out = append(out, sum)
 	}
 	return out, nil
+}
+
+// ProjectGroupSummaries 只列出「有成员属于这批工作流」的群（项目页的「群聊」页签，#291；workflowIDs 是项目的成员工作流）。
+// 顺序、未读、点名与最后一条的口径与 GroupSummaries 完全一致（共用 summarizeGroup）；每个群另带 ProjectMembers。
+// 跨项目的群（成员来自几个项目）会出现在每个相关项目里，CrossProject 照常标出。没有成员工作流时返回空列表，不读群。
+func (s *Service) ProjectGroupSummaries(ctx context.Context, workflowIDs []string, includeArchived bool) ([]GroupSummary, error) {
+	counts, err := s.Store.GroupMemberCounts(ctx, workflowIDs)
+	if err != nil {
+		return nil, err
+	}
+	out := []GroupSummary{}
+	if len(counts) == 0 {
+		return out, nil
+	}
+	groups, err := s.Store.ListGroups(ctx, includeArchived)
+	if err != nil {
+		return nil, err
+	}
+	for _, g := range groups {
+		n := counts[g.ID]
+		if n == 0 {
+			continue
+		}
+		sum, err := s.summarizeGroup(ctx, g)
+		if err != nil {
+			return nil, err
+		}
+		sum.ProjectMembers = n
+		if other := sum.agents - n; other > 0 {
+			sum.OtherMembers = other
+		}
+		out = append(out, sum)
+	}
+	return out, nil
+}
+
+// summarizeGroup 把一个群翻成列表里的一行（成员数、未读、点名数、最后一条）。
+func (s *Service) summarizeGroup(ctx context.Context, g model.Conversation) (GroupSummary, error) {
+	e, err := s.loadGroup(ctx, g.ID)
+	if err != nil {
+		return GroupSummary{}, err
+	}
+	info := e.info()
+	active, agents := 0, 0
+	for _, m := range info.Members {
+		if m.Left {
+			continue
+		}
+		active++
+		if m.Kind == model.MemberKindWorkflow {
+			agents++
+		}
+	}
+	sum := GroupSummary{ID: g.ID, Title: g.Title, Archived: g.ArchivedAt != nil, MemberCount: active, CrossProject: info.CrossProject, UpdatedAt: g.UpdatedAt, agents: agents}
+	// 点名数按「你」的已读游标算：unread 里点名了人类读者的条数
+	sum.Unread, sum.Mentioned, err = s.Store.GroupUnread(ctx, g.ID, model.ConversationReaderHuman, store.GroupHumanRef, time.Time{})
+	if err != nil {
+		return GroupSummary{}, err
+	}
+	if last, err := s.Store.GroupLastMessage(ctx, g.ID); err == nil && last != nil {
+		m := e.message(*last, nil)
+		sum.Last = &m
+		sum.Preview = Preview(m, 80)
+	}
+	return sum, nil
 }
 
 // ---- 发送与 Agent 读取 ----

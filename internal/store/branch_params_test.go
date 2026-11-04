@@ -498,15 +498,24 @@ func TestSessionParams_Async(t *testing.T) {
 		}
 	})
 
-	t.Run("开启过但没见过 hook：恢复被拒（冲突）", func(t *testing.T) {
+	t.Run("开启过但没见过 hook：照样能恢复，只是暂未生效，hook 出现后自动生效（#271）", func(t *testing.T) {
 		st := paramsFixture(t, model.ExposeParamsAll)
 		if err := st.DB().Create(&model.WorkflowMode{WorkflowID: "wf-b1", EverEnabled: true}).Error; err != nil {
 			t.Fatal(err)
 		}
-		_, err := st.ApplySessionParams(ctx, "wf-main", "wf-b1", SessionParamsPatch{Async: boolp(true)}, now)
-		wantBranchErr(t, err, ErrConflict, "hook")
-		if row := modeRow(t, st); row.AsyncEnabled {
-			t.Fatalf("被拒绝时不应开启: %+v", row)
+		res, err := st.ApplySessionParams(ctx, "wf-main", "wf-b1", SessionParamsPatch{Async: boolp(true)}, now)
+		if err != nil || len(res.Applied) != 1 {
+			t.Fatalf("没有 hook 也应能恢复用户开启过的: %+v %v", res, err)
+		}
+		if row := modeRow(t, st); !row.AsyncEnabled {
+			t.Fatalf("应恢复开启: %+v", row)
+		}
+		if st.IsAsyncEffective(ctx, "wf-b1", now) {
+			t.Fatalf("没有 hook 时恢复开启也只是暂未生效")
+		}
+		st.RecordHookSeen("wf-b1", now)
+		if !st.IsAsyncEffective(ctx, "wf-b1", now) {
+			t.Fatalf("hook 出现后应自动生效")
 		}
 	})
 }

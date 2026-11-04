@@ -28,6 +28,58 @@ type branchArgs struct {
 	Ref     string          `json:"ref,omitempty"`
 	Options looseStringList `json:"options,omitempty"`
 	Note    string          `json:"note,omitempty"`
+	// create（#271 / #264 I-3）：给新分支起的编号（放在 Branch 里）、项目目录与开放范围。开放范围只能收窄：
+	// ExposePreset 选一个预设做底（默认 collab），Expose 在它上面逐项改；比 collab 更宽的组合由 store 层拒绝。
+	BranchDirectory string           `json:"branch_directory,omitempty"`
+	ExposePreset    string           `json:"expose_preset,omitempty"`
+	Expose          *branchExposeArg `json:"expose,omitempty"`
+}
+
+// branchExposeArg 是 create 时逐项改开放范围的入参：没给的项沿用底（预设）的取值。
+type branchExposeArg struct {
+	History *string `json:"history,omitempty"`
+	Decide  *bool   `json:"decide,omitempty"`
+	Say     *bool   `json:"say,omitempty"`
+	Params  *string `json:"params,omitempty"`
+	Launch  *bool   `json:"launch,omitempty"`
+	Tasks   *string `json:"tasks,omitempty"`
+}
+
+// resolveCreateExpose 把 create 的 expose_preset / expose 合成一份完整的开放范围；两样都没给返回 nil（由 store 用默认的 collab）。
+// 这里只做「合成」，取值是否合法、是否比上限更宽由 store 层统一把关（人在网页上建不受上限限制，同一个入口两边共用）。
+func resolveCreateExpose(preset string, ov *branchExposeArg) (*model.BranchExpose, error) {
+	preset = strings.TrimSpace(preset)
+	if preset == "" && ov == nil {
+		return nil, nil
+	}
+	if preset == "" {
+		preset = model.ExposePresetCollab
+	}
+	base, ok := model.BranchExposePreset(preset)
+	if !ok {
+		return nil, store.NewInvalidInputError("expose_preset 只能是 visible / collab / managed（managed 比协作更宽，Agent 建分支时用不了）")
+	}
+	if ov != nil {
+		if ov.History != nil {
+			base.History = strings.TrimSpace(*ov.History)
+		}
+		if ov.Decide != nil {
+			base.Decide = *ov.Decide
+		}
+		if ov.Say != nil {
+			base.Say = *ov.Say
+		}
+		if ov.Params != nil {
+			base.Params = strings.TrimSpace(*ov.Params)
+		}
+		if ov.Launch != nil {
+			base.Launch = *ov.Launch
+		}
+		if ov.Tasks != nil {
+			base.Tasks = strings.TrimSpace(*ov.Tasks)
+		}
+	}
+	return &base, nil
 }
 
 // looseStringList 容忍模型把选项 id 写成各种样子：["a","b"]、"a"、"a,b"、["a, b"]。
@@ -151,11 +203,29 @@ func branchExposeView(e model.BranchExpose) map[string]any {
 // branchAssignView 是分支的「派单」概况给主会话看的样子：开没开、是否同在一张项目板上，以及下一步怎么做（只写事实与可做的事）。
 func branchAssignView(a *store.BranchAssign, branch string) map[string]any {
 	v := map[string]any{"open": a.Open, "board_shared": a.BoardShared}
+	if !a.BoardShared {
+		// 不在同一张板上时把「为什么」一并给出：board_reason 是分支一侧的归板原因（pinned_by_tasks / pinned_by_modules / project_dir，
+		// 以及主会话自己不在项目板上时的 inherited——分支沿用主会话的板，#284；dir_not_registered / no_session_dir 是没有关系时的说法），
+		// main_board_reason 只在问题出在主会话自己一侧时才有。
+		if a.BoardReason != "" {
+			v["board_reason"] = a.BoardReason
+		}
+		if a.MainBoardReason != "" {
+			v["main_board_reason"] = a.MainBoardReason
+		}
+		if a.BoardNote != "" {
+			v["board_note"] = a.BoardNote
+		}
+	}
 	switch {
 	case !a.Open:
 		v["how"] = "用户还没有打开这个分支的「任务」派单：请他在分支会话页的「分支」面板里把「任务」打开（打开不需要再输密码），之后才能把你自己建的任务指派给它；现在可以用 branch(action: \"say\") 把事情告诉它"
 	case !a.BoardShared:
-		v["how"] = "「任务」派单已打开，但它和你不在同一张任务板上（派单要求同一个项目的板）：要么它还没有会话（分支里的 Agent 连上 RelayMesh 之后才有），要么它的会话目录没有登记进你所在的项目——请用户在项目页把目录登记进你所在的项目，之后才能派单；现在可以用 branch(action: \"say\") 把事情告诉它"
+		facts := ""
+		if a.BoardNote != "" {
+			facts = a.BoardNote + "。"
+		}
+		v["how"] = "「任务」派单已打开，但它和你不在同一张任务板上（派单要求同一个项目的板）：" + facts + a.NotSharedAdvice("你所在的项目") + "；现在可以用 branch(action: \"say\") 把事情告诉它"
 	default:
 		v["how"] = "给你自己建的任务设 assignee: \"" + branch + "\"（task_create / task_update / task_board 的 batch 都行）就是派单，只限你自己建的任务；它接取、交付后由你验收（claim=accept_delivery）；派完用 branch(action: \"say\") 告诉它，它下次调用 RelayMesh 时会在回执 board: 行里看到"
 	}
@@ -191,7 +261,7 @@ func branchLaunchView(l *store.BranchLaunch) map[string]any {
 	case l.Presets == 0:
 		v["how"] = "「启动」已打开，但还没有指向这个分支的续聊预设：请用户在分支的会话页「运行」里为它创建（或点「启用 Agent」），之后用 preset_run 唤醒它"
 	default:
-		v["how"] = "preset_run(action: \"run\", preset: \"" + l.Preset + "\") 唤醒它；先 preset_run(action: \"list\") 看此刻能不能运行（还要你是项目管理 Agent、凭据带「启动」权限）"
+		v["how"] = "preset_run(action: \"run\", preset: \"" + l.Preset + "\") 唤醒它（在预设指定的主机上用续聊命令把它的智能体拉起来接着干活）；先 preset_run(action: \"list\") 看此刻能不能运行（还要你是项目管理 Agent、凭据带「启动」权限）。只想留话、不必让它马上动手：用 branch(action: \"say\")，它下次调用 RelayMesh 时会读到，不会被叫醒"
 	}
 	return v
 }
@@ -268,6 +338,9 @@ func (s *Server) branchList(ctx context.Context, a branchArgs) (any, error) {
 			if b.Assign != nil {
 				item["assign"] = branchAssignView(b.Assign, b.BranchWorkflowID)
 			}
+			if len(b.Readiness) > 0 {
+				item["readiness"] = b.Readiness
+			}
 			items = append(items, item)
 		}
 		out := map[string]any{
@@ -304,24 +377,67 @@ func (s *Server) branchCreate(ctx context.Context, a branchArgs) (any, error) {
 	if s.cfg != nil {
 		host = s.cfg.HostName
 	}
+	// create 里 branch 参数的意思是「给新分支起的编号」（可不给，不给由系统生成）；其余动作里它是已有分支的编号。
+	expose, err := resolveCreateExpose(a.ExposePreset, a.Expose)
+	if err != nil {
+		return nil, err
+	}
 	res, err := s.store.CreateWebWorkflow(ctx, store.CreateWebWorkflowInput{
-		Title:       title,
-		EnvHostName: host,
-		Branch:      &store.CreateWebBranchSpec{ParentWorkflowID: a.WorkflowID, CreatedBy: model.BranchCreatedByAgent(a.WorkflowID)},
+		Title:            title,
+		WorkflowID:       strings.TrimSpace(a.Branch),
+		ProjectDirectory: a.BranchDirectory,
+		EnvHostName:      host,
+		Branch:           &store.CreateWebBranchSpec{ParentWorkflowID: a.WorkflowID, CreatedBy: model.BranchCreatedByAgent(a.WorkflowID), Expose: expose},
 	})
 	if err != nil {
 		return nil, err
 	}
 	s.emitBranchEvent(branchChangedEvent, map[string]any{"parent": a.WorkflowID, "branch": res.Session.WorkflowID, "change": "created"})
-	return map[string]any{
+	out := map[string]any{
 		"ok":           true,
 		"branch":       res.Session.WorkflowID,
 		"title":        title,
 		"expose":       branchExposeView(res.Branch.Expose),
 		"start_prompt": res.StartPrompt,
 		"next":         "把 start_prompt 交给将在这个分支里干活的 Agent（或请用户在新窗口里启动它）；它用 branch 里这个 workflow_id 连上 RelayMesh 就算入伙。分支的话用 branch(action: \"read\") 读、用 branch(action: \"say\") 发。",
-	}, nil
+	}
+	if res.Session.ProjectDirectory != "" {
+		out["project_directory"] = res.Session.ProjectDirectory
+	}
+	// 新分支此刻哪些能力还没就绪（多半是用户才能在网页里打开的开放范围，或目录不在同一个项目里导致不同板）：建完当场告诉主会话，不用再去 list 里找。
+	if briefs := s.store.BranchBriefs(ctx, []model.WorkflowBranch{*res.Branch}); len(briefs) == 1 {
+		if len(briefs[0].Readiness) > 0 {
+			out["readiness"] = briefs[0].Readiness
+		}
+		// 先后顺序：任务一旦建出来就钉住所在的板，之后登记目录也换不了；所以不同板的新分支要先把板的问题解决、再开工建任务。
+		// 分支默认沿用主会话的板（#284），Agent 建的分支又只能落在没登记的目录或主会话自己的项目里，所以新分支不同板基本只会是
+		// 「主会话自己不在项目任务板上」。
+		if as := briefs[0].Assign; as != nil && !as.BoardShared {
+			out["board_tip"] = boardOrderTipFor(as)
+		}
+	}
+	return out, nil
 }
+
+// boardOrderTipFor 是新分支还没和主会话落在同一张项目板上时的先后顺序提醒（见 store.BoardWhy：已有任务会把工作流钉在原来的板上）。
+// 问题出在主会话没落在项目板上、而且还没被任务钉住时，登记主会话的目录就能解决，说清先后顺序；其余情形登记目录未必有用，
+// 只指向 readiness 里写明的原因与下一步，不乱给建议。
+func boardOrderTipFor(as *store.BranchAssign) string {
+	if as.MainBoardReason != "" && !store.IsBoardPinned(as.MainBoardReason) {
+		return boardOrderTip
+	}
+	return boardOrderTipGeneric
+}
+
+// boardOrderTip：分支沿用你所在的板，而你自己不在项目任务板上。
+const boardOrderTip = "任务板的先后顺序：分支默认沿用你所在的任务板，派单要求双方在同一个项目的板上；而你自己现在不在项目任务板上，" +
+	"任务或规划节点一旦建出来就钉在当时所在的板上，之后再登记目录也不会自动换板。" +
+	"所以请先让用户把你自己的会话目录登记进项目，登记完成之前你和分支都不要建任务或规划节点（建了的话，任务会从 #1 单独编号，也派不了单）；" +
+	"登记之后没有自己任务的分支会自动沿用项目板，不需要再登记分支的目录。"
+
+// boardOrderTipGeneric：原因不是「主会话还没登记目录」，具体原因与下一步看 readiness 里 assign 的 missing。
+const boardOrderTipGeneric = "任务板的先后顺序：派单要求分支和你在同一个项目的板上，目前不满足，具体原因与下一步见 readiness 里 assign 的 missing 与 branch list 里的 assign.how；" +
+	"任务或规划节点一旦建出来就钉在当时所在的板上，之后再登记目录也不会自动换板，所以板的问题没解决之前，不要先建任务或规划节点。"
 
 func (s *Server) branchSay(ctx context.Context, a branchArgs) (any, error) {
 	if !s.inboxConfig(ctx).Enabled {

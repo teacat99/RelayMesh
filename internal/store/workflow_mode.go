@@ -81,9 +81,9 @@ type ModePatch struct {
 
 // UpdateWorkflowMode 开关异步对话 / 选档位。
 //
-// 开启需要「环境允许」：这个工作流至少被服务端见过一次 hook（即使现在已经过期——过期只会让它降级，
-// 用户可以先开着，等 hook 回来自动生效）。从没见过 hook 说明编辑器里根本没装，此时开启没有意义，
-// 返回冲突并让界面引导安装。关闭永远允许。
+// 开启不再要求先见过 hook（#271）：用户可以提前开着。没见过 hook、或 hook 已过期时，有效模式（asyncmode.Evaluate）
+// 一律是同步，原因记作 no_hook / hook_stale，回执里写「已开启但暂未生效」；hook 一出现就自动转成异步，
+// 不需要再操作一次。关闭永远允许，关掉之后与从没开过时的行为一致。
 func (s *Store) UpdateWorkflowMode(ctx context.Context, workflowID string, patch ModePatch, now time.Time) (ModeInfo, error) {
 	wf := strings.TrimSpace(workflowID)
 	if wf == "" {
@@ -118,9 +118,6 @@ func (s *Store) UpdateWorkflowMode(ctx context.Context, workflowID string, patch
 		if patch.Enabled != nil {
 			switch {
 			case *patch.Enabled && !row.AsyncEnabled:
-				if _, seen := s.HookLastSeen(wf); !seen {
-					return NewConflictError("还没有收到这个工作流的编辑器 hook 事件，不能开启异步对话：先安装 hook（芯片弹层里有安装命令），让智能体调用一次工具后再试", 0)
-				}
 				row.AsyncEnabled = true
 				row.EverEnabled = true
 				t := now

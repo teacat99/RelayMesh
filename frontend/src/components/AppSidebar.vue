@@ -13,8 +13,30 @@ import { useTerminalStore } from '../stores/terminal'
 import { useWorkItemStore } from '../stores/workItems'
 import { useAgentStateStore } from '../stores/agentState'
 import { useChatStore } from '../stores/chat'
+import { useGlobalSearchStore } from '../stores/globalSearch'
+import { useSearchContext } from '../composables/useSearchContext'
 import { useBranchStore } from '../stores/branches'
 import { arrangeBranchTree } from '../lib/branch'
+import { useSidebarOrderStore } from '../stores/sidebarOrder'
+import {
+  orderKey,
+  planDrop,
+  planMove,
+  siblingsOf,
+  sortByManualOrder,
+  summarizeAttentionEdges,
+  type AttentionEdges,
+  type AttentionLevel,
+  type AttentionRow,
+  type DisplayRow,
+  type EdgeSummary,
+  type MoveTo
+} from '../lib/sidebarOrder'
+import { useSidebarReorder } from '../composables/useSidebarReorder'
+import { useSharedNow } from '../composables/useSessionTimer'
+import { useSidebarSessionStatus } from '../composables/useSidebarSessionStatus'
+import { keyNoticeCountOf } from '../lib/keyNotice'
+import { workflowRoundStatus } from '../lib/newSession'
 import SidebarSessions from './sidebar/SidebarSessions.vue'
 import SidebarGroups from './sidebar/SidebarGroups.vue'
 import SidebarProjects from './sidebar/SidebarProjects.vue'
@@ -45,6 +67,7 @@ import {
   Radio,
   Settings,
   Search,
+  ScanSearch,
   Clock,
   FolderGit2,
   Workflow,
@@ -61,11 +84,19 @@ import {
   PanelLeftClose,
   Hash,
   ListChecks,
-  MessageSquarePlus
+  MessageSquarePlus,
+  Server,
+  ArrowUp,
+  ArrowDown,
+  ArrowUpToLine,
+  ArrowDownToLine,
+  ArrowUpDown,
+  GripVertical
 } from 'lucide-vue-next'
 import type { FeedbackSession, TaskSummary } from '../api/types'
 import SidebarItemCard from './sidebar/SidebarItemCard.vue'
 import RenameSessionDialog from './sidebar/RenameSessionDialog.vue'
+import EditHostDialog from './sidebar/EditHostDialog.vue'
 import NewSessionDialog from './sidebar/NewSessionDialog.vue'
 import { toast } from 'vue-sonner'
 
@@ -102,6 +133,8 @@ const workStore = useWorkItemStore()
 const agentStateStore = useAgentStateStore()
 const workSummary = computed(() => summarizeCounts(workStore.globalCounts))
 const router = useRouter()
+const globalSearchStore = useGlobalSearchStore()
+const searchContext = useSearchContext()
 
 // ExecMesh 模式切换器只在服务端总闸开启（已设登录密码等）时出现；登录态确认后再读取，避免未登录时触发 401。
 watch(
@@ -119,6 +152,12 @@ function handleOpenSettings() {
   } else {
     settingsStore.openSettings()
   }
+}
+
+// 全局搜索（#266）：跨文档 / 任务 / 确认项 / 会话 / 群聊；快捷键 Ctrl+K 在 composables/useGlobalSearchShortcut.ts
+function handleOpenGlobalSearch() {
+  emit('closeMobile')
+  globalSearchStore.open(searchContext())
 }
 
 function handleOpenWork() {
@@ -197,7 +236,7 @@ function openContextMenu(e: MouseEvent, item: UnifiedItem) {
   e.stopPropagation()
   
   const menuWidth = 175
-  const menuHeight = 210
+  const menuHeight = 340 // 含「上移 / 下移 / 移到最上 / 移到最下」四项（#318）
   let x = e.clientX
   let y = e.clientY
   
@@ -239,6 +278,18 @@ function handleContextRename() {
   if (!item || item.type !== 'feedback') return
   renamingItem.value = item
   renameDialogOpen.value = true
+}
+
+// 编辑主机（#299）：为一个会话固定主机，或清除固定。只有有工作流编号的会话才有「主机」可固定
+const editHostOpen = ref(false)
+const editHostItem = ref<UnifiedItem | null>(null)
+
+function handleContextEditHost() {
+  const item = contextMenu.value.item
+  closeContextMenu()
+  if (!item || item.type !== 'feedback' || !item.workflow_id) return
+  editHostItem.value = item
+  editHostOpen.value = true
 }
 
 async function handleRenameSubmit(newTitle: string) {
@@ -295,7 +346,8 @@ async function handleContextCopyDirectory() {
   }
 }
 
-const allItems = computed<UnifiedItem[]>(() => {
+// 全部条目（含已归档），还没排序：排序由下面的 allItems 决定（手动顺序，或手动顺序还没生效时的旧规则）。
+const unsortedItems = computed<UnifiedItem[]>(() => {
   const items: UnifiedItem[] = []
 
   // 1. Feedback sessions: 按 workflow_id (若无则以 session_id) 聚合展示，实现一个 Workflow 对应侧边栏一个统一条目
@@ -373,10 +425,14 @@ const allItems = computed<UnifiedItem[]>(() => {
     })
   }
 
-  // 排序规则 (D-141)：
-  // 1. 置顶 (Pinned) 绝对优先
-  // 2. 当日会话位置稳定法则：在当天，出现新消息不从下向上跳转顺序，严格以初始创建时间 (first_created_at) 锁定相对排位
-  return items.sort((a, b) => {
+  return items
+})
+
+// 旧的排序规则 (D-141)：置顶绝对优先 → 最新一轮所在的自然日（新的一天整体排上面）→ 同日按初次创建时间 → 最新一轮时间。
+// #318 之后顺序改成「数据」（手动顺序，存在服务器上），这套规则只在手动顺序还没生效时使用：
+// 升级当天、服务器上还没有顺序、读取失败又没有本机缓存——此时的排法与以前一字不差，不会让人先看到一次错乱。
+function legacySort(items: UnifiedItem[]): UnifiedItem[] {
+  return [...items].sort((a, b) => {
     const aPin = isPinned(a.id) ? 1 : 0
     const bPin = isPinned(b.id) ? 1 : 0
     if (aPin !== bPin) return bPin - aPin
@@ -403,7 +459,27 @@ const allItems = computed<UnifiedItem[]>(() => {
 
     return bLatest - aLatest
   })
-})
+}
+
+// ───────────────────────── 手动顺序（#318，D-470）─────────────────────────
+// 顺序只被两件事改变：你拖动 / 用菜单移动，或者出现新会话（默认排在最上面）。日期、活跃度、待确认、状态都不再影响排位。
+// 置顶仍是展示时的分组（本机偏好）：置顶的在前，两组各自保持手动顺序里的相对次序。
+const orderStore = useSidebarOrderStore()
+orderStore.bindItems(() => unsortedItems.value)
+
+const allItems = computed<UnifiedItem[]>(() =>
+  orderStore.active ? sortByManualOrder(unsortedItems.value, orderStore.keys, isPinned) : legacySort(unsortedItems.value)
+)
+
+// 升级当天：服务器上还没有手动顺序时，会话与任务都完整取到之后把当前排法（旧规则）写上去一次，之后旧规则不再参与排序
+const orderInputsReady = computed(() => sessionStore.sessionsListLoaded && taskStore.tasksLoaded)
+watch(
+  [() => orderStore.loaded, () => orderStore.version, orderInputsReady],
+  () => {
+    void orderStore.trySnapshot(orderInputsReady.value)
+  },
+  { immediate: true }
+)
 
 // 新建会话弹窗关闭后进入新会话：走与点侧栏卡片同一条路径（FeedbackView 的 handleSelectItem 负责回到会话页、选中、滚到底部、
 // 手机上收起抽屉）。占位会话在弹窗建好时就已补丁进列表，这里等一帧让侧栏条目算出来再找它。
@@ -488,7 +564,213 @@ function handleListScroll(e: Event) {
       visibleCount.value = Math.min(visibleCount.value + 20, listItems.value.length)
     }
   }
+  scheduleEdgeMeasure()
 }
+
+// ───────────────────────── 拖动排序与菜单移动（#318）─────────────────────────
+// 只在「全部」且没有搜索时可重排：过滤 / 搜索结果里的「兄弟」不完整，落点没有明确含义。
+const canReorder = computed(() => orderStore.active && filterType.value === 'all' && !searchQuery.value.trim())
+
+// 手机 / 粗指针：整张卡上的触摸要留给列表滚动与长按菜单（Android 的长按会触发 contextmenu），所以用「整理」模式显示把手，触摸只能从把手拖
+const compactLayout = ref(false)
+function refreshCompactLayout() {
+  compactLayout.value = window.innerWidth < 768 || !!window.matchMedia?.('(pointer: coarse)').matches
+}
+const reorderMode = ref(false)
+watch(canReorder, ok => {
+  if (!ok) {
+    reorderMode.value = false
+    cancelDrag()
+  }
+})
+watch(
+  () => props.mobileOpen,
+  open => {
+    if (!open) reorderMode.value = false
+  }
+)
+
+/** 点卡片：整理模式下不进会话（整理时手指常碰到卡片，进了会话抽屉就收起、整理被打断；点「完成」退出整理后恢复）。 */
+function onSelectItem(item: UnifiedItem) {
+  if (reorderMode.value) return
+  emit('selectItem', item)
+}
+
+/** 嵌套在主会话下面的分支：它所挂靠的主会话的键（顶层行为 null）。 */
+function nestedParentKeyOf(item: UnifiedItem): string | null {
+  if (!branchTree.value.nested.has(item.id) || !item.workflow_id) return null
+  const rel = branchStore.index.byBranch.get(item.workflow_id)
+  return rel ? `feedback:${rel.parent_workflow_id}` : null
+}
+
+// 当前展示的全部行（含还没渲染进 25 条窗口的）：同级兄弟按它算
+const displayRows = computed<DisplayRow[]>(() =>
+  listItems.value.map(item => ({ key: orderKey(item), pinned: isPinned(item.id), parentKey: nestedParentKeyOf(item) }))
+)
+
+const listScroller = ref<HTMLElement | null>(null)
+const listWrapper = ref<HTMLElement | null>(null)
+const {
+  drag: dragView,
+  begin: beginDrag,
+  cancel: cancelDrag
+} = useSidebarReorder({
+  scroller: () => listScroller.value,
+  wrapper: () => listWrapper.value,
+  enabled: () => canReorder.value,
+  siblingsOf: key => siblingsOf(displayRows.value, key),
+  commit: (key, slot) => {
+    const op = planDrop(siblingsOf(displayRows.value, key), key, slot)
+    if (op) orderStore.move(op)
+  }
+})
+
+function handleDragStart(event: PointerEvent, item: UnifiedItem, source: 'card' | 'handle') {
+  beginDrag(event, orderKey(item), item.title, source)
+}
+
+function isDraggingItem(item: UnifiedItem): boolean {
+  return !!dragView.value?.active && dragView.value.key === orderKey(item)
+}
+
+// 右键菜单里的「上移 / 下移 / 移到最上 / 移到最下」：在同级兄弟里移动（与拖动同一套规则）
+const contextMoves = computed(() => {
+  const item = contextMenu.value.item
+  if (!item || !canReorder.value) return null
+  const key = orderKey(item)
+  const siblings = siblingsOf(displayRows.value, key)
+  const moves = {
+    up: !!planMove(siblings, key, 'up'),
+    down: !!planMove(siblings, key, 'down'),
+    top: !!planMove(siblings, key, 'top'),
+    bottom: !!planMove(siblings, key, 'bottom')
+  }
+  return moves.up || moves.down || moves.top || moves.bottom ? moves : null
+})
+
+function handleContextMove(to: MoveTo) {
+  const item = contextMenu.value.item
+  closeContextMenu()
+  if (!item) return
+  const key = orderKey(item)
+  const op = planMove(siblingsOf(displayRows.value, key), key, to)
+  if (op) orderStore.move(op)
+}
+
+// ───────────────────────── 看不见的「在等你」提醒（用户 #5364 备注）─────────────────────────
+// 手动顺序不再把「在等你」的会话顶到前面，它们可能沉在列表下面、滚出可视区，甚至还没渲染进 25 条的窗口。
+// 列表上 / 下边缘各有一个提示条：「↑ / ↓ N 个在等你」（没有等你的才退一步说「有新消息」）；点一下滚到最近的那个并闪一下。
+// 只统计当前看不见的行；正在看的那一个不提醒。
+const sharedNow = useSharedNow()
+const sidebarStatus = useSidebarSessionStatus()
+// 只在十秒的格子上取整：这里要的是「会话级状态」是不是「等待您」，不需要每秒重算一遍几百行
+const attentionNow = computed(() => Math.floor(sharedNow.value / 10_000) * 10_000)
+
+function attentionLevelOf(item: UnifiedItem, nowMs: number): AttentionLevel | null {
+  if (isItemActive(item)) return null
+  if (item.type === 'task') {
+    if (item.status === 'waiting_for_feedback') return 'waiting'
+    return (item.unread_count || 0) > 0 ? 'unread' : null
+  }
+  if (item.status === 'archived') return null
+  if (item.workflow_id) {
+    const status = sidebarStatus.statusFor(item.workflow_id, workflowRoundStatus(item.raw as { session_id?: string }, item.status), nowMs)
+    if (status?.key === 'waiting') return 'waiting'
+  } else if (item.status === 'pending') {
+    return 'waiting'
+  }
+  if (keyNoticeCountOf(sessionStore.keyNoticeCounts, item.workflow_id) > 0) return 'waiting'
+  if (chatStore.unreadOf(item.workflow_id) > 0) return 'unread'
+  return null
+}
+
+const attentionLevels = computed(() => {
+  const levels = new Map<string, AttentionLevel>()
+  for (const item of listItems.value) {
+    const level = attentionLevelOf(item, attentionNow.value)
+    if (level) levels.set(orderKey(item), level)
+  }
+  return levels
+})
+
+const noEdges = (): AttentionEdges => ({
+  above: { count: 0, waiting: 0, unread: 0, nearestKey: null, tone: null },
+  below: { count: 0, waiting: 0, unread: 0, nearestKey: null, tone: null }
+})
+const edges = ref<AttentionEdges>(noEdges())
+const sameEdge = (a: EdgeSummary, b: EdgeSummary) =>
+  a.count === b.count && a.waiting === b.waiting && a.unread === b.unread && a.nearestKey === b.nearestKey && a.tone === b.tone
+
+let edgeFrame: number | null = null
+function scheduleEdgeMeasure() {
+  if (edgeFrame !== null) return
+  edgeFrame = requestAnimationFrame(() => {
+    edgeFrame = null
+    measureEdges()
+  })
+}
+
+function measureEdges() {
+  const el = listScroller.value
+  let next = noEdges()
+  if (el && attentionLevels.value.size > 0) {
+    const area = el.getBoundingClientRect()
+    const boxes = new Map<string, { top: number; bottom: number }>()
+    for (const row of Array.from(el.querySelectorAll<HTMLElement>('[data-item-key]'))) {
+      const r = row.getBoundingClientRect()
+      boxes.set(row.dataset.itemKey as string, { top: r.top - area.top + el.scrollTop, bottom: r.bottom - area.top + el.scrollTop })
+    }
+    const rows: AttentionRow[] = listItems.value.map(item => {
+      const key = orderKey(item)
+      const box = boxes.get(key)
+      return { key, level: attentionLevels.value.get(key) ?? null, top: box?.top ?? null, bottom: box?.bottom ?? null }
+    })
+    next = summarizeAttentionEdges(rows, el.scrollTop, el.scrollTop + el.clientHeight)
+  }
+  if (!sameEdge(edges.value.above, next.above) || !sameEdge(edges.value.below, next.below)) edges.value = next
+}
+
+watch([attentionLevels, listItems, visibleCount, () => !!dragView.value?.active], () => nextTick(scheduleEdgeMeasure))
+
+function edgeText(edge: EdgeSummary, dir: 'above' | 'below'): string {
+  const arrow = dir === 'above' ? '↑' : '↓'
+  return edge.tone === 'waiting' ? `${arrow} ${edge.waiting} 个在等你` : `${arrow} ${edge.unread} 个有新消息`
+}
+
+function edgeTitle(edge: EdgeSummary, dir: 'above' | 'below'): string {
+  const parts: string[] = []
+  if (edge.waiting > 0) parts.push(`${edge.waiting} 个在等你`)
+  if (edge.unread > 0) parts.push(`${edge.unread} 个有未读消息`)
+  return `${dir === 'above' ? '上方' : '下方'}看不见的会话里有 ${parts.join('、')}，点击跳到最近的一个`
+}
+
+const flashKey = ref<string | null>(null)
+let flashTimer: number | null = null
+
+async function jumpToItem(key: string | null) {
+  if (!key) return
+  const index = listItems.value.findIndex(item => orderKey(item) === key)
+  if (index < 0) return
+  // 还没渲染进窗口的先把窗口撑到它
+  if (index >= visibleCount.value) visibleCount.value = Math.min(listItems.value.length, index + 6)
+  await nextTick()
+  const scroller = listScroller.value
+  const row = scroller && Array.from(scroller.querySelectorAll<HTMLElement>('[data-item-key]')).find(el => el.dataset.itemKey === key)
+  if (!scroller || !row) return
+  const area = scroller.getBoundingClientRect()
+  const rect = row.getBoundingClientRect()
+  const top = rect.top - area.top + scroller.scrollTop - (scroller.clientHeight - rect.height) / 2
+  const reduceMotion = !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+  scroller.scrollTo({ top: Math.max(0, top), behavior: reduceMotion ? 'auto' : 'smooth' })
+  flashKey.value = key
+  if (flashTimer !== null) window.clearTimeout(flashTimer)
+  flashTimer = window.setTimeout(() => {
+    flashKey.value = null
+    flashTimer = null
+  }, 1400)
+}
+
+let edgeObserver: ResizeObserver | null = null
 
 // 侧栏卡上的计时、状态都由 SidebarItemCard / SidebarItemTimer 自己订阅共享秒级时钟（#215），这里不再保留
 // 一个每秒走一下、再当 prop 灌给每张卡的 now（那会让每张卡每秒都整张重画），也不再留已无人调用的旧计时 / 时间格式化函数。
@@ -524,6 +806,15 @@ function isItemActive(item: UnifiedItem): boolean {
 }
 
 onMounted(async () => {
+  // 手动顺序（#318）：读一次服务器上的顺序（之后靠实时事件与连上之后的补取保持新）；布局与列表尺寸变化时重算窗口 / 边缘提醒
+  orderStore.ensureLoaded()
+  refreshCompactLayout()
+  window.addEventListener('resize', refreshCompactLayout)
+  if (listScroller.value && typeof ResizeObserver !== 'undefined') {
+    edgeObserver = new ResizeObserver(scheduleEdgeMeasure)
+    edgeObserver.observe(listScroller.value)
+  }
+  scheduleEdgeMeasure()
   // 会话卡的会话级状态（#159）要用 Agent 状态（hook）：页头 / 工具栏没挂载的页面里也得有人去取一次；已取到过不会重复请求
   agentStateStore.ensureFresh()
   // 分支关系（#236）：侧栏的分支树要用；整表一次取回，同时只有一个在途请求，之后靠实时流校准。取不到就当没有分支（列表照旧）
@@ -540,6 +831,11 @@ onMounted(async () => {
 
 onUnmounted(() => {
   window.removeEventListener('click', closeContextMenu)
+  window.removeEventListener('resize', refreshCompactLayout)
+  edgeObserver?.disconnect()
+  edgeObserver = null
+  if (edgeFrame !== null) cancelAnimationFrame(edgeFrame)
+  if (flashTimer !== null) window.clearTimeout(flashTimer)
 })
 </script>
 
@@ -675,12 +971,41 @@ onUnmounted(() => {
           >
             {{ ft.label }}
           </button>
+          <!-- 顺序没能保存到服务器（网络 / 服务器错误）：已在本机生效，会自动重试（#318） -->
+          <span
+            v-if="orderStore.unsynced"
+            class="ml-auto inline-flex items-center gap-1 text-[10px] px-1 py-0.5 text-amber-700 dark:text-amber-400"
+            data-testid="sidebar-order-unsynced"
+            title="会话顺序还没有保存到服务器：已在本机生效，会自动重试。重试用完仍失败时，再拖动一次即可重新保存。"
+          >
+            <i class="size-1.5 rounded-full bg-amber-500" aria-hidden="true" />顺序未同步
+          </span>
+          <!-- 手机 / 粗指针：「整理」模式显示把手，触摸只能从把手拖（整张卡上的触摸留给滚动与长按菜单）。桌面直接拖卡片，不需要它 -->
+          <button
+            v-if="canReorder && compactLayout"
+            type="button"
+            class="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-xs transition-all font-medium"
+            :class="[
+              orderStore.unsynced ? '' : 'ml-auto',
+              reorderMode ? 'bg-primary text-primary-foreground shadow-2xs' : 'text-muted-foreground hover:bg-muted/70'
+            ]"
+            data-testid="sidebar-reorder-toggle"
+            :aria-pressed="reorderMode"
+            title="整理顺序：显示把手，拖动把手调整会话的顺序"
+            @click="reorderMode = !reorderMode"
+          >
+            <ArrowUpDown class="w-3 h-3" />{{ reorderMode ? '完成' : '整理' }}
+          </button>
         </div>
       </div>
 
       <!-- 3. Scrollable Unified Sessions & Tasks List (支持动态分批加载，待确认会话在其专属卡片右侧提供精准取消) -->
+      <!-- 外层 relative：拖动时的落点指示线、列表上 / 下边缘的「在等你」提示条都画在它上面，不随列表滚动（#318） -->
+      <div ref="listWrapper" class="relative flex-1 min-h-0 flex flex-col">
       <div
-        class="flex-1 overflow-y-auto p-2 space-y-1 no-scrollbar scrollbar-none"
+        ref="listScroller"
+        data-testid="sidebar-list"
+        class="flex-1 min-h-0 overflow-y-auto p-2 space-y-1 no-scrollbar scrollbar-none"
         @scroll="handleListScroll"
       >
         <!-- 简略列表第一次取数还没结果：还不知道有没有会话，画几张占位卡而不是「暂无匹配」（#186 Q117 a 的延伸；取数失败也算有结果，回到空状态） -->
@@ -715,10 +1040,16 @@ onUnmounted(() => {
           :is-branch="isBranchItem(item)"
           :branch-count="branchTree.childCount.get(item.id)"
           :branch-collapsed="!!item.workflow_id && branchStore.collapsed.has(item.workflow_id)"
-          @select="emit('selectItem', item)"
+          :parent-key="nestedParentKeyOf(item) ?? undefined"
+          :reorderable="canReorder"
+          :reorder-mode="reorderMode"
+          :dragging="isDraggingItem(item)"
+          :flash="flashKey === orderKey(item)"
+          @select="onSelectItem"
           @contextmenu="openContextMenu"
           @cancel="id => sessionStore.cancelSession(id)"
           @toggle-branches="branchStore.toggleCollapsed"
+          @drag-start="handleDragStart"
         />
 
         <!-- 动态加载指示 (当列表较长时展示) -->
@@ -733,6 +1064,50 @@ onUnmounted(() => {
             已加载全部 {{ listItems.length }} 条记录
           </span>
         </div>
+      </div>
+
+      <!-- 看不见的「在等你」提示条（#318，用户 #5364 备注）：手动顺序不再把在等你的会话顶到前面，沉下去 / 滚出可视区的由这里提醒；点一下滚到最近的那个。拖动中不显示 -->
+      <div class="pointer-events-none absolute inset-x-0 top-1 z-10 flex justify-center">
+        <button
+          v-if="!dragView?.active && edges.above.count > 0"
+          type="button"
+          class="pointer-events-auto inline-flex items-center rounded-full border px-2.5 py-0.5 text-[10px] font-mono font-medium shadow-float cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          :class="edges.above.tone === 'waiting'
+            ? 'border-amber-600/60 bg-amber-100 text-amber-900 dark:border-amber-400/60 dark:bg-amber-950 dark:text-amber-200'
+            : 'border-primary/40 bg-card text-primary'"
+          data-testid="sidebar-edge-above"
+          :data-tone="edges.above.tone ?? undefined"
+          :title="edgeTitle(edges.above, 'above')"
+          @click="jumpToItem(edges.above.nearestKey)"
+        >
+          {{ edgeText(edges.above, 'above') }}
+        </button>
+      </div>
+      <div class="pointer-events-none absolute inset-x-0 bottom-1 z-10 flex justify-center">
+        <button
+          v-if="!dragView?.active && edges.below.count > 0"
+          type="button"
+          class="pointer-events-auto inline-flex items-center rounded-full border px-2.5 py-0.5 text-[10px] font-mono font-medium shadow-float cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          :class="edges.below.tone === 'waiting'
+            ? 'border-amber-600/60 bg-amber-100 text-amber-900 dark:border-amber-400/60 dark:bg-amber-950 dark:text-amber-200'
+            : 'border-primary/40 bg-card text-primary'"
+          data-testid="sidebar-edge-below"
+          :data-tone="edges.below.tone ?? undefined"
+          :title="edgeTitle(edges.below, 'below')"
+          @click="jumpToItem(edges.below.nearestKey)"
+        >
+          {{ edgeText(edges.below, 'below') }}
+        </button>
+      </div>
+
+      <!-- 拖动排序的落点指示线（#318）：放回原位 / 没有可去处时不画 -->
+      <div
+        v-if="dragView?.active && dragView.indicatorTop !== null"
+        class="pointer-events-none absolute inset-x-2 z-20 -mt-px h-0.5 rounded-full bg-primary shadow-[0_0_0_1px_rgba(255,255,255,0.35)]"
+        :style="{ top: `${dragView.indicatorTop}px` }"
+        data-testid="sidebar-drop-indicator"
+        aria-hidden="true"
+      ></div>
       </div>
 
     <!-- Custom Context Menu for Session Items (Teleported to body to guarantee max z-index and zero clipping) -->
@@ -754,6 +1129,52 @@ onUnmounted(() => {
           <span>{{ isPinned(contextMenu.item.id) ? '取消置顶' : '置顶' }}</span>
         </button>
 
+        <!-- 1b. 手动顺序（#318）：在同级里移动（与拖动同一套规则）；只在「全部」且没有搜索时出现，没有可移动的方向时整组不画 -->
+        <template v-if="contextMoves">
+          <div class="h-[1px] bg-border/60 my-1"></div>
+          <button
+            v-if="contextMoves.top"
+            type="button"
+            class="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-sm hover:bg-muted text-left transition-colors cursor-pointer"
+            data-testid="context-move-top"
+            @click="handleContextMove('top')"
+          >
+            <ArrowUpToLine class="w-3.5 h-3.5 text-muted-foreground" />
+            <span>移到最上</span>
+          </button>
+          <button
+            v-if="contextMoves.up"
+            type="button"
+            class="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-sm hover:bg-muted text-left transition-colors cursor-pointer"
+            data-testid="context-move-up"
+            @click="handleContextMove('up')"
+          >
+            <ArrowUp class="w-3.5 h-3.5 text-muted-foreground" />
+            <span>上移</span>
+          </button>
+          <button
+            v-if="contextMoves.down"
+            type="button"
+            class="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-sm hover:bg-muted text-left transition-colors cursor-pointer"
+            data-testid="context-move-down"
+            @click="handleContextMove('down')"
+          >
+            <ArrowDown class="w-3.5 h-3.5 text-muted-foreground" />
+            <span>下移</span>
+          </button>
+          <button
+            v-if="contextMoves.bottom"
+            type="button"
+            class="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-sm hover:bg-muted text-left transition-colors cursor-pointer"
+            data-testid="context-move-bottom"
+            @click="handleContextMove('bottom')"
+          >
+            <ArrowDownToLine class="w-3.5 h-3.5 text-muted-foreground" />
+            <span>移到最下</span>
+          </button>
+          <div class="h-[1px] bg-border/60 my-1"></div>
+        </template>
+
         <!-- 2. 重命名 (仅 feedback) -->
         <button
           v-if="contextMenu.item.type === 'feedback'"
@@ -763,6 +1184,18 @@ onUnmounted(() => {
         >
           <Edit2 class="w-3.5 h-3.5 text-muted-foreground" />
           <span>重命名</span>
+        </button>
+
+        <!-- 2b. 编辑主机（#299，仅有工作流编号的 feedback）：固定 / 清除这个会话归属的主机 -->
+        <button
+          v-if="contextMenu.item.type === 'feedback' && contextMenu.item.workflow_id"
+          type="button"
+          class="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-sm hover:bg-muted text-left transition-colors cursor-pointer"
+          data-testid="context-edit-host"
+          @click="handleContextEditHost"
+        >
+          <Server class="w-3.5 h-3.5 text-muted-foreground" />
+          <span>编辑主机…</span>
         </button>
 
         <!-- 3. 归档 (仅 feedback) -->
@@ -802,6 +1235,20 @@ onUnmounted(() => {
       </div>
     </Teleport>
 
+    <!-- 拖动排序中跟随指针的小标签（#318） -->
+    <Teleport to="body">
+      <div
+        v-if="dragView?.active"
+        class="pointer-events-none fixed z-[9998] flex max-w-[16rem] items-center gap-1.5 rounded-md border border-primary/50 bg-popover/95 px-2.5 py-1.5 text-xs font-mono shadow-float"
+        :style="{ left: `${dragView.x + 14}px`, top: `${dragView.y + 10}px` }"
+        data-testid="sidebar-drag-ghost"
+        aria-hidden="true"
+      >
+        <GripVertical class="w-3 h-3 shrink-0 text-primary" />
+        <span class="truncate">{{ dragView.title }}</span>
+      </div>
+    </Teleport>
+
     <!-- Copied Toast indicator -->
     <Teleport to="body">
       <div
@@ -825,6 +1272,13 @@ onUnmounted(() => {
       @submit="handleRenameSubmit"
     />
 
+    <!-- 编辑主机（#299） -->
+    <EditHostDialog
+      v-model:open="editHostOpen"
+      :workflow-id="editHostItem?.workflow_id || ''"
+      :title="editHostItem?.title || ''"
+    />
+
       <!-- 5. Bottom Utility Bar: Settings on left, Utilities + Archive on right -->
       <div class="p-2 border-t border-border/60 flex items-center justify-between bg-card/50">
         <!-- Settings Button (调到最左边) -->
@@ -841,6 +1295,20 @@ onUnmounted(() => {
 
         <!-- Right Utility Actions (按用户指定顺序：①通知 -> ②声音 -> ③明暗 -> ④归档；#174 在最左边加「新建会话」) -->
         <div class="flex items-center gap-1">
+          <!-- 0a. 全局搜索（#266）：一次搜文档 / 任务 / 确认项 / 会话 / 群聊；快捷键 Ctrl+K（⌘K） -->
+          <Button
+            variant="ghost"
+            size="sm"
+            class="w-7 h-7 p-0 text-muted-foreground hover:text-foreground"
+            data-testid="sidebar-global-search"
+            data-prefetch="globalSearch"
+            title="全局搜索（Ctrl+K）：一次搜文档、任务、确认项、会话与群聊"
+            aria-label="全局搜索"
+            @click="handleOpenGlobalSearch"
+          >
+            <ScanSearch class="w-3.5 h-3.5" />
+          </Button>
+
           <!-- 0. 新建会话（#174）：网页里先建好会话，再把启动提示词发给要使用的智能体 -->
           <Button
             variant="ghost"

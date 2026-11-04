@@ -75,9 +75,10 @@ func (s *Store) syncLegacySessionsToCredential(ctx context.Context, cred *model.
 
 	// 2. 若该凭据已配置了自定义主机名（且非空），将历史会话的主机名同步刷新为最新主机名
 	if cred.HostName != "" {
-		_ = s.db.WithContext(ctx).Model(&model.FeedbackSession{}).
-			Where("credential_id = ?", cred.ID).
-			Update("host_name", cred.HostName).Error
+		// 用户在网页上固定过主机的工作流（#299）不跟着凭据走：它名下的行始终是用户指定的主机。
+		q := s.db.WithContext(ctx).Model(&model.FeedbackSession{}).Where("credential_id = ?", cred.ID)
+		q = whereNotHostOverridden(q)
+		_ = q.Update("host_name", cred.HostName).Error
 	}
 }
 
@@ -225,6 +226,12 @@ func (s *Store) UpdateCredential(ctx context.Context, id uint, updates map[strin
 		if err := validateCapabilityOnUpdate(&cred, updates); err != nil {
 			return err
 		}
+		// OAuth 授权创建的凭据有两条只对它成立的约束（#286）：忽略 host_name，且不能开「项目归档导出」。
+		if cred.IsOAuthOwned() {
+			if err := guardOAuthOwnedUpdate(&cred, updates); err != nil {
+				return err
+			}
+		}
 		// 本次更新会写入权限时，若结果带终端权限，则令牌必须足够强（服务端生成的令牌始终合格）。
 		if permVal, ok := updates["permissions"]; ok {
 			if perms, isPerms := permVal.(model.Permissions); isPerms {
@@ -252,6 +259,23 @@ func (s *Store) UpdateCredential(ctx context.Context, id uint, updates map[strin
 				return err
 			}
 		}
+		// 「项目归档导出」位与允许导出的项目名单同样必须同时成立：按更新之后的样子整体校验（见 CredentialArchiveError）。
+		{
+			probe := cred
+			if permVal, ok := updates["permissions"]; ok {
+				if perms, isPerms := permVal.(model.Permissions); isPerms {
+					probe.Permissions = perms
+				}
+			}
+			if v, ok := updates["archive_projects"]; ok {
+				if list, isList := v.(model.UintList); isList {
+					probe.ArchiveProjects = list
+				}
+			}
+			if err := CredentialArchiveError(&probe); err != nil {
+				return err
+			}
+		}
 		updates["updated_at"] = time.Now()
 		if err := tx.Model(&cred).Updates(updates).Error; err != nil {
 			return err
@@ -265,9 +289,9 @@ func (s *Store) UpdateCredential(ctx context.Context, id uint, updates map[strin
 				Where("credential_id IS NULL OR credential_id = 0").
 				Update("credential_id", id).Error
 
-			// 追溯级联更新同 Token (CredentialID) 的所有历史会话的主机名
-			if err := tx.Model(&model.FeedbackSession{}).
-				Where("credential_id = ?", id).
+			// 追溯级联更新同 Token (CredentialID) 的所有历史会话的主机名；
+			// 用户在网页上固定过主机的工作流（#299）除外：它名下的行始终是用户指定的主机。
+			if err := whereNotHostOverridden(tx.Model(&model.FeedbackSession{}).Where("credential_id = ?", id)).
 				Update("host_name", newHostName).Error; err != nil {
 				return err
 			}

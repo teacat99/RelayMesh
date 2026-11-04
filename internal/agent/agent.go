@@ -24,6 +24,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/teacat99/RelayMesh/v2/internal/agent/files"
+	"github.com/teacat99/RelayMesh/v2/internal/agent/guiwake"
 	"github.com/teacat99/RelayMesh/v2/internal/agent/holder"
 	"github.com/teacat99/RelayMesh/v2/internal/agent/ptyhost"
 	"github.com/teacat99/RelayMesh/v2/internal/agent/record"
@@ -104,6 +105,10 @@ type Options struct {
 	// 前台运行 / 临时身份 / 暂不支持的系统保持 nil，不声明能力。见 webupgrade.go。
 	SelfUpgrade *SelfUpgrade
 
+	// GuiWake 非 nil 表示这个 Agent 可以按本机同意文件的授权，替 Hub 唤醒本机的 Cursor 客户端（#295；见 gui_wake.go）。
+	// 握手里声明 GUI 唤醒的状态（所有者在本机开启了才是 on）。临时身份即使给了也忽略。
+	GuiWake *GuiWakeOptions
+
 	// 以下字段供测试注入。
 	Spawner ptyhost.Spawner
 	Shell   ShellFunc
@@ -131,8 +136,10 @@ type Agent struct {
 	upg *upgrader
 	// auto 非 nil 才会向 Hub 做自动升级检查（见 Options.SelfUpgrade.AutoMode）；是否真的检查还要看本机所有者选的模式。
 	auto *autoChecker
-	// regate 标记「因为本地的升级开关（Web 一键升级 / 自动升级）变了而主动断开重连」，用来给日志一个明白的原因。
+	// regate 标记「因为本地的开关（Web 一键升级 / 自动升级 / GUI 唤醒）变了而主动断开重连」，用来给日志一个明白的原因。
 	regate atomic.Bool
+	// gui 是 GUI 唤醒的执行器（nil 表示不提供）。它跟着 Agent 而不是每条连接：单飞门要跨越 Hub 连接的重连。
+	gui *guiwake.Executor
 
 	// src 是当前使用的守护进程来源；auto 模式在 Run 开始时才确定。
 	src holderSource
@@ -187,6 +194,9 @@ func New(opts Options) (*Agent, error) {
 			a.auto = newAutoChecker(opts.SelfUpgrade, opts.Version, opts.Logf)
 			a.auto.upg = a.upg // 静默升级与 Web 一键升级复用同一条链路，共用「进行中」名额
 		}
+	}
+	if g := opts.GuiWake; g != nil && g.DataDir != "" && opts.Identity.Kind != termproto.KindTemporary {
+		a.gui = guiwake.New(guiwake.Options{DataDir: g.DataDir, Timing: g.Timing, Now: g.Now})
 	}
 	switch opts.Holder {
 	case "", HolderEmbedded:
@@ -434,7 +444,8 @@ func (a *Agent) connectOnce(ctx context.Context) connResult {
 	if a.upg != nil {
 		gate = a.opts.SelfUpgrade.gates()
 	}
-	w, res := a.handshake(lctx, ws, gate)
+	gui := a.guiGate() // GUI 唤醒的状态同理：同意文件在握手期间变了，监视会发现它与已声明的不同
+	w, res := a.handshake(lctx, ws, gate, gui)
 	if res != nil {
 		closeQuietly(ws, websocket.StatusGoingAway, "handshake failed")
 		return *res
@@ -450,6 +461,7 @@ func (a *Agent) connectOnce(ctx context.Context) connResult {
 	}
 	l.upgrader = a.upg
 	l.auto = a.auto
+	l.setGui(a.gui)
 	if su := a.opts.SelfUpgrade; a.upg != nil && su.Connected != nil {
 		// 握手成功就留下「上线标记」：升级进程靠它确认新版本真的连上了 Hub，没连上就回滚。
 		su.Connected(a.opts.Version)
@@ -494,6 +506,13 @@ func (a *Agent) connectOnce(ctx context.Context) connResult {
 			lcancel()
 		})
 	}
+	if a.gui != nil {
+		// 同样，`gui-wake enable / disable` 改了同意文件，也让 Hub 马上看到新状态。
+		go a.watchGuiWake(lctx, guiWakeWatchInterval, gui, func() {
+			a.regate.Store(true)
+			lcancel()
+		})
+	}
 
 	serveDone := make(chan struct{})
 	var code websocket.StatusCode
@@ -508,7 +527,7 @@ func (a *Agent) connectOnce(ctx context.Context) connResult {
 		lcancel()
 		closeQuietly(ws, websocket.StatusNormalClosure, "")
 		if a.regate.Swap(false) {
-			return connResult{welcomed: true, reconnect: true, reason: "本机的升级开关（允许从 Web 升级 / 自动升级）变了，重新连接以告知服务端"}
+			return connResult{welcomed: true, reconnect: true, reason: "本机的开关（允许从 Web 升级 / 自动升级 / GUI 唤醒）变了，重新连接以告知服务端"}
 		}
 		return connResult{code: normalizeCode(code), err: serveErr, welcomed: true}
 	case <-ctx.Done():
@@ -533,8 +552,9 @@ func closeQuietly(ws *websocket.Conn, code websocket.StatusCode, reason string) 
 }
 
 // handshake 完成「挑战 → 应答 → welcome」。失败时返回非 nil 的结果描述。
-// gate 是要在 hello 里声明的两个本地开关：「允许从 Web 升级」与「自动升级」（没有升级能力时都为空）。
-func (a *Agent) handshake(ctx context.Context, ws *websocket.Conn, gate upgradeGates) (termproto.Welcome, *connResult) {
+// gate 是要在 hello 里声明的两个本地升级开关：「允许从 Web 升级」与「自动升级」（没有升级能力时都为空）；
+// gui 是 GUI 唤醒的状态（这个 Agent 不提供该能力时 mode 为空，hello 里不带这个字段）。
+func (a *Agent) handshake(ctx context.Context, ws *websocket.Conn, gate upgradeGates, gui guiGate) (termproto.Welcome, *connResult) {
 	fail := func(reason string, err error) (termproto.Welcome, *connResult) {
 		var code websocket.StatusCode
 		if err != nil {
@@ -577,6 +597,9 @@ func (a *Agent) handshake(ctx context.Context, ws *websocket.Conn, gate upgradeG
 		if a.opts.SelfUpgrade.Note != nil {
 			meta.LastUpgrade = a.opts.SelfUpgrade.Note()
 		}
+	}
+	if gui.mode != "" {
+		meta.GuiWake, meta.GuiWakeOps = gui.mode, gui.ops
 	}
 	hello := termproto.Hello{
 		T:    termproto.THello,

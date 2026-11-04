@@ -587,12 +587,14 @@ type BranchBrief struct {
 	Missing        bool       `json:"missing,omitempty"`        // 这个工作流在库里已经没有任何会话行（已失效）
 	PendingAsks    int        `json:"pending_asks,omitempty"`   // 路由给主会话、还在等它定夺的请示数（#236 P2）
 
-	// 下面五项只给活动关系填（#236 P4 / P5，见 branch_status.go）：状态恒向主会话开放，不受开放范围控制。
+	// 下面六项只给活动关系填（#236 P4 / P5 / #264 I-2，见 branch_status.go）：状态恒向主会话开放，不受开放范围控制。
 	AgentState   string        `json:"agent_state,omitempty"`    // 分支的 Agent 此刻的状态（取值同网页状态芯片：working / idle / waiting_you / … / stalled；没有任何会话是 unknown）
 	AgentStateAt *time.Time    `json:"agent_state_at,omitempty"` // 这个状态从什么时候开始
 	Tasks        *BranchTasks  `json:"tasks,omitempty"`          // 名下没做完的任务数（待办 / 进行中 / 验证中），全为 0 时不出现
 	Launch       *BranchLaunch `json:"launch,omitempty"`         // 启动方式：「启动」开没开、有几条预设能唤醒它
 	Assign       *BranchAssign `json:"assign,omitempty"`         // 派单：「任务」开没开、主会话与分支是否在同一张项目板上（#236 P5）
+
+	Readiness []BranchReadiness `json:"readiness,omitempty"` // 主会话用「发消息 / 代答请示 / 启动 / 派单 / 改常驻规则」五项能力的就绪度，没就绪的写明还缺什么（#264 I-2；改常驻规则是 #302 加的）
 }
 
 // BranchBriefs 给一批关系补上标题、最近活动、是否在等回复、主会话未读数、是否已失效。

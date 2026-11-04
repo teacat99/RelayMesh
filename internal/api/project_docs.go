@@ -363,15 +363,21 @@ func (h *APIHandler) ExportProjectDocsZip(c *gin.Context) {
 	h.writeDocsZip(c, wf, wf, items)
 }
 
-// writeDocsZip 把一组文档打成压缩包写给客户端（工作流导出与项目导出共用）：
-// label 写进 INDEX.md 的抬头，fileLabel 用于下载文件名。
-func (h *APIHandler) writeDocsZip(c *gin.Context, label, fileLabel string, items []model.ProjectDoc) {
+// docsExportFile 是导出的一个文件：文档（正文末尾追加了决策结果表），或最后那个自动生成的目录 INDEX。
+type docsExportFile struct {
+	Path      string
+	Content   string
+	Generated bool // 真 = 导出时生成的 INDEX，不是项目文档
+}
+
+// buildDocsExport 渲染一组文档的导出内容（工作流导出、项目导出与项目归档共用）：文档按传入顺序，INDEX 目录放最后。
+// label 写进 INDEX.md 的抬头。
+func (h *APIHandler) buildDocsExport(ctx context.Context, label string, items []model.ProjectDoc) []docsExportFile {
 	var entries []docpkg.ExportEntry
-	buf := new(bytes.Buffer)
-	zw := zip.NewWriter(buf)
+	var files []docsExportFile
 	indexName := "INDEX.md"
 	for _, d := range items {
-		// 压缩包里的文件名在导出时再规整一次：库里理论上只有已校验的路径，但即便被脏写进来
+		// 导出时再规整一次文件名：库里理论上只有已校验的路径，但即便被脏写进来
 		// 一条带 ../ 或绝对路径的，也不能让它变成会逃出解压目录的 zip 条目（zip slip 在解压方发生）。
 		name, nerr := docpkg.NormalizePath(d.Path)
 		if nerr != nil {
@@ -380,22 +386,30 @@ func (h *APIHandler) writeDocsZip(c *gin.Context, label, fileLabel string, items
 		if strings.EqualFold(name, indexName) {
 			indexName = "INDEX.generated.md" // 不与文档自己的 INDEX.md 重名
 		}
-		rows := h.store.DocDecisionExportRows(c.Request.Context(), &d)
-		content := docpkg.AppendDecisionResultsTable(d.Body, rows)
-		fw, err := zw.Create(name)
-		if err != nil {
-			respondDocError(c, err)
-			return
-		}
-		_, _ = fw.Write([]byte(content))
+		rows := h.store.DocDecisionExportRows(ctx, &d)
+		files = append(files, docsExportFile{Path: name, Content: docpkg.AppendDecisionResultsTable(d.Body, rows)})
 		entries = append(entries, docpkg.ExportEntry{
 			Path: name, Title: d.Title, Kind: d.Kind, Status: d.Status,
 			Rev: d.Rev, Hash: confirm.ExportHash(d.Hash, rows), Updated: d.UpdatedAt.Format("2006-01-02"),
 		})
 	}
-	idx := docpkg.BuildIndexMarkdown(label, entries)
-	iw, _ := zw.Create(indexName)
-	_, _ = iw.Write([]byte(idx))
+	return append(files, docsExportFile{Path: indexName, Content: docpkg.BuildIndexMarkdown(label, entries), Generated: true})
+}
+
+// writeDocsZip 把一组文档打成压缩包写给客户端（工作流导出与项目导出共用）：
+// label 写进 INDEX.md 的抬头，fileLabel 用于下载文件名。
+func (h *APIHandler) writeDocsZip(c *gin.Context, label, fileLabel string, items []model.ProjectDoc) {
+	files := h.buildDocsExport(c.Request.Context(), label, items)
+	buf := new(bytes.Buffer)
+	zw := zip.NewWriter(buf)
+	for _, f := range files {
+		fw, err := zw.Create(f.Path)
+		if err != nil {
+			respondDocError(c, err)
+			return
+		}
+		_, _ = fw.Write([]byte(f.Content))
+	}
 	_ = zw.Close()
 	c.Header("Content-Type", "application/zip")
 	c.Header("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s-docs.zip\"", safeDownloadName(fileLabel)))

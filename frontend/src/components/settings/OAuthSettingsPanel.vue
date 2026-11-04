@@ -11,10 +11,12 @@ import {
   type OAuthPolicy,
 } from '../../api/client'
 import { useTerminalStore } from '../../stores/terminal'
+import { useSettingsUiStore } from '../../stores/settingsUi'
 import {
   applyClientPreset,
   grantCreatedText,
   grantPermissionText,
+  grantStateText,
   grantUsageText,
   policyDirty,
   publicBaseNote,
@@ -22,6 +24,8 @@ import {
   toneClasses,
   type ClientPresetId,
 } from '../../lib/oauthSetup'
+import { lastUsedSentence } from '../../lib/oauthCredential'
+import { newerGrantIndex } from '../../lib/oauthGrantGroups'
 import { DCR_MODE_OPTIONS, dcrModeOf, emptyClientsText, windowView, withDcrMode } from '../../lib/oauthWindow'
 import { copyText } from '../../lib/terminal/clipboard'
 import { Button } from '../ui/button'
@@ -36,8 +40,11 @@ import OAuthWindowCard from './OAuthWindowCard.vue'
 // 流程和 ExecMesh 的「接入主机」一样：开窗口 → 去客户端添加 → 回来核对并管理。
 // 文案口径与 docs/oauth.md「快速开始」一致；逻辑在 lib/oauthSetup.ts 与 lib/oauthWindow.ts（有单元测试）。
 const terminal = useTerminalStore()
+const settingsUi = useSettingsUiStore()
 
 const grants = ref<OAuthGrantRow[]>([])
+/** #294：同一个应用有更新授权的旧授权 → 最新授权编号，用来在列表里标出「较早的授权」。 */
+const newerGrants = computed(() => newerGrantIndex(grants.value))
 const grantsError = ref('')
 const clients = ref<OAuthClientRow[]>([])
 const clientsError = ref('')
@@ -289,6 +296,13 @@ const revokeOpen = computed({
     if (!v && !revoking.value) revokeTarget.value = null
   },
 })
+// #311：确认框先写明这条授权最近一次使用是什么时候——ChatGPT 这类连接器往往低频使用，「最近没用」不代表不再需要。
+const revokeDescription = computed(
+  () =>
+    `${revokeTarget.value ? lastUsedSentence(revokeTarget.value.last_used_at) : ''}` +
+    '撤销后该应用的令牌立即失效，它正在执行的命令会被结束；仍在用这条授权的连接器之后想再用，需要重新走一遍授权。' +
+    'ChatGPT 这类连接器往往低频使用，「最近没用」不代表不再需要。'
+)
 
 async function confirmRevoke() {
   const g = revokeTarget.value
@@ -311,7 +325,7 @@ async function confirmRevoke() {
   <div data-testid="oauth-settings-panel" class="space-y-4">
     <p class="text-[10px] leading-relaxed text-muted-foreground">
       让 ChatGPT、Claude 这类连接器在你确认之后自动获得授权：不用复制粘贴任何密钥，随时可以撤销。
-      它和「MCP 与安全」页里的 MCP 凭据是两回事——MCP 令牌是你手动复制粘贴的长期凭据。OAuth 默认关闭。
+      授权之后，这个应用会作为一条带「OAuth」标记的凭据出现在「MCP 与安全」页，权限、主机、有效期和启停都在那里和普通令牌一样管理——区别只是它没有令牌可看（令牌由连接器自己持有）。OAuth 默认关闭。
     </p>
 
     <div v-if="loading" class="text-xs text-muted-foreground">正在读取设置…</div>
@@ -403,7 +417,7 @@ async function confirmRevoke() {
         <section class="space-y-2 rounded-xs border border-border/60 p-3" data-testid="oauth-grants">
           <div>
             <h4 class="text-xs font-bold">已授权的应用</h4>
-            <p class="mt-0.5 text-[10px] text-muted-foreground">通过 OAuth 授权的应用；它们的令牌是隐藏凭据，不会出现在「MCP 与安全」页的 MCP 凭据列表里。</p>
+            <p class="mt-0.5 text-[10px] text-muted-foreground">通过 OAuth 授权的应用。它们的权限、主机、有效期和启停在「MCP 与安全」页的 MCP 凭据里管理（带「OAuth」标记，点「管理权限」直达）；这里是授权记录，可以撤销。</p>
           </div>
           <p v-if="grantsError" class="text-xs text-destructive" data-testid="oauth-grants-error">{{ grantsError }}</p>
           <ul v-else-if="grants.length" class="space-y-2">
@@ -417,12 +431,34 @@ async function confirmRevoke() {
               <div class="min-w-0 space-y-0.5">
                 <div class="flex flex-wrap items-center gap-1.5">
                   <span class="break-all font-medium">{{ g.client_name }}</span>
-                  <span v-if="g.revoked" class="text-[10px] text-destructive">已撤销</span>
+                  <span
+                    v-if="grantStateText(g)"
+                    class="text-[10px]"
+                    :class="g.revoked ? 'text-destructive' : 'text-amber-500'"
+                    :data-testid="`oauth-grant-state-${g.id}`"
+                  >{{ grantStateText(g) }}</span>
+                  <span
+                    v-if="newerGrants.get(g.id)"
+                    class="text-[10px] text-muted-foreground"
+                    title="同一个应用后来又有了新的授权，连接器现在用的是新的那一条；这一条留着没撤销"
+                    :data-testid="`oauth-grant-older-${g.id}`"
+                  >较早的授权 · 已有新授权 #{{ newerGrants.get(g.id) }}</span>
                 </div>
                 <div class="text-muted-foreground">{{ grantPermissionText(g) }}</div>
                 <div class="text-[10px] text-muted-foreground">{{ grantCreatedText(g) }} · {{ grantUsageText(g) }}</div>
               </div>
-              <Button v-if="!g.revoked" size="sm" variant="outline" class="h-7 shrink-0 text-[10px]" :data-testid="`oauth-revoke-${g.id}`" @click="revokeTarget = g">撤销</Button>
+              <div v-if="!g.revoked" class="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
+                <!-- 等待连接器取令牌的授权（live === false）还没有出现在凭据列表里，没有可管理的权限 -->
+                <Button
+                  v-if="g.credential_id && g.live !== false"
+                  size="sm"
+                  variant="outline"
+                  class="h-7 text-[10px]"
+                  :data-testid="`oauth-manage-${g.id}`"
+                  @click="settingsUi.focusCredential(g.credential_id)"
+                >管理权限</Button>
+                <Button size="sm" variant="outline" class="h-7 text-[10px]" :data-testid="`oauth-revoke-${g.id}`" @click="revokeTarget = g">撤销</Button>
+              </div>
             </li>
           </ul>
           <p v-else class="text-xs text-muted-foreground">还没有应用通过 OAuth 授权。</p>
@@ -532,7 +568,7 @@ async function confirmRevoke() {
     <ConfirmDialog
       v-model:open="revokeOpen"
       :title="`撤销「${revokeTarget?.client_name ?? ''}」的授权？`"
-      description="撤销后该应用的令牌立即失效，它正在执行的命令会被结束；之后它想再用，需要重新走一遍授权。"
+      :description="revokeDescription"
       confirm-text="撤销授权"
       destructive
       :busy="revoking"

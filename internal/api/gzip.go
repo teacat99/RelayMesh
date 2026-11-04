@@ -65,6 +65,18 @@ func GzipMiddleware() gin.HandlerFunc {
 			return
 		}
 
+		// 项目归档导出（#270）是流式写出的 zip：内容已经压缩过，再套一层 gzip 只会白白消耗 CPU，
+		// 而且归档可能很大，不能让压缩器攒在内存里。
+		if strings.HasPrefix(path, "/api/v1/projects/") && strings.HasSuffix(path, "/archive") {
+			c.Next()
+			return
+		}
+		// MCP 令牌凭票据下载的同一份归档（#272）。
+		if path == archiveDownloadPath {
+			c.Next()
+			return
+		}
+
 		// 3. WebSocket 协议升级跳过
 		if strings.EqualFold(c.GetHeader("Upgrade"), "websocket") {
 			c.Next()

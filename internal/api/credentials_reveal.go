@@ -116,6 +116,11 @@ func (a *AuthHandler) RevealCredentialToken(c *gin.Context) {
 
 	cred, err := a.store.GetCredentialIfVisible(ctx, uint(id))
 	if err != nil || cred == nil {
+		// 管理页里看得见的 OAuth 授权凭据：说清楚它没有令牌；看不见的隐藏凭据仍按「不存在」。
+		if _, g, merr := a.store.GetCredentialIfManageable(ctx, uint(id)); merr == nil && g != nil {
+			c.JSON(http.StatusBadRequest, oauthNoTokenBody())
+			return
+		}
 		c.JSON(http.StatusNotFound, gin.H{"error": "令牌不存在或已被删除", "code": "credential_not_found"})
 		return
 	}

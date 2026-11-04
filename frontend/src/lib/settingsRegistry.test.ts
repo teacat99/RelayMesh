@@ -30,9 +30,10 @@ describe('分类注册表', () => {
     }
   })
 
-  test('预期的归属：通用 5 个、RelayMesh 7 个、ExecMesh 3 个', () => {
-    assert.deepEqual(categoriesOwnedBy('common').map(c => c.id), ['appearance', 'security', 'oauth', 'backup', 'about'])
-    assert.deepEqual(categoriesOwnedBy('relay').map(c => c.id), ['waiting', 'prompts', 'speech', 'presets', 'authProfiles', 'sessionPrompts', 'sessionData'])
+  test('预期的归属：通用 6 个、RelayMesh 8 个、ExecMesh 3 个', () => {
+    // 「诊断」（#290）是通用分类：两个模块的页面都可能崩，排查入口不该只在其中一个里
+    assert.deepEqual(categoriesOwnedBy('common').map(c => c.id), ['appearance', 'security', 'oauth', 'backup', 'diagnostics', 'about'])
+    assert.deepEqual(categoriesOwnedBy('relay').map(c => c.id), ['waiting', 'prompts', 'speech', 'presets', 'authProfiles', 'sessionPrompts', 'search', 'sessionData'])
     assert.deepEqual(categoriesOwnedBy('exec').map(c => c.id), ['termPrefs', 'modelAccess', 'retention'])
   })
 })

@@ -88,8 +88,9 @@ export function isWorkflowTableBehind(
  * 保活记录被删除后不再返回 last_keepalive_at）。直接展开合并会把旧值一直留着，所以这些字段缺席时要显式删除。
  * 仅用于「完整会话」载荷；简略列表行不走这里。
  * body_omitted 也在其中（#169 第二期）：完整会话载荷带着全部正文，缓存里原来是轻量行的，补丁之后就是完整行了。
+ * reply_hints / reply_hints_at 也在其中（#303 D）：撤回回复时服务端会清掉线索，载荷里不再有这两个字段，本地副本上的旧线索必须跟着清掉。
  */
-const CLEARABLE_KEYS = ['consumed_at', 'responded_at', 'deadline_at', 'mcp_active_at', 'mcp_timeout_seconds', 'last_keepalive_at', 'body_omitted'] as const
+const CLEARABLE_KEYS = ['consumed_at', 'responded_at', 'deadline_at', 'mcp_active_at', 'mcp_timeout_seconds', 'last_keepalive_at', 'body_omitted', 'reply_hints', 'reply_hints_at'] as const
 
 export function mergeSessionPatch(base: FeedbackSession, incoming: FeedbackSession): FeedbackSession {
   const merged: FeedbackSession = { ...base, ...incoming }

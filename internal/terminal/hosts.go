@@ -65,12 +65,17 @@ type HostView struct {
 	// 两边都有指纹时只比指纹：指纹不同才算 UpgradeAvailable（能从版本号确定更旧的 UpgradeKind = older，否则 = changed），
 	// 指纹一致则 UpToDateByRev = true（版本号不同只是构建号不同，Agent 代码一致）；任一边没有指纹时回退到比版本号，
 	// UpgradeKind 区分「能确定更旧」（older）与「不同但无法比较新旧」（different）。
+	// 指纹只回答「代码变没变」；两边的指纹都登记在「升级级别」表里（internal/agentrev，#301）时，再按表看这段差异对这台主机的系统要不要升级：
+	// 一行要升级的都没有则 UpToDateByLevel = true（代码有差异、已确认无需升级，UpgradeAvailable 为 false）；
+	// UpgradeNotes 是表里这段差异的说明（新的在前）——UpgradeAvailable 时是「升级后得到」，UpToDateByLevel 时是「已确认无需升级」的那几行。
 	// UpgradeWindow 非空表示这台主机的升级窗口正开着（含供界面拼出升级命令的票据）。
 	LatestAgentVersion string             `json:"latest_agent_version,omitempty"`
 	LatestAgentRev     string             `json:"latest_agent_rev,omitempty"`
 	UpgradeAvailable   bool               `json:"upgrade_available,omitempty"`
 	UpgradeKind        string             `json:"upgrade_kind,omitempty"`
 	UpToDateByRev      bool               `json:"up_to_date_by_rev,omitempty"`
+	UpToDateByLevel    bool               `json:"up_to_date_by_level,omitempty"`
+	UpgradeNotes       []string           `json:"upgrade_notes,omitempty"`
 	UpgradeWindow      *UpgradeWindowView `json:"upgrade_window,omitempty"`
 	// Web 一键升级：WebUpgrade 是在线 Agent 声明的能力（空 = 不支持；off = 支持但主机所有者没有在本机允许；on = 已允许）；
 	// UpgradeJob 是最近一次升级请求的进展（含结果）；LastUpgrade 是主机本地记录的上一次升级结果（回滚后旧版本上线时会带回）。

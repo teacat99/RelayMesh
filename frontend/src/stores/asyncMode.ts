@@ -61,7 +61,7 @@ export const useAsyncModeStore = defineStore('asyncMode', () => {
     useSessionStore().setAsyncMode(view)
   }
 
-  /** 开关异步对话；开启时没有 hook 事件会抛出带原因的错误（409），由调用方 toast。 */
+  /** 开关异步对话；没收到过 hook 也能开（#271：状态是「等待 hook 接入」，hook 出现后自动生效）；失败由调用方 toast。 */
   async function setEnabled(workflowId: string, enabled: boolean): Promise<AsyncModeView> {
     return guarded(async () => {
       const view = await asyncModeApi.update(workflowId, { enabled })

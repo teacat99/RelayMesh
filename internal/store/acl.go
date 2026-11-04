@@ -238,6 +238,9 @@ func (s *Store) ActiveGrantsFor(ctx context.Context, projectID, identityID uint,
 
 // GroupRefsOfIdentity 是这个身份当前所在的群（群授权的主体）：群成员单位是工作流，
 // 所以取「本次调用的工作流」和「这个身份名下所有工作流」里仍在群内的那些。
+//
+// 已归档的群不算（#321，Q209）：归档 = 不再活跃，群授权不再发给它的成员；取消归档后自动恢复。
+// 群里的成员关系、对群的授权记录本身都原样保留，只是判定时这个群暂时不出现在调用方的群列表里。
 func (s *Store) GroupRefsOfIdentity(ctx context.Context, workflowID string, identityID uint) []string {
 	wfs := map[string]bool{}
 	if wf := strings.TrimSpace(workflowID); wf != "" {
@@ -260,8 +263,9 @@ func (s *Store) GroupRefsOfIdentity(ctx context.Context, workflowID string, iden
 	}
 	var groups []string
 	if err := s.db.WithContext(ctx).Model(&model.ConversationMember{}).
-		Where("member_kind = ? AND member_ref IN ? AND left_at IS NULL", model.MemberKindWorkflow, list).
-		Distinct().Pluck("conversation_id", &groups).Error; err != nil {
+		Joins("JOIN conversations ON conversations.id = conversation_members.conversation_id AND conversations.archived_at IS NULL").
+		Where("conversation_members.member_kind = ? AND conversation_members.member_ref IN ? AND conversation_members.left_at IS NULL", model.MemberKindWorkflow, list).
+		Distinct().Pluck("conversation_members.conversation_id", &groups).Error; err != nil {
 		return nil
 	}
 	return groups

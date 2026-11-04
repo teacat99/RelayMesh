@@ -1,40 +1,56 @@
 <script setup lang="ts">
-// 项目页：/projects 是项目列表，/projects/:projectId 是一个项目（知识库 / 模块 / 管理；管理里是 设置 / 迁移 / 授权 / 审计 四个分区，#156 批 3）。
-// 与会话页共用同一个壳，左侧栏不变。
+// 项目页：/projects 是项目列表，/projects/:projectId 是一个项目（会话 / 群聊 / 任务 / 知识库 / 模块 / 管理，#291 起由三个页签增到六个；
+// 管理里是 设置 / 迁移 / 授权 / 审计 四个分区，#156 批 3）。与会话页共用同一个壳，左侧栏不变。
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ChevronRight, FolderGit2, Plus } from 'lucide-vue-next'
 import { docRefFromParam, paramString } from '../../lib/docNav'
 import { aclModeLabel } from '../../lib/projects'
-import { DEFAULT_MANAGE_SECTION, resolveProjectTab, type ManageSection, type ProjectTab } from '../../lib/projectTabs'
+import {
+  DEFAULT_MANAGE_SECTION,
+  DEFAULT_PROJECT_TAB,
+  PROJECT_TABS,
+  highlightedTab,
+  projectTabQuery,
+  resolveProjectTab,
+  type ManageSection,
+  type ProjectTab,
+  type ProjectTabId,
+  type TabTarget,
+} from '../../lib/projectTabs'
 import { backToSession } from '../../lib/sessionNav'
 import { useAgentStateStore } from '../../stores/agentState'
 import { useProjectStore } from '../../stores/projects'
 import ProjectDocPage from './ProjectDocPage.vue'
+import ProjectGroupsTab from './ProjectGroupsTab.vue'
 import ProjectKnowledgeTab from './ProjectKnowledgeTab.vue'
 import ProjectListPanel from './ProjectListPanel.vue'
 import ProjectManageTab from './ProjectManageTab.vue'
 import ProjectModulePage from './ProjectModulePage.vue'
 import ProjectModulesTab from './ProjectModulesTab.vue'
+import ProjectSessionsTab from './ProjectSessionsTab.vue'
+import ProjectTasksTab from './ProjectTasksTab.vue'
 import Button from '../ui/button/Button.vue'
 import PageHeader from '../shell/PageHeader.vue'
 import PageBackButton from '../shell/PageBackButton.vue'
 import PageState from '../shell/PageState.vue'
 
 defineProps<{ sidebarCollapsed?: boolean }>()
-const emit = defineEmits<{ (e: 'open-mobile-sidebar'): void; (e: 'expand-sidebar'): void }>()
+const emit = defineEmits<{
+  (e: 'open-mobile-sidebar'): void
+  (e: 'expand-sidebar'): void
+  /** 「会话」页签点了一行：回到会话页并定位到这个工作流（由会话页的壳处理）。 */
+  (e: 'open-workflow', workflowId: string): void
+}>()
 
 const route = useRoute()
 const router = useRouter()
 const store = useProjectStore()
 const agents = useAgentStateStore()
 
-// 页签只有三个；设置 / 迁移 / 授权 / 审计 收进「管理」（地址里仍是 ?tab=settings 等旧取值，见 lib/projectTabs）。
-const TABS = [
-  { id: 'kb', label: '知识库' },
-  { id: 'modules', label: '模块' },
-  { id: 'manage', label: '管理' },
-] as const
+// 页签六个（lib/projectTabs 的 PROJECT_TABS）：会话 / 群聊 / 任务是概览，知识库 / 模块 / 管理是原来的三个；
+// 设置 / 迁移 / 授权 / 审计 收进「管理」（地址里仍是 ?tab=settings 等旧取值）。
+const TABS = PROJECT_TABS
 
 const projectId = computed(() => {
   const p = route.params.projectId
@@ -46,19 +62,20 @@ const projectId = computed(() => {
 const isDocMode = computed(() => route.name === 'project-doc')
 const docWorkflowId = computed(() => paramString(route.params.workflowId as string | string[] | undefined))
 const docRef = computed(() => docRefFromParam(route.params.docRef as string | string[] | undefined))
-// ?tab= 的取值沿用旧的 kb | modules | module | settings | migration | grants | audit（旧链接不断）：后四个统归「管理」页签并指明分区
+// ?tab= 的取值：sessions | groups | tasks | kb | modules | module | settings | migration | grants | audit（旧的取值照旧可用）；
+// 后四个统归「管理」页签并指明分区；没写时落在默认页签（会话）。
 const resolved = computed(() => resolveProjectTab(route.query.tab))
 const tab = computed<ProjectTab>(() => (isDocMode.value ? 'kb' : resolved.value.tab))
 const section = computed<ManageSection>(() => resolved.value.section)
 const modulePath = computed(() => String(route.query.m ?? ''))
 const project = computed(() => store.detail?.project)
+const activeTab = computed<ProjectTabId>(() => highlightedTab(tab.value))
 
-/** 地址里的 ?tab= 取值：知识库是默认（不写），管理页签写分区名（settings / migration / grants / audit）。 */
-type TabQuery = 'kb' | 'modules' | 'module' | ManageSection
-function go(id: number, t: TabQuery = 'kb', m?: string) {
-  void router.push({ name: 'projects', params: { projectId: String(id) }, query: t === 'kb' ? {} : { tab: t, ...(m ? { m } : {}) } })
+/** 去某个页签：默认页签（会话）地址里不写 tab，知识库写 tab=kb，管理页签写分区名（settings / migration / grants / audit）。 */
+function go(id: number, t: TabTarget = DEFAULT_PROJECT_TAB, m?: string) {
+  void router.push({ name: 'projects', params: { projectId: String(id) }, query: projectTabQuery(t, m) })
 }
-function openTab(id: (typeof TABS)[number]['id']) {
+function openTab(id: ProjectTabId) {
   // 已经在「管理」里时再点它不动（别把正在看的分区重置回设置）
   if (id === 'manage') go(projectId.value, tab.value === 'manage' ? section.value : DEFAULT_MANAGE_SECTION)
   else go(projectId.value, id)
@@ -124,9 +141,10 @@ onMounted(() => {
           :key="t.id"
           type="button"
           role="tab"
-          :aria-selected="tab === t.id || (t.id === 'modules' && tab === 'module')"
+          :aria-selected="activeTab === t.id"
           class="shrink-0 cursor-pointer border-b-2 px-3 py-2 text-[12px] max-md:min-h-11"
-          :class="tab === t.id || (t.id === 'modules' && tab === 'module') ? 'border-primary font-medium text-foreground' : 'border-transparent text-muted-foreground hover:text-foreground'"
+          :class="activeTab === t.id ? 'border-primary font-medium text-foreground' : 'border-transparent text-muted-foreground hover:text-foreground'"
+          :title="t.hint"
           :data-testid="`project-tab-${t.id}`"
           @click="openTab(t.id)"
         >
@@ -141,6 +159,9 @@ onMounted(() => {
       </PageState>
       <div v-else class="min-h-0 flex-1 overflow-y-auto">
         <ProjectDocPage v-if="isDocMode" :project-id="projectId" :workflow-id="docWorkflowId" :doc-ref="docRef" />
+        <ProjectSessionsTab v-else-if="tab === 'sessions'" @open-workflow="id => emit('open-workflow', id)" />
+        <ProjectGroupsTab v-else-if="tab === 'groups'" :project-id="projectId" />
+        <ProjectTasksTab v-else-if="tab === 'tasks'" :project-id="projectId" />
         <ProjectKnowledgeTab v-else-if="tab === 'kb'" :project-id="projectId" class="h-full" @open-module="openModule" />
         <ProjectModulesTab v-else-if="tab === 'modules'" :project-id="projectId" @open-module="openModule" />
         <ProjectModulePage v-else-if="tab === 'module'" :project-id="projectId" :path="modulePath" @open-module="openModule" />

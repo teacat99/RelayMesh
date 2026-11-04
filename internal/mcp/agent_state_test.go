@@ -318,6 +318,7 @@ func TestIsQueryCall(t *testing.T) {
 		{"workflow_context", "checkpoint_list", true},
 		{"workflow_context", "task_get", true},
 		{"workflow_context", "session_doc_get", true},
+		{"workflow_context", "inbox_get", true}, // #303 B：按编号重读一条追加，只读，算「查询」
 		{"workflow_context", "inbox_ack", false},
 		{"workflow_context", "inbox_peek", false},
 		{"workflow_context", "set_phase", false},

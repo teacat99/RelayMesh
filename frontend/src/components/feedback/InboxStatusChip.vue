@@ -240,7 +240,6 @@ async function copyInstall(text: string) {
               aria-label="异步对话"
               :checked="asyncView.enabled"
               :disabled="!asyncSummary.canToggle || asyncStore.busy"
-              :title="asyncSummary.blockedReason || undefined"
               @update:checked="(v: boolean) => toggleAsync(v)"
             />
           </div>
@@ -248,10 +247,7 @@ async function copyInstall(text: string) {
             <b class="text-foreground">{{ asyncSummary.label }}</b>
             <span v-if="asyncSummary.detail"> · {{ asyncSummary.detail }}</span>
           </p>
-          <p v-if="asyncSummary.blockedReason" class="text-amber-600 dark:text-amber-400" data-testid="async-mode-blocked">
-            {{ asyncSummary.blockedReason }}
-          </p>
-          <label v-if="asyncStore.profiles.length && (asyncView.enabled || asyncView.can_enable)" class="flex items-center gap-2 text-muted-foreground">
+          <label v-if="asyncStore.profiles.length" class="flex items-center gap-2 text-muted-foreground">
             <span class="shrink-0">授权档位</span>
             <select
               data-testid="async-mode-profile"
@@ -264,7 +260,7 @@ async function copyInstall(text: string) {
               <option v-for="p in asyncStore.profiles" :key="p.id" :value="p.id">{{ profileOptionLabel(p) }}</option>
             </select>
           </label>
-          <p v-if="asyncView.profile && (asyncView.enabled || asyncView.can_enable)" class="text-muted-foreground/80" data-testid="async-mode-profile-rules">
+          <p v-if="asyncView.profile" class="text-muted-foreground/80" data-testid="async-mode-profile-rules">
             {{ asyncView.profile.rules }}
           </p>
         </div>

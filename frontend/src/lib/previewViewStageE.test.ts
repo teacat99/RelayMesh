@@ -107,11 +107,11 @@ describe('预览视图阶段 E-b：日期分隔', () => {
     assert.ok(gap > 0 && round > gap && tail > round, '顺序应为 间隙块 → 轮次 → 末尾块')
     assert.ok(!/inRoundKey/.test(body), '轮次里面的块（提问与回复之间）不是顶层条目，不能参与日期分隔')
     assert.match(body, /b\.type === 'stack' \? b\.entries\[0\]\.at : b\.entry\.at/, '摞取第一张卡的时间，与 data-timeline-at 一致')
-    // 「今天 / 昨天」过零点会自己变，但不能直接读每 10 秒走一下的 inboxNow：那样每 10 秒 dayMarks 就是一个新对象，整条时间线跟着重画（#215）。
+    // 「今天 / 昨天」过零点会自己变，但不能直接读会走的时钟（coarseNow）：那样时钟每走一下 dayMarks 就是一个新对象，整条时间线跟着重画（#215）。
     // 只依赖 todayKey（「今天是几号」这个字符串，由低频时钟推出），日期标签取当下时间
     assert.match(body, /void todayKey\.value/, '依赖 todayKey')
     assert.match(body, /daySeparators\(items, new Date\(\)\)/, '日期标签用当下时间')
-    assert.ok(!/inboxNow/.test(body), 'dayMarks 里不能直接读 inboxNow')
-    assert.match(script, /const todayKey = computed\(\(\) => \{\s*const d = new Date\(inboxNow\.value\)\s*return `\$\{d\.getFullYear\(\)\}-\$\{d\.getMonth\(\)\}-\$\{d\.getDate\(\)\}`\s*\}\)/, 'todayKey 由低频时钟推出日历日')
+    assert.ok(!/coarseNow|inboxNow/.test(body), 'dayMarks 里不能直接读时钟')
+    assert.match(script, /const todayKey = computed\(\(\) => \{\s*const d = new Date\(coarseNow\.value\)\s*return `\$\{d\.getFullYear\(\)\}-\$\{d\.getMonth\(\)\}-\$\{d\.getDate\(\)\}`\s*\}\)/, 'todayKey 由低频时钟推出日历日')
   })
 })

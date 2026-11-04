@@ -55,15 +55,30 @@ type autoUpgradeResult struct {
 	DataDir  string
 	// Capable 报告这台主机上的 Agent 是否具备自动升级的前提（以 systemd 管理的常驻服务运行）。
 	Capable bool
+	// Unsupported 非空说明这台主机因为平台原因永远用不了自动升级（例如 OpenWrt 的 procd）；status 时如实告诉所有者，
+	// 而不是让他以为装好服务再开启就行。
+	Unsupported string
 	// Check 是 Agent 最近一次自动升级检查的结果（status 时读取；没检查过或没有同意时为 nil）。
 	Check *agent.AutoCheckNote
+}
+
+// autoUpgradePlatformError 判断这个平台本身能不能使用自动升级（不看有没有装服务）；能则返回 nil。
+// 平台不行是永久的，所以排在一切之前报告：别让使用者先去补公钥、改时间段，补完才发现这台主机永远用不了。
+func autoUpgradePlatformError(s sysOps) error {
+	if s.goos != "linux" {
+		return errors.New("这个系统暂不支持自动升级（目前只有 Linux 上由 systemd 管理的常驻服务支持）；请继续用手动升级（" + "relaymesh-agent upgrade" + "），或在 Web 上用「升级窗口」拿到命令")
+	}
+	if mgr := s.manager(); mgr != nil {
+		return mgr.selfUpgradeBlocker()
+	}
+	return nil
 }
 
 // autoUpgradeHostError 判断这台主机能否使用自动升级；能则返回 nil。
 // 前提与 Web 一键升级一致：只有 Linux 上由 systemd 管理的常驻服务才有「自己升级」的能力。
 func autoUpgradeHostError(s sysOps, wantUser bool) error {
-	if s.goos != "linux" {
-		return errors.New("这个系统暂不支持自动升级（目前只有 Linux 上由 systemd 管理的常驻服务支持）；请继续用手动升级（" + "relaymesh-agent upgrade" + "），或在 Web 上用「升级窗口」拿到命令")
+	if err := autoUpgradePlatformError(s); err != nil {
+		return err
 	}
 	if _, err := s.installedScope(wantUser); err != nil {
 		if errors.Is(err, errNothingToUpgrade) {
@@ -117,6 +132,9 @@ func doAutoUpgradeWith(s sysOps, action string, opts autoUpgradeOpts, dataDir st
 	res := autoUpgradeResult{Action: action, FilePath: agent.AutoUpgradePath(dataDir), DataDir: dataDir}
 	switch action {
 	case "enable":
+		if err := autoUpgradePlatformError(s); err != nil {
+			return res, err
+		}
 		cfg, err := buildAutoUpgradeConfig(opts)
 		if err != nil {
 			return res, err
@@ -141,6 +159,9 @@ func doAutoUpgradeWith(s sysOps, action string, opts autoUpgradeOpts, dataDir st
 		// 普通用户查看系统级安装时会得到「需要管理员权限」：服务确实装着，只是这个用户改不了，不能因此说「没有常驻服务」。
 		err := autoUpgradeHostError(s, wantUser)
 		res.Capable = err == nil || errors.Is(err, errUpgradeNeedRoot)
+		if errors.Is(err, errProcdNoSelf) {
+			res.Unsupported = err.Error()
+		}
 	default:
 		return res, fmt.Errorf("不认识的动作 %q，应为 enable / disable / status", action)
 	}
@@ -245,7 +266,9 @@ func cmdAutoUpgrade(_ context.Context, args []string, env Env) int {
 			} else {
 				env.printf("同意文件: %s\n", res.FilePath)
 			}
-			if !res.Capable {
+			if res.Unsupported != "" {
+				env.printf("⚠ %s；这个设置不会生效。\n", res.Unsupported)
+			} else if !res.Capable {
 				env.printf("⚠ 但没有检测到这台主机上有已安装的 Agent 常驻服务（Linux + systemd）：这个设置不会生效。\n")
 			}
 			if res.Mode == termproto.AutoUpgradeSilent {
@@ -273,7 +296,11 @@ func cmdAutoUpgrade(_ context.Context, args []string, env Env) int {
 		} else {
 			env.printf("自动升级: 未开启（默认）\n")
 			env.printf("同意文件: %s\n", res.FilePath)
-			env.printf("开启提示模式（需要先把 Agent 装成常驻服务）：%s\n", cmdLine(env.Prog+" auto-upgrade enable --mode notify"))
+			if res.Unsupported != "" {
+				env.printf("⚠ %s。\n", res.Unsupported)
+			} else {
+				env.printf("开启提示模式（需要先把 Agent 装成常驻服务）：%s\n", cmdLine(env.Prog+" auto-upgrade enable --mode notify"))
+			}
 		}
 	}
 	return 0

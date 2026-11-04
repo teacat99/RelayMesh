@@ -196,6 +196,9 @@ describe('预览视图渲染压力（#169）：进度通知卡离屏跳过渲染
 
 describe('预览视图渲染压力（#169 第三期）：末尾通知渐进渲染 + 次要请求让路', () => {
   const list = read('components/feedback/preview-view/PreviewMessageList.vue')
+  // 诊断开关与面包屑（#290，诊断设施，已决定保留）：下面的结构类断言看的是「正常逻辑」，先把 `if (DIAG) …` 的面包屑语句去掉再匹配
+  // （块形式与单行形式都去；将来真要拿掉诊断设施，这个函数与相关断言一并还原）
+  const noDiag = (src: string) => src.replace(/^[ \t]*if \(DIAG\) \{[\s\S]*?\n[ \t]*\}\n/gm, '').replace(/^[ \t]*if \(DIAG\) [^\n]*\n/gm, '')
 
   it('末尾渲染窗口：补齐完成 / 块数不多时就是 tailBlocks 本身（行为与以前完全一样）；容器带 data-tail-total / data-tail-hidden 供 e2e 等「补齐完成」', () => {
     assert.match(list, /const visibleTailBlocks = computed\(\(\) => \(tailStart\.value > 0 \? tailBlocks\.value\.slice\(tailStart\.value\) : tailBlocks\.value\)\)/)
@@ -207,9 +210,10 @@ describe('预览视图渲染压力（#169 第三期）：末尾通知渐进渲�
     assert.ok(!/v-show/.test(tail[1]), '末尾容器不能用 v-show 隐藏内容')
   })
 
-  it('起点按块的键钉住（新通知追加、晚到的条目插进中间，窗口都不滑动）；钉住的块不见了就整段渲染；钉点的 watch 不用 sync', () => {
+  it('起点按块的键钉住（新通知追加、晚到的条目插进中间，窗口都不滑动）；钉住的块不见了就整段渲染（有界渲染下改按条目找回，#296）；钉点的 watch 不用 sync', () => {
     assert.match(list, /const tailPinnedKey = ref<string \| null>\(null\)/)
-    assert.match(list, /pinned = key === '' \? 0 : Math\.max\(0, blocks\.findIndex\(b => b\.key === key\)\)/)
+    // 旧路径（没开有界渲染）逐字不变：找不到块的键就是 0（整段渲染）
+    assert.match(list, /if \(key === ''\) pinned = 0\s*\n\s*else if \(TAIL_BOUNDED\) pinned = resolvePinnedIndex\(blocks, key, tailPinEntryKey\.value, tailPinIndex\.value\)\.index\s*\n\s*else pinned = Math\.max\(0, blocks\.findIndex\(b => b\.key === key\)\)/)
     const pin = list.match(/watch\(\(\) => tailBlocks\.value\.length > 0 && tailPinnedKey\.value === null,[\s\S]*?\}, \{([^}]*)\}\)/)
     assert.ok(pin, '找得到钉起点的 watch')
     assert.ok(!/flush:\s*'sync'/.test(pin[1]), 'sync 会让每次依赖变化都重算整条时间线')
@@ -225,23 +229,119 @@ describe('预览视图渲染压力（#169 第三期）：末尾通知渐进渲�
   })
 
   it('补齐一批的视口保持（#252）：停在底部走贴底（followBottom）、不钉锚点，并撤掉前一批留下的钉锚点；没贴底才钉；用户刚向上看时按没贴底算', () => {
-    const body = list.match(/async function fillTailBatch\(\) \{([\s\S]*?)\n\}\n/)?.[1] ?? ''
+    const body = noDiag(list.match(/async function fillTailBatch\(force = false, explicit = false\) \{([\s\S]*?)\n\}\n/)?.[1] ?? '')
     assert.ok(body, '找得到 fillTailBatch')
     // 模式由纯函数定；贴底以「最近一次滚动之后是否仍紧贴底部」的标记为准，没有标记再看几何；用户刚向上看（让位期内）传 Infinity
-    assert.match(body, /const mode = first === null \? 'none' : tailHoldMode\(firstTop, gap\)/)
+    assert.match(body, /const mode: TailHoldMode = explicit \|\| first === null \? 'none' : tailHoldMode\(firstTop, gap\)/)
     // 「是否贴底」与 repinIfPinned 同一口径：标记 / 上一次的大小推算 / 让掉那次的判定（#252 残留：迟到的 scroll 事件把标记翻成假，批不能因此钉锚点）
     assert.match(body, /const wasPinned = pinnedAtBottom \|\| deferredPinned \|\| wasPinnedBeforeResize\(lastSize, container\.scrollTop\)/)
     assert.match(body, /userHolding\(lastUpIntentAt, performance\.now\(\)\)\s*\n\s*\? Number\.POSITIVE_INFINITY\s*\n\s*: wasPinned\s*\n\s*\? 0\s*\n\s*: bottomGap\(/)
     // 贴底：撤掉旧的钉锚点（在改起点之前），批插入之后 followBottom；锚点只在 'anchor' 模式下钉
-    assert.match(body, /if \(mode === 'bottom'\) cancelTailHold\(\)\s*\n\s*pinTailStart\(nextTailStart\(tailStart\.value\)\)\s*\n\s*await nextTick\(\)\s*\n\s*if \(mode === 'bottom'\) followBottom\(\)/)
-    assert.match(body, /else if \(mode === 'anchor' && first && first\.isConnected && chatScrollContainer\.value === container\) holdTailAnchor\(container, first, firstTop\)/)
+    assert.match(body, /if \(mode === 'bottom'\) cancelTailHold\(\)\s*\n\s*pinTailStart\(nextTailStart\(tailStart\.value\), 'fill'\)\s*\n\s*await nextTick\(\)\s*\n\s*if \(mode === 'bottom'\) followBottom\(\)/)
+    assert.match(body, /else if \(mode === 'anchor' && first && first\.isConnected && chatScrollContainer\.value === container\) \{\s*\n\s*holdTailAnchor\(container, first, firstTop\)/)
     assert.ok(!/shouldHoldFirst/.test(list), '列表里不再直接用 shouldHoldFirst（经 tailHoldMode）')
+  })
+
+  it('钉锚点之后基线跟上（#287，user-chain）：钉锚点把 scrollTop 加大了一批的高度，lastSize 必须立刻记成现在的大小、让掉的判定作废——否则「上一次的大小 + 现在的 scrollTop」算出负的离底、被当成贴底，下一批把用户拽回底部', () => {
+    const body = noDiag(list.match(/async function fillTailBatch\(force = false, explicit = false\) \{([\s\S]*?)\n\}\n/)?.[1] ?? '')
+    assert.ok(body, '找得到 fillTailBatch')
+    // 紧跟在 holdTailAnchor 之后（同一个同步段里，没有 await 隔开），且只在钉了锚点的分支里；
+    // 诊断开关 tailfill（#290）关着时不更新基线（#287 之前的行为），所以这两句包在 if (TAIL_BOUNDED) 里
+    assert.match(body, /holdTailAnchor\(container, first, firstTop\)\s*\n(?:\s*\/\/[^\n]*\n)+\s*if \(TAIL_BOUNDED\) \{\s*\n\s*lastSize = \{ scrollHeight: container\.scrollHeight, clientHeight: container\.clientHeight \}\s*\n\s*deferredPinned = false\s*\n\s*\}/)
+    // 贴底分支不动基线：followBottom 之后的负离底本来就是「在底部」
+    const bottomBranch = body.match(/if \(mode === 'bottom'\) followBottom\(\)\s*\n([\s\S]*?)else if \(mode === 'anchor'/)
+    assert.ok(bottomBranch, '找得到贴底分支')
+    assert.ok(!/lastSize/.test(bottomBranch[1]), '贴底分支里不碰 lastSize')
+    // loadEarlier 放回锚点之后同一个机理、同一类处理（把基线作废）：两处注释互相指着，改一处要想到另一处
+    assert.match(list, /if \(!wasAtBottom\) lastSize = null/)
+    assert.match(body, /与 loadEarlier 放回锚点之后同一个机理/)
+  })
+
+  it('有界前瞻（#287）：空闲补齐前先看 tailFillNeed，视口上方已经备好两屏就直接返回、不排下一批；用户够到 / 点细条 / 「全部展开」不受限', () => {
+    const body = noDiag(list.match(/async function fillTailBatch\(force = false, explicit = false\) \{([\s\S]*?)\n\}\n/)?.[1] ?? '')
+    assert.ok(body, '找得到 fillTailBatch')
+    // 门放在 try 里、量完第一块的位置之后：提前 return 走 finally 复位 tailFilling，不会执行收尾处的 scheduleTailFill（链到此为止）
+    // 空闲补齐：额度用完（TAIL_CHAIN_BATCHES）或位置上不需要，都直接返回；补一批扣一份额度；用户够到（force）与「全部展开」不看这道门
+    // 诊断开关 tailfill（#290）关着时整道门不走（#287 之前：空闲补齐一路补到头），所以条件前面多一个 TAIL_BOUNDED
+    assert.match(body, /if \(TAIL_BOUNDED && !force && !tailExpandAll\.value\) \{\s*\n\s*if \(tailChainLeft <= 0\) return\s*\n\s*if \(first !== null && tailFillNeed\(firstTop, container\.clientHeight, tailStart\.value\) === 'none'\) return\s*\n\s*tailChainLeft--\s*\n\s*\}/)
+    const gate = body.search(/if \(TAIL_BOUNDED && !force && !tailExpandAll\.value\) \{/)
+    assert.ok(gate > 0, '找不到前瞻的门')
+    assert.ok(body.indexOf('const firstTop = ') < gate && gate < body.indexOf('pinTailStart(nextTailStart('), '门在量位置之后、改起点之前')
+    assert.ok(gate < body.indexOf('} finally {'), '门在 try 里面')
+    // 提前 return 走 finally 复位 tailFilling，不会执行收尾处的 scheduleTailFill（链到此为止）；点「展开更多」的那一批不接着排空闲补齐
+    assert.match(list, /\} finally \{\s*tailFilling = false\s*\}\s*\n\s*if \(!explicit\) scheduleTailFill\(\)/)
+    // 额度：声明、点名要看 / 滚动探测 / 换工作流时重置
+    assert.match(list, /let tailChainLeft = TAIL_CHAIN_BATCHES/)
+    assert.match(list, /tailChainLeft = TAIL_CHAIN_BATCHES \/\/ 用户点名要看/)
+    assert.match(list, /tailChainLeft = TAIL_CHAIN_BATCHES\s*\n\s*tailProbeMuteUntil = 0/)
+    // 滚动探测：now 立刻补（force），idle 排一次空闲预取，其余什么都不做
+    const probe = noDiag(list.match(/function probeTailFill\(\) \{([\s\S]*?)\n\}\n/)?.[1] ?? '')
+    assert.ok(probe, '找得到 probeTailFill')
+    assert.match(probe, /const need = tailFillNeed\(offsetInContainer\(container, first\), container\.clientHeight, tailStart\.value\)/)
+    assert.match(probe, /if \(need === 'none'\) return\s*\n\s*tailChainLeft = TAIL_CHAIN_BATCHES[^\n]*\n\s*if \(need === 'now'\) \{\s*cancelTailIdle\(\)\s*void fillTailBatch\(true\)\s*\} else scheduleTailFill\(\)/)
+    // 点细条之后的静默期里，滚动探测不再触发（自己把细条滚到顶端产生的滚动事件，不是用户在向上够）
+    assert.match(probe, /performance\.now\(\) < tailProbeMuteUntil/)
+    // 旧的探测（shouldFillNow）只留在诊断开关 tailfill 关着（默认）的分支里；开着时只走 tailFillNeed（#290）
+    assert.match(probe, /if \(!TAIL_BOUNDED\) \{[\s\S]*?shouldFillNow\(offsetInContainer\(container, first\)\)[\s\S]*?return\s*\n\s*\}\s*\n\s*const need = tailFillNeed/)
+    assert.equal([...list.matchAll(/shouldFillNow\(/g)].length, 1, 'shouldFillNow 只在这一个旧分支里用')
+    // 换工作流：「全部展开」的标记一并重置
+    assert.match(list, /cancelTailFill\(\)\s*\n\s*tailPinnedKey\.value = null\s*\n\s*tailPinEntryKey\.value = ''\s*\n\s*tailPinIndex\.value = 0\s*\n\s*tailExpandAll\.value = false/)
+  })
+
+  it('有界渲染下起点按条目再钉一道（#296）：块的键丢了也找得回来；条目键与下标先于块的键写入；旧路径不读这两个新状态；每处钉子都说明来由', () => {
+    const fn = list.match(/function pinTailStart\(index: number, why: TailWhy\) \{([\s\S]*?)\n\}\n/)?.[1] ?? ''
+    assert.ok(fn, '找得到 pinTailStart')
+    // 先写条目键与下标、最后写块的键：tailStart 在这之后才被重算，读到的是一致的一组
+    assert.match(fn, /tailPinEntryKey\.value = blockFirstEntryKey\(blocks\[index\]\)\s*\n\s*tailPinIndex\.value = index\s*\n\s*tailPinnedKey\.value = blocks\[index\]\.key/)
+    // 钉「全部」时三个状态一起复位
+    assert.match(fn, /index <= 0 \|\| index >= blocks\.length\) \{\s*\n\s*tailPinEntryKey\.value = ''\s*\n\s*tailPinIndex\.value = 0\s*\n\s*tailPinnedKey\.value = ''/)
+    // 新状态只在有界分支里被读（tailStart 的计算属性里）；旧分支与默认路径一个字都没读
+    const computedBody = list.match(/const tailStart = computed\(\(\) => \{([\s\S]*?)\n\}\)/)?.[1] ?? ''
+    assert.equal([...computedBody.matchAll(/tailPinEntryKey|tailPinIndex/g)].length, 2, 'tailStart 里只在 TAIL_BOUNDED 那一行读两次')
+    assert.match(computedBody, /else if \(TAIL_BOUNDED\) pinned = resolvePinnedIndex\([^\n]*tailPinEntryKey\.value, tailPinIndex\.value\)/)
+    // 三处钉子（第一次 / 点名要看 / 补一批）都说明来由，tail:jump 面包屑据此分辨是谁把窗口推开的
+    assert.match(list, /pinTailStart\(initialTailStart\(tailBlocks\.value\.length\), 'init'\)/)
+    assert.match(list, /pinTailStart\(next, 'reveal'\)/)
+    assert.match(list, /pinTailStart\(nextTailStart\(tailStart\.value\), 'fill'\)/)
+    assert.equal([...list.matchAll(/pinTailStart\(/g)].length, 4, '定义 + 三处调用，没有别的路径悄悄改起点')
+  })
+
+  it('tail:jump 面包屑（#296 诊断）：watch 只在显式诊断开着时才装；是大跳才记；负载来自纯函数 tailJumpDetail', () => {
+    assert.match(list, /if \(DIAG\) \{\s*\n\s*watch\(tailStart, \(to, from\) => \{/)
+    assert.match(list, /const jump = tailJumpDetail\(from, to, blocks\.length, tailWhy \|\| 'regroup', how\)/)
+    assert.match(list, /if \(jump\) diag\.crumb\('tail:jump', \{ \.\.\.jump \}, true\)/)
+    // 「谁钉的」只在诊断开着时记，批后清掉：起点变了而这里是空的 = 没有人钉，是块的分摞变了
+    assert.match(list, /if \(DIAG\) noteTailWhy\(why\)/)
+    assert.match(list, /queueMicrotask\(\(\) => \{ tailWhy = '' \}\)/)
+  })
+
+  it('窗口顶部的细条（#287）：补不全时给出「更早还有 N 条未展开」与手动展开的入口；它不是时间线条目（无 data-timeline-key / data-rail-*），点「展开更多」把细条带到视口顶端再补一批', () => {
+    // 诊断开关 tailbar（#290）关着时不渲染细条（#287 之前没有它）
+    const marker = list.match(/<div\s+v-if="TAIL_BAR && tailStart > 0"\s+ref="tailMarkerRef"([\s\S]*?)>\s*<span v-if="tailExpandAll"/)
+    assert.ok(marker, '找得到细条')
+    assert.match(marker[1], /data-testid="tail-unexpanded"/)
+    assert.ok(!/data-timeline-key|data-rail-/.test(marker[1]), '细条不是时间线条目：不进右侧轨，也不能被当成「已渲染的第一块」')
+    assert.match(list, /data-testid="tail-expand"[\s\S]*?@click="expandTailMore"/)
+    assert.match(list, /data-testid="tail-expand-all"[\s\S]*?@click="expandTailAll"/)
+    assert.match(list, /function expandTailMore\(\) \{\s*cancelTailIdle\(\)\s*void fillTailBatch\(true, true\)\s*\}/)
+    // 「全部展开」不滚动、不动贴底标记（不是 explicit）：补进来的块与以前自己补齐时一样按几何保住视口
+    assert.match(list, /function expandTailAll\(\) \{\s*tailExpandAll\.value = true\s*cancelTailIdle\(\)\s*void fillTailBatch\(true\)\s*\}/)
+    // 点了细条：先把细条带到视口顶端，贴底的标记作废，补这一批时既不贴底也不钉锚点
+    const body = noDiag(list.match(/async function fillTailBatch\(force = false, explicit = false\) \{([\s\S]*?)\n\}\n/)?.[1] ?? '')
+    assert.match(body, /if \(explicit\) \{\s*\n\s*\/\/[^\n]*\n\s*tailChainLeft = 0\s*\n\s*tailProbeMuteUntil = performance\.now\(\) \+ TAIL_EXPLICIT_MUTE_MS\s*\n\s*const marker = tailMarkerRef\.value\s*\n\s*if \(marker && marker\.isConnected\) container\.scrollTop \+= offsetInContainer\(container, marker\) - TAIL_MARKER_TOP_PX\s*\n\s*pinnedAtBottom = false\s*\n\s*deferredPinned = false\s*\n\s*\}/)
+    // 条数按条目算（一摞卡片算多条），不是按块
+    assert.match(list, /n \+= b\.type === 'stack' \? b\.entries\.length : 1/)
+    // 与「已渲染的第一块」的选择器共存：细条没有 data-timeline-key，选择器只认带它的直接子元素
+    assert.match(list, /querySelector<HTMLElement>\('\[data-tail-total\] > \[data-timeline-key\]'\)/)
   })
 
   it('被点名要看的块先露出来：右侧轨 / 搜索命中走 revealEntry，「待答复」徽标 / Q 引用走 focusRef；滚动时探测用户是否在向上够', () => {
     assert.match(list, /if \(found\.gapKey === TIMELINE_TAIL_KEY\) revealTailBlock\(found\.block\.key\)/)
     assert.match(list, /revealTailIndex\(tailBlocks\.value\.findIndex\(b => blockHoldsConfirm\(b, ref\)\)\)/)
-    assert.match(list, /if \(tailStart\.value > 0\) probeTailFill\(\)/)
+    // 只有向上的滚动才探测：向下读（点「展开更多」之后读新展开的内容、滚动锚定补偿位移）不该再引出一批
+    // （诊断开关 tailfill 关着时每次滚动都探测，所以条件里多一个 !TAIL_BOUNDED；#290）
+    assert.match(noDiag(list), /const movedUp = !TAIL_BOUNDED \|\| tailLastScrollTop < 0 \|\| scrollTop < tailLastScrollTop - 0\.5\s*\n\s*tailLastScrollTop = scrollTop\s*\n\s*if \(tailStart\.value > 0 && movedUp\) probeTailFill\(\)/)
+    assert.match(list, /tailChainLeft = TAIL_CHAIN_BATCHES\s*\n\s*tailProbeMuteUntil = 0\s*\n\s*tailLastScrollTop = -1/)
     // 末尾容器的选择器不能在脚本里写 data-testid 字面量（对等测试的负向对照按文字找模板里的 testid）
     assert.match(list, /querySelector<HTMLElement>\('\[data-tail-total\] > \[data-timeline-key\]'\)/)
   })

@@ -13,10 +13,16 @@ import (
 // branch list 写明「派单」的开没开 / 是否同板与下一步；派单与结束分支的回执提示。
 
 // branchAssignFixture 在 policyFixture 的基础上建分支关系：wf-a 是主会话；wf-b 协作（任务 = 派单）、wf-c 仅可见（任务 = 只读）、
-// wf-solo 协作但不在项目的板上。
-func branchAssignFixture(t *testing.T) *policyFixture {
+// wf-solo 协作、会话目录没登记进项目。
+//
+// wf-solo 默认没有任务：沿用主会话的项目板（#284），与另两个分支一样「同板」。soloTasks 非空时，这些任务在它被挂成分支之前
+// 就建在它自己的独立板上（老分支，#280 的 slot-5 事故），挂上之后它仍钉在那张板上、与主会话不同板。
+func branchAssignFixture(t *testing.T, soloTasks ...string) *policyFixture {
 	t.Helper()
 	f := newPolicyFixture(t)
+	for _, title := range soloTasks {
+		f.batchTask("wf-solo", title)
+	}
 	visible, _ := model.BranchExposePreset(model.ExposePresetVisible)
 	for branch, exp := range map[string]*model.BranchExpose{"wf-b": nil, "wf-c": &visible, "wf-solo": nil} {
 		if _, err := f.srv.store.LinkBranch(context.Background(), store.LinkBranchInput{
@@ -66,7 +72,18 @@ func TestBranchListAssignView(t *testing.T) {
 	}
 	check("wf-b", true, true, "assignee: \"wf-b\"", "assign", "，可派任务")
 	check("wf-c", false, true, "把「任务」打开", "read", "，不可派任务")
-	check("wf-solo", true, false, "登记进你所在的项目", "assign", "，可派任务")
+	// 会话目录没登记进项目、名下也没有任务的分支沿用主会话的项目板（#284）：同板，可以直接派单。
+	check("wf-solo", true, true, "assignee: \"wf-solo\"", "assign", "，可派任务")
+
+	// 不同板的行多出「为什么」（#280）；同板的行（含沿用主会话板的 wf-solo）没有这几项。
+	for _, shared := range []string{"wf-b", "wf-c", "wf-solo"} {
+		a := asMap(byBranch[shared]["assign"])
+		for _, k := range []string{"board_reason", "main_board_reason", "board_note"} {
+			if _, has := a[k]; has {
+				t.Fatalf("同板的 %s 不该有 %s: %v", shared, k, a)
+			}
+		}
+	}
 
 	// 分支一侧：开放了派单就告诉它怎么接、怎么交；只读的没有这句。
 	b := branchDo(t, f.srv, "wf-b", map[string]any{"action": "list"})
@@ -82,9 +99,42 @@ func TestBranchListAssignView(t *testing.T) {
 	}
 }
 
+// 已有任务的分支（#280，idcm-core 的 slot-5）：任务把它钉在独立板上，branch list 必须说「钉住」，不能再让人去「登记目录」；
+// 派单被拒的文案也点明钉住的任务个数。
+func TestBranchListAssignViewPinnedByTasks(t *testing.T) {
+	f := branchAssignFixture(t, "分支自己先建的任务", "分支自己先建的任务二")
+
+	out := branchDo(t, f.srv, "wf-a", map[string]any{"action": "list"})
+	var solo map[string]any
+	for _, it := range asList(out["branches"]) {
+		if m := asMap(it); m["branch"] == "wf-solo" {
+			solo = asMap(m["assign"])
+		}
+	}
+	if solo == nil || solo["board_shared"] != false || solo["board_reason"] != "pinned_by_tasks" {
+		t.Fatalf("已有任务的分支应是 pinned_by_tasks: %v", solo)
+	}
+	if note, _ := solo["board_note"].(string); !strings.Contains(note, "分支名下已有 2 个任务") || !strings.Contains(note, "显式合并") {
+		t.Fatalf("board_note 应写明钉住的任务个数与换板的路径: %v", solo["board_note"])
+	}
+	how, _ := solo["how"].(string)
+	for _, want := range []string{"换不了板", "暂时派不了单", "用户决定", "branch(action: \"say\")"} {
+		if !strings.Contains(how, want) {
+			t.Fatalf("how 应含 %q: %s", want, how)
+		}
+	}
+	if strings.Contains(how, "登记进你所在的项目") {
+		t.Fatalf("已有任务的分支登记目录也换不了板，how 不该再让人去登记目录: %s", how)
+	}
+
+	f.mode("enforce")
+	seq := f.batchTask("wf-a", "要派的任务")
+	f.updateFails("wf-a", seq, map[string]any{"assignee": "wf-solo"}, "它名下已有 2 个任务")
+}
+
 // enforce 档整圈：主会话（普通 Agent，没有管理授权）派给自己的分支 → 分支接取 → 交付 → 主会话验收；负例拒绝文案点明原因；成功的派单不产生拒绝审计。
 func TestBranchAssignEnforceFullLoop(t *testing.T) {
-	f := branchAssignFixture(t)
+	f := branchAssignFixture(t, "老分支自己先建的任务")
 	f.mode("enforce")
 	seq := f.batchTask("wf-a", "改接口")
 

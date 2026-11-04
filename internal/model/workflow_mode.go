@@ -15,6 +15,16 @@ const (
 	FeedbackKindFeedback = "feedback"
 	FeedbackKindNotice   = "notice"
 
+	// FeedbackNoticeLevelKey 是「重点」级进度通知（#275）：网页上用强调样式显示，要用户滑动确认「已收到」。
+	// 普通级不写库（空串），旧版本与旧数据保持原样；只有 kind = notice 的行才可能是重点级。
+	// FeedbackNoticeLevelNormal 只用来表示调用方显式传了 normal，不入库。
+	FeedbackNoticeLevelKey    = "key"
+	FeedbackNoticeLevelNormal = "normal"
+
+	// KeyNoticeLimitPerHour 是每个工作流每滚动一小时最多发布的重点通知条数：重点用多了就不「重点」了，
+	// 超出的按普通通知发布（并在回执里说明），不是报错。
+	KeyNoticeLimitPerHour = 3
+
 	// 授权档位的风险上限：智能体不必先问就能处理到哪一级。
 	// L0 只做读与分析，任何写入都先问；L1 可回滚的改动（工作树内修改、本地提交）直接做。
 	// 不可逆的操作（L2）在任何档位下都要用户明确批准才能执行（INV-3）——异步对话里发 L2 确认卡、批准前不执行——

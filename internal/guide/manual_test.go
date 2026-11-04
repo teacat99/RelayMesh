@@ -273,6 +273,35 @@ func TestSearchFindsCommonQuestions(t *testing.T) {
 		{"凭据 权限", "credentials-and-permissions"},
 		{"项目 角色", "projects-and-access"},
 		{"确认 提问", "confirm-items"},
+		// 项目归档导出：用户会问「怎么导出 / 备份项目」「续导」「清单」，也会直接问接口参数。
+		{"项目 导出 备份", "project-archive"},
+		{"归档 导出", "project-archive"},
+		{"after_seq", "project-archive"},
+		{"manifest.json", "project-archive"},
+		{"project.export", "project-archive"},
+		// 给脚本 / 智能体用的 MCP 工具（#272）：定时备份、工具名、权限位。
+		{"project_archive", "project-archive"},
+		{"定时备份 脚本", "project-archive"},
+		{"项目归档导出 权限", "credentials-and-permissions"},
+		{"archive.grant", "project-archive"},
+		// 全文搜索（#266）：快捷键、范围、为什么搜不到、开关与接口。
+		{"全文搜索", "search"},
+		{"全局搜索 快捷键", "search"},
+		{"ctrl+k 搜索", "search"},
+		{"单个汉字 搜不到", "search"},
+		{"搜索 范围 项目", "search"},
+		{"全文索引 关闭", "search"},
+		{"RELAYMESH_SEARCH_INDEX", "search"},
+		{"search_unavailable", "search"},
+		{"/api/v1/search", "search"},
+		// 可选的语义检索（#266 阶段 2）：嵌入服务、密钥保管、测试连接。
+		{"语义检索", "search"},
+		{"嵌入服务 API Key", "search"},
+		{"master.key", "search"},
+		{"密钥 主机不一致", "search"},
+		{"测试连接 嵌入", "search"},
+		{"允许 http 与内网地址", "search"},
+		{"/api/v1/search/semantic", "search"},
 	}
 	for _, c := range cases {
 		hits := Default.Search(c.query, 8)

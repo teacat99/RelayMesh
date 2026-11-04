@@ -34,19 +34,20 @@ describe('summarizeAsyncMode', () => {
     assert.equal(s.canToggle, false)
   })
 
-  test('从未开启 + 没见过 hook：不能开，并告诉人先装 hook', () => {
+  test('从未开启 + 没见过 hook：照样能开（#271），并告诉人 hook 接入后自动生效', () => {
     const s = summarizeAsyncMode(view())
     assert.equal(s.state, 'never')
-    assert.equal(s.canToggle, false)
-    assert.match(s.blockedReason, /hook/)
-    assert.match(s.detail, /先安装/)
+    assert.equal(s.canToggle, true)
+    assert.match(s.detail, /先开启/)
+    assert.match(s.detail, /自动生效/)
   })
 
-  test('从未开启 + 见过 hook：可以开', () => {
-    const s = summarizeAsyncMode(view({ can_enable: true }))
+  test('从未开启 + 见过 hook：可以开，说明里不再提「先开启 / 自动生效」', () => {
+    const s = summarizeAsyncMode(view({ can_enable: true, hook_last_seen_at: '2026-10-26T00:00:00Z' }))
     assert.equal(s.state, 'never')
     assert.equal(s.canToggle, true)
-    assert.equal(s.blockedReason, '')
+    assert.doesNotMatch(s.detail, /自动生效/)
+    assert.match(s.detail, /开启后/)
   })
 
   test('生效：说明里写明不可逆操作要您批准才执行（发 L2 确认卡，不阻断其余工作）', () => {
@@ -70,17 +71,25 @@ describe('summarizeAsyncMode', () => {
     assert.match(s.detail, /60 分钟/)
   })
 
-  test('开着但连 can_enable 都是假（重启后 hook 记录清空）：仍然能关', () => {
-    const s = summarizeAsyncMode(view({ enabled: true, ever_enabled: true, reason: 'no_hook', can_enable: false }))
-    assert.equal(s.state, 'degraded')
-    assert.equal(s.canToggle, true)
+  test('提前开启、还没见过 hook：状态是「等待 hook 接入」，开关仍能关；hook 过期则是「暂未生效」', () => {
+    const waiting = summarizeAsyncMode(view({
+      enabled: true, ever_enabled: true, reason: 'no_hook', can_enable: true,
+      reason_text: '异步对话已开启，等这个工作流的编辑器 hook 接入后自动生效',
+    }))
+    assert.equal(waiting.state, 'degraded')
+    assert.equal(waiting.label, '已开启，等待 hook 接入')
+    assert.equal(waiting.canToggle, true)
+    assert.match(waiting.detail, /自动生效/)
+    const stale = summarizeAsyncMode(view({ enabled: true, ever_enabled: true, reason: 'hook_stale', can_enable: true }))
+    assert.equal(stale.label, '已开启，暂未生效')
   })
 
-  test('关过：已关闭；hook 还在时可再开，不在时不能再开', () => {
-    assert.equal(summarizeAsyncMode(view({ ever_enabled: true, reason: 'disabled', can_enable: true })).canToggle, true)
-    const gone = summarizeAsyncMode(view({ ever_enabled: true, reason: 'disabled', can_enable: false }))
-    assert.equal(gone.state, 'off')
-    assert.equal(gone.canToggle, false)
+  test('关过：已关闭，不论 hook 在不在都能再开', () => {
+    for (const can_enable of [true, false]) {
+      const s = summarizeAsyncMode(view({ ever_enabled: true, reason: 'disabled', can_enable }))
+      assert.equal(s.state, 'off')
+      assert.equal(s.canToggle, true)
+    }
   })
 })
 

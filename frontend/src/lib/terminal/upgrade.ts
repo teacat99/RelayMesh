@@ -16,8 +16,43 @@ export interface UpgradeBadge {
 
 export type UpgradeHost = Pick<
   HostView,
-  'agent_version' | 'agent_rev' | 'latest_agent_version' | 'upgrade_available' | 'upgrade_kind' | 'up_to_date_by_rev' | 'upgrade_window' | 'upgrade_job'
+  | 'agent_version'
+  | 'agent_rev'
+  | 'latest_agent_version'
+  | 'upgrade_available'
+  | 'upgrade_kind'
+  | 'up_to_date_by_rev'
+  | 'up_to_date_by_level'
+  | 'upgrade_notes'
+  | 'upgrade_window'
+  | 'upgrade_job'
 >
+
+/** 服务端把太多的说明折成的那一句（「另有 N 项更早的改动」）；它自己不是一项改动，但代表 N 项。 */
+const FOLDED_NOTE = /^另有 (\d+) 项更早的改动$/
+
+/**
+ * 把「升级级别」登记表的说明连成一句话：最多列 max 条，其余说「等共 N 项」（服务端折叠的那一句按它说的项数计入）。
+ * 没有说明（登记表里没有这两个版本的记录）返回空串。
+ */
+export function upgradeNotesText(notes: readonly string[] | undefined, max = 3): string {
+  if (!notes?.length) return ''
+  const real: string[] = []
+  let total = 0
+  for (const n of notes) {
+    const folded = FOLDED_NOTE.exec(n)
+    if (folded) {
+      total += Number(folded[1])
+    } else {
+      real.push(n)
+      total += 1
+    }
+  }
+  const shown = real.slice(0, max)
+  if (!shown.length) return `共 ${total} 项`
+  const text = shown.join('；')
+  return total > shown.length ? `${text} 等共 ${total} 项` : text
+}
 
 /** 升级窗口的默认时长（分钟）；与服务端 terminal.DefaultUpgradeWindow 一致。 */
 export const UPGRADE_WINDOW_MINUTES = 10
@@ -45,13 +80,16 @@ export function upgradeBadge(h: UpgradeHost): UpgradeBadge | null {
   if (job?.state === 'failed') return { text: '升级失败', title: jobBadgeTitle(job), tone: 'warn' }
   const now = h.agent_version || '未知版本'
   const latest = h.latest_agent_version || '未知版本'
+  // 「升级级别」登记表里查得到这段差异时，悬停多说一句升级后得到什么（查不到就没有这一句，与以前一致）。
+  const gains = upgradeNotesText(h.upgrade_notes)
+  const gainsLine = gains ? `\n升级后得到：${gains}` : ''
   if (h.upgrade_kind === 'older') {
-    return { text: '可升级', title: `当前 ${now}，服务端自带 ${latest}；点击查看如何升级`, tone: 'warn' }
+    return { text: '可升级', title: `当前 ${now}，服务端自带 ${latest}；点击查看如何升级${gainsLine}`, tone: 'warn' }
   }
   if (h.upgrade_kind === 'changed') {
     return {
       text: '代码有更新',
-      title: `当前 ${now}，服务端自带 ${latest}。两边的 Agent 代码确实不同，但这两个版本号无法比较新旧（例如同一天的两次构建）；点击查看如何升级`,
+      title: `当前 ${now}，服务端自带 ${latest}。两边的 Agent 代码确实不同，但这两个版本号无法比较新旧（例如同一天的两次构建）；点击查看如何升级${gainsLine}`,
       tone: 'warn',
     }
   }
@@ -68,15 +106,23 @@ export function upgradeSummary(h: UpgradeHost): string {
   const latest = h.latest_agent_version
   if (!latest) return `当前 Agent ${now}`
   if (!h.upgrade_available) {
-    return h.up_to_date_by_rev
-      ? `当前 Agent ${now}，服务端自带 ${latest}：两边的 Agent 代码完全一致（版本号不同只是构建号不同），不需要升级`
-      : `当前 Agent ${now}，与服务端自带的版本一致`
+    if (h.up_to_date_by_rev) {
+      return `当前 Agent ${now}，服务端自带 ${latest}：两边的 Agent 代码完全一致（版本号不同只是构建号不同），不需要升级`
+    }
+    if (h.up_to_date_by_level) {
+      const diff = upgradeNotesText(h.upgrade_notes)
+      return `当前 Agent ${now}，服务端自带 ${latest}：两边的 Agent 代码有差异，但已确认这些差异对这台主机的系统无需升级${diff ? `（差异：${diff}）` : ''}，不需要升级`
+    }
+    return `当前 Agent ${now}，与服务端自带的版本一致`
   }
+  // 登记表里查得到这段差异时，再补一句升级后得到什么。
+  const gains = upgradeNotesText(h.upgrade_notes)
+  const gainsText = gains ? `；升级后得到：${gains}` : ''
   switch (h.upgrade_kind) {
     case 'older':
-      return `当前 Agent ${now}，服务端自带 ${latest}（更新）`
+      return `当前 Agent ${now}，服务端自带 ${latest}（更新）${gainsText}`
     case 'changed':
-      return `当前 Agent ${now}，服务端自带 ${latest}（Agent 代码有更新，两个版本号无法比较新旧）`
+      return `当前 Agent ${now}，服务端自带 ${latest}（Agent 代码有更新，两个版本号无法比较新旧）${gainsText}`
     default:
       return `当前 Agent ${now}，服务端自带 ${latest}（两者无法比较新旧，是否升级由你决定）`
   }
@@ -93,6 +139,8 @@ export interface AgentVersionNote {
  * - 有可升级的更新：「（服务端自带 X）」（琥珀色），悬停说明是哪种更新；
  * - 两边的 Agent 代码一致、只是版本号（构建号）不同：「（与服务端自带的 X 代码一致）」，说明不需要升级——
  *   这正是「Hub 每热更一次，所有主机的版本号就都不一样」时最该让人放心的一句话；
+ * - 代码有差异，但「升级级别」登记表确认对这台主机的系统无需升级（#301）：「（与服务端自带的 X 有差异，已确认无需升级）」，
+ *   悬停列出差异是什么；
  * - 其余情况返回 null（版本一致、服务端没有写版本、窗口 / 一键升级进行中由徽标表达）。
  */
 export function agentVersionNote(h: UpgradeHost): AgentVersionNote | null {
@@ -103,13 +151,23 @@ export function agentVersionNote(h: UpgradeHost): AgentVersionNote | null {
       older: '服务端自带的版本更新',
       changed: '两边的 Agent 代码不同（指纹不同），但两个版本号无法比较新旧',
     }
-    return { text: `（服务端自带 ${latest}）`, tone: 'warn', title: titles[h.upgrade_kind ?? ''] ?? '两个版本号无法比较新旧' }
+    const gains = upgradeNotesText(h.upgrade_notes)
+    const base = titles[h.upgrade_kind ?? ''] ?? '两个版本号无法比较新旧'
+    return { text: `（服务端自带 ${latest}）`, tone: 'warn', title: gains ? `${base}\n升级后得到：${gains}` : base }
   }
   if (h.up_to_date_by_rev) {
     return {
       text: `（与服务端自带的 ${latest} 代码一致）`,
       tone: 'ok',
       title: `Agent 侧代码指纹相同${h.agent_rev ? `（${h.agent_rev}）` : ''}：版本号不同只是构建号不同，Agent 代码完全一致，不需要升级`,
+    }
+  }
+  if (h.up_to_date_by_level) {
+    const diff = upgradeNotesText(h.upgrade_notes)
+    return {
+      text: `（与服务端自带的 ${latest} 有差异，已确认无需升级）`,
+      tone: 'ok',
+      title: `Agent 侧代码指纹不同${h.agent_rev ? `（${h.agent_rev}）` : ''}，但「升级级别」登记表确认这些差异对这台主机的系统都无需升级，不需要升级${diff ? `\n差异：${diff}` : ''}`,
     }
   }
   return null
