@@ -3,7 +3,7 @@ import { ref } from 'vue'
 import { asyncModeApi, asyncModeErrorMessage, type AuthProfileDraft } from '../api/asyncMode'
 import { workItemsApi } from '../api/workItems'
 import { registerConnectHook } from '../lib/connectHooks'
-import { GATE_SHELVE_PROGRESS } from '../lib/wrapupGate'
+import { GATE_REVIEW_PROGRESS, GATE_SHELVE_PROGRESS, GATE_SHELVE_RESUME } from '../lib/wrapupGate'
 import type { AsyncModeView, AuthProfile, AuthProfileLimits } from '../api/types'
 import { useSessionStore } from './session'
 
@@ -70,7 +70,7 @@ export const useAsyncModeStore = defineStore('asyncMode', () => {
     })
   }
 
-  /** 严格收尾门开关（#232 D2）：默认开；关掉后回复窗口回到老口径。 */
+  /** 严格收尾门开关（#232 D2）：默认开；关掉后只有没读的收件箱挡收尾，未完成的任务不挡。 */
   async function setStrictWrapup(workflowId: string, on: boolean): Promise<AsyncModeView> {
     return guarded(async () => {
       const view = await asyncModeApi.update(workflowId, { strict_wrapup: on })
@@ -94,7 +94,18 @@ export const useAsyncModeStore = defineStore('asyncMode', () => {
    */
   async function shelveGateTask(workflowId: string, taskId: number): Promise<void> {
     return guarded(async () => {
-      await workItemsApi.update(taskId, { state: 'shelved', progress: GATE_SHELVE_PROGRESS })
+      await workItemsApi.update(taskId, { state: 'shelved', progress: GATE_SHELVE_PROGRESS, resume_when: GATE_SHELVE_RESUME })
+      await useSessionStore().fetchQueuedFeedbacks(workflowId, { urgent: true })
+    })
+  }
+
+  /**
+   * 在收尾门清单里把一个任务置「评审」（你替智能体把球接过来：等你评审 / 安排，不再挡收尾，但它仍是活跃任务，
+   * 回执与概览一直点名它，久未处理还会提醒）。进展里写明是你置的、在等你，服务端的提醒不会去打扰智能体。
+   */
+  async function reviewGateTask(workflowId: string, taskId: number): Promise<void> {
+    return guarded(async () => {
+      await workItemsApi.update(taskId, { state: 'user_review', progress: GATE_REVIEW_PROGRESS })
       await useSessionStore().fetchQueuedFeedbacks(workflowId, { urgent: true })
     })
   }
@@ -131,6 +142,15 @@ export const useAsyncModeStore = defineStore('asyncMode', () => {
     })
   }
 
+  /** 「恢复出厂文案」：这一档的规则与等级回到出厂值（#388）。 */
+  async function resetProfileRules(id: number): Promise<AuthProfile> {
+    return guarded(async () => {
+      const item = await asyncModeApi.resetProfileRules(id)
+      await loadProfiles(true)
+      return item
+    })
+  }
+
   async function removeProfile(id: number): Promise<void> {
     return guarded(async () => {
       await asyncModeApi.deleteProfile(id)
@@ -159,10 +179,12 @@ export const useAsyncModeStore = defineStore('asyncMode', () => {
     setStrictWrapup,
     releaseGate,
     shelveGateTask,
+    reviewGateTask,
     selectProfile,
     createProfile,
     updateProfile,
     setDefault,
+    resetProfileRules,
     removeProfile,
     onProfilesEvent,
   }

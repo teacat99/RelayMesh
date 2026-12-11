@@ -24,3 +24,15 @@ frontend/node_modules/
 frontend/dist/
 frontend/.vite/
 *.local
+
+# Android 构建产物与本地文件（原生库由 scripts/android/build-agent-lib.sh 现编；发布密钥库永远不入库）
+android/.gradle/
+android/build/
+android/app/build/
+android/app/src/main/jniLibs/
+android/local.properties
+*.jks
+*.keystore
+*.p12
+*.apk
+*.aab

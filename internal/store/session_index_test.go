@@ -152,7 +152,16 @@ func TestFeedbackSessionIndexGuard_DetectsMissingIndexes(t *testing.T) {
 	t.Setenv(SQLTraceEnv, trace)
 	st := setupTestStore(t)
 	seedSessionsForPlan(t, st)
-	for _, name := range []string{"idx_fs_created", "idx_fs_status_created"} {
+	// read_indexes.go（#346 阶段 2）给 feedback_sessions 新增的那批索引里，idx_fs_wf_pending（只含 pending 行）、idx_fs_wf_status
+	// （含 status 列）等也能让这条查询顺着索引扫而不是扫表本体；它们不属于这里要「证明判据有效」的对象，一并删掉，
+	// 才能回到真正没有任何可用索引的计划。
+	drop := []string{"idx_fs_created", "idx_fs_status_created"}
+	for _, ix := range readIndexes {
+		if ix.Table == "feedback_sessions" {
+			drop = append(drop, ix.Name)
+		}
+	}
+	for _, name := range drop {
 		if err := st.db.Exec("DROP INDEX IF EXISTS " + name).Error; err != nil {
 			t.Fatalf("删除索引 %s 失败: %v", name, err)
 		}

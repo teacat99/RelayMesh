@@ -193,7 +193,8 @@ func TestDirsCoverAgentClosureOnEveryPlatform(t *testing.T) {
 	root := repoRoot(t)
 	goBin := goBinary(t)
 	const module = "github.com/teacat99/RelayMesh/v2"
-	targets := [][2]string{{"linux", "amd64"}, {"linux", "arm64"}, {"darwin", "amd64"}, {"darwin", "arm64"}, {"windows", "amd64"}}
+	// android/arm64（#355）：Android 版 Agent 用 GOOS=android 编出，构建标签与 linux 不同（有自己的 shell 解析文件），也要纳入闭包核对。
+	targets := [][2]string{{"linux", "amd64"}, {"linux", "arm64"}, {"darwin", "amd64"}, {"darwin", "arm64"}, {"windows", "amd64"}, {"android", "arm64"}}
 
 	closure := map[string]bool{}
 	for _, tg := range targets {

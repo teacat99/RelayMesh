@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 品牌色与 Web 一致（zinc）：图标底色 -->
+    <color name="icon_background">#27272A</color>
+
+    <!-- 状态色：在线 / 等待 / 失败 / 中性 -->
+    <color name="state_online">#2E7D32</color>
+    <color name="state_pending">#B26A00</color>
+    <color name="state_error">#C62828</color>
+    <color name="state_idle">#616161</color>
+
+    <color name="log_background">#F4F4F5</color>
+    <color name="log_border">#D4D4D8</color>
+</resources>

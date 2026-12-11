@@ -20,12 +20,12 @@ import {
   GripVertical
 } from 'lucide-vue-next'
 import type { UnifiedItem } from '../AppSidebar.vue'
-import dayjs from 'dayjs'
 import { useSharedNow, type SessionTimerRaw } from '../../composables/useSessionTimer'
 import { stableComputed } from '../../lib/stable'
 import SidebarItemTimer from './SidebarItemTimer.vue'
 import SidebarOfferedBadge from './SidebarOfferedBadge.vue'
 import { shortHash } from '../../lib/anchor'
+import { formatSidebarTime } from '../../lib/sidebarTime'
 import { useChatStore } from '../../stores/chat'
 import { useSessionStore } from '../../stores/session'
 import { useWorkItemStore } from '../../stores/workItems'
@@ -163,20 +163,6 @@ function getStatusBadge(item: UnifiedItem) {
   }
 }
 
-function formatTime(dateStr: string) {
-  if (!dateStr) return ''
-  const d = dayjs(dateStr)
-  if (!d.isValid()) return ''
-  const nowDay = dayjs()
-  if (d.isSame(nowDay, 'day')) {
-    return d.format('HH:mm')
-  }
-  if (d.isSame(nowDay, 'year')) {
-    return d.format('MM-DD HH:mm')
-  }
-  return d.format('YYYY-MM-DD')
-}
-
 // 交付锚点：该工作流最近一次申报的提交短哈希（取最近一轮带锚点的）；从未申报过则不出现。
 function itemAnchor(item: UnifiedItem): { short: string; full: string } | null {
   if (item.type !== 'feedback') return null
@@ -207,10 +193,10 @@ function formatItemProjectDirectory(item: UnifiedItem): string {
     :data-active="isActive ? 'true' : undefined"
     :data-dragging="dragging ? 'true' : undefined"
     :data-flash="flash ? 'true' : undefined"
-    class="p-2.5 rounded-xs border transition-all cursor-pointer relative group"
+    class="p-2.5 compact:p-2 low:p-1.5 rounded-xs border transition-all cursor-pointer relative group"
     :class="[
       // 整理模式：左边让出把手的位置；拖动中原位变淡；被提醒跳转到时圈一下
-      reorderable && reorderMode ? 'pl-8' : '',
+      reorderable && reorderMode ? 'pl-8 compact:pl-8 low:pl-8' : '',
       dragging ? 'opacity-40' : '',
       flash ? 'ring-2 ring-amber-500/80 animate-pulse motion-reduce:animate-none' : '',
       isActive
@@ -265,18 +251,18 @@ function formatItemProjectDirectory(item: UnifiedItem): string {
     </div>
 
     <!-- Title Row -->
-    <div class="flex items-center justify-between gap-1.5 mb-1">
-      <div class="flex items-center gap-1.5 min-w-0">
-        <Pin v-if="isPinned" class="w-3 h-3 text-primary shrink-0 -rotate-45 fill-primary/30" />
+    <div class="flex items-center justify-between gap-1.5 compact:flex-wrap compact:gap-y-1 mb-1">
+      <div class="flex items-center gap-1.5 min-w-0 compact:items-start compact:max-w-full">
+        <Pin v-if="isPinned" class="w-3 h-3 text-primary shrink-0 -rotate-45 fill-primary/30 compact:mt-0.5" />
         <GitBranch
           v-else-if="isBranch"
-          class="w-3.5 h-3.5 shrink-0 text-primary"
+          class="w-3.5 h-3.5 shrink-0 text-primary compact:mt-0.5"
           aria-label="分支会话"
           data-testid="sidebar-branch-mark"
         />
-        <Workflow v-else-if="item.type === 'feedback'" class="w-3.5 h-3.5 shrink-0" :class="isActive ? 'text-primary' : 'text-foreground'" />
-        <Sparkles v-else class="w-3.5 h-3.5 text-primary shrink-0" />
-        <span data-testid="sidebar-title" class="text-xs truncate font-mono" :class="isActive ? 'font-bold text-foreground' : 'font-medium text-foreground/85 group-hover:text-foreground'">
+        <Workflow v-else-if="item.type === 'feedback'" class="w-3.5 h-3.5 shrink-0 compact:mt-0.5" :class="isActive ? 'text-primary' : 'text-foreground'" />
+        <Sparkles v-else class="w-3.5 h-3.5 text-primary shrink-0 compact:mt-0.5" />
+        <span data-testid="sidebar-title" class="text-xs truncate font-mono compact:line-clamp-2 compact:whitespace-normal compact:break-words" :class="isActive ? 'font-bold text-foreground' : 'font-medium text-foreground/85 group-hover:text-foreground'">
           {{ item.title }}
         </span>
       </div>
@@ -284,12 +270,13 @@ function formatItemProjectDirectory(item: UnifiedItem): string {
         <SidebarItemTimer
           v-if="item.type === 'feedback' && item.status === 'completed' && !awaitingAgent"
           variant="chip"
+          class="compact:hidden"
           :raw="item.raw as SessionTimerRaw"
         />
         <span
           v-if="item.type === 'feedback' && item.rounds_count && item.rounds_count > 1"
           data-testid="sidebar-rounds"
-          class="text-[9px] px-1 py-0 rounded-2xs bg-muted/80 text-muted-foreground font-mono"
+          class="text-[9px] px-1 py-0 rounded-2xs bg-muted/80 text-muted-foreground font-mono compact:hidden"
           :title="`该工作流包含 ${item.rounds_count} 轮交互历史`"
         >
           {{ item.rounds_count }}轮
@@ -298,7 +285,7 @@ function formatItemProjectDirectory(item: UnifiedItem): string {
         <button
           v-if="item.type === 'feedback' && branchCount && item.workflow_id"
           type="button"
-          class="inline-flex items-center gap-0.5 rounded-2xs border border-primary/40 bg-primary/5 px-1 text-[9px] font-mono leading-4 text-primary cursor-pointer outline-none hover:bg-primary/10 focus-visible:ring-1 focus-visible:ring-ring"
+          class="inline-flex items-center gap-0.5 rounded-2xs border border-primary/40 bg-primary/5 px-1 compact:px-0.5 text-[9px] font-mono leading-4 text-primary cursor-pointer outline-none hover:bg-primary/10 focus-visible:ring-1 focus-visible:ring-ring"
           :title="branchCollapsed ? `展开 ${branchCount} 个分支` : `折叠 ${branchCount} 个分支`"
           :aria-expanded="!branchCollapsed"
           data-testid="sidebar-branch-toggle"
@@ -376,28 +363,28 @@ function formatItemProjectDirectory(item: UnifiedItem): string {
     </div>
 
     <!-- Summary / Subtitle Preview -->
-    <p v-if="item.type === 'feedback'" class="text-[11px] text-muted-foreground line-clamp-1 leading-snug mb-1">
+    <p v-if="item.type === 'feedback'" data-testid="sidebar-summary" class="text-[11px] text-muted-foreground line-clamp-1 leading-snug mb-1 low:hidden">
       {{ item.summary.replace(/[#*`]/g, '') || '暂无内容' }}
     </p>
-    <p v-else class="text-[11px] text-muted-foreground line-clamp-1 font-mono mb-1">
+    <p v-else data-testid="sidebar-summary" class="text-[11px] text-muted-foreground line-clamp-1 font-mono mb-1 low:hidden">
       {{ item.subtitle }}
     </p>
 
     <!-- Footer Metadata Row -->
-    <div class="flex items-center justify-between text-[10px] text-muted-foreground font-mono pt-1 border-t border-border/30">
-      <span class="truncate max-w-[130px] flex items-center gap-1" :title="formatItemProjectDirectory(item)">
+    <div class="flex items-center justify-between low:justify-end text-[10px] text-muted-foreground font-mono pt-1 border-t border-border/30">
+      <span data-testid="sidebar-dir" class="truncate max-w-[130px] flex items-center gap-1 low:hidden" :title="formatItemProjectDirectory(item)">
         <FolderGit2 class="w-2.5 h-2.5 shrink-0" />
         <span class="truncate">{{ formatItemProjectDirectory(item) ? formatItemProjectDirectory(item).split('/').pop() : '工作区' }}</span>
       </span>
       <span class="flex items-center gap-1.5 shrink-0">
-        <SidebarOfferedBadge v-if="offered" :offered="offered" />
+        <SidebarOfferedBadge v-if="offered" class="compact:hidden" :offered="offered" />
         <span
           v-if="itemAnchor(item)"
-          class="px-1 rounded-2xs bg-muted/60 text-foreground/70"
+          class="px-1 rounded-2xs bg-muted/60 text-foreground/70 compact:hidden"
           :title="`最近一次交付锚点 ${itemAnchor(item)!.full}`"
           data-testid="sidebar-anchor"
         >{{ itemAnchor(item)!.short }}</span>
-        <span>{{ formatTime(item.created_at) }}</span>
+        <span data-testid="sidebar-time">{{ formatSidebarTime(item.created_at) }}</span>
       </span>
     </div>
   </div>

@@ -173,7 +173,7 @@ function handleDelete() {
           <textarea
             v-model="form.content"
             rows="3"
-            placeholder="例如：应先阐述对当前问题的理解，不修改代码，汇报后等待二次确认。"
+            placeholder="例如：应先阐述对当前问题的理解，不修改代码，发方案卡（async_ask，kind=plan）等待批准。"
             class="w-full px-3 py-2 bg-background border border-border/80 rounded-xs text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary/40 placeholder:text-muted-foreground/60 leading-relaxed resize-y min-h-[60px]"
           ></textarea>
         </div>

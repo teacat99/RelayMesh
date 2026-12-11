@@ -108,7 +108,7 @@ func TestBranchBriefsTasksUseTheGateRule(t *testing.T) {
 	}
 
 	// 口径与收尾门同源：数出来的总数 == gateTasks 的总数。
-	if _, total := st.gateTasks(context.Background(), "wf-b1", 100); total != b1.Tasks.total() {
+	if _, total, _ := st.gateTasks(context.Background(), "wf-b1", 100); total != b1.Tasks.total() {
 		t.Fatalf("应与收尾门同口径: gate=%d brief=%d", total, b1.Tasks.total())
 	}
 }

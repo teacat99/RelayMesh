@@ -26,7 +26,9 @@ import (
 //   - 频率账本读审计记录（EvLauncherAgentRun，只数成功提交的），所以 Hub 重启不会清零；检查与提交在同一把锁里；
 //   - 审计、聊天系统行与运行记录的说明都写明「是谁发起的」，但都不含提示词与命令。
 
-// AgentRunLimits 是频率护栏。它们是代码常量（设计稿 8.4），写进工具说明与拒绝信息；以后需要再做成设置。
+// AgentRunLimits 是频率护栏（设计稿 8.4），写进工具说明与拒绝信息。生效的数字来自 Hub 的全局设置
+// （设置 → ExecMesh →「智能体发起的运行」，#385；改了对下一次调用立刻生效），没设置过的项用 DefaultAgentRunLimits。
+// 零值表示这一项不限——只有测试会构造零值：界面与存储里每一项的下限都是 1，没有「不限」这一档。
 type AgentRunLimits struct {
 	// MaxConcurrent：每个管理 Agent 同时最多几条自己发起的运行在进行。
 	MaxConcurrent int
@@ -46,17 +48,47 @@ type AgentRunLimitsView struct {
 	PresetGapSeconds int `json:"preset_gap_seconds"`
 }
 
-// AgentRunLimitsView 返回此刻生效的频率护栏。
-func (h *Hub) AgentRunLimitsView() AgentRunLimitsView {
-	lim := DefaultAgentRunLimits
-	if h != nil && h.guardian != nil {
-		lim = h.guardian.agentRunLimits()
-	}
-	return AgentRunLimitsView{MaxConcurrent: lim.MaxConcurrent, MaxPerHour: lim.MaxPerHour, MaxPerDay: lim.MaxPerDay, PresetGapSeconds: int(lim.PresetGap / time.Second)}
+// view 把限额整理成对外的形状（回执与设置页共用，数字与实际生效的是同一份）。
+func (l AgentRunLimits) view() AgentRunLimitsView {
+	return AgentRunLimitsView{MaxConcurrent: l.MaxConcurrent, MaxPerHour: l.MaxPerHour, MaxPerDay: l.MaxPerDay, PresetGapSeconds: int(l.PresetGap / time.Second)}
 }
 
-// DefaultAgentRunLimits 是设计稿 8.4 的默认值。
-var DefaultAgentRunLimits = AgentRunLimits{MaxConcurrent: 3, MaxPerHour: 10, MaxPerDay: 30, PresetGap: 5 * time.Minute}
+// AgentRunLimitsView 返回此刻生效的频率护栏。
+func (h *Hub) AgentRunLimitsView(ctx context.Context) AgentRunLimitsView {
+	lim := DefaultAgentRunLimits
+	if h != nil && h.guardian != nil {
+		lim = h.guardian.agentRunLimits(ctx)
+	}
+	return lim.view()
+}
+
+// DefaultAgentRunLimits 是没在界面里设置过时生效的内置默认值：同时 5 条、每小时 20 次、全部管理 Agent 每天合计 100 次、
+// 同一预设两次之间隔 2 分钟（#385 把它们从设计稿 8.4 的 3 / 10 / 30 / 5 分钟上调；数值与上下限都在 store 包，界面与存储共用同一份）。
+var DefaultAgentRunLimits = AgentRunLimits{
+	MaxConcurrent: store.DefaultAgentRunConcurrent,
+	MaxPerHour:    store.DefaultAgentRunPerHour,
+	MaxPerDay:     store.DefaultAgentRunPerDay,
+	PresetGap:     store.DefaultAgentRunPresetGapSeconds * time.Second,
+}
+
+// agentRunLimitsFrom 把界面上的设置叠到内置默认上：设置过的项用设置的值，没设置过的项（nil）用默认。
+// 越界的值在存与取两头都已经被挡掉（store 的 Validate 与 decode 把越界值当成「没设置过」），这里不再二次校验。
+func agentRunLimitsFrom(p store.TerminalPrefs) AgentRunLimits {
+	lim := DefaultAgentRunLimits
+	if v := p.AgentRunMaxConcurrent; v != nil {
+		lim.MaxConcurrent = *v
+	}
+	if v := p.AgentRunMaxPerHour; v != nil {
+		lim.MaxPerHour = *v
+	}
+	if v := p.AgentRunMaxPerDay; v != nil {
+		lim.MaxPerDay = *v
+	}
+	if v := p.AgentRunPresetGapSeconds; v != nil {
+		lim.PresetGap = time.Duration(*v) * time.Second
+	}
+	return lim
+}
 
 const (
 	// agentRunLineActor 是「项目管理 Agent 运行了预设」系统行在聊天里的发起者标记。
@@ -67,11 +99,13 @@ const (
 	agentRunLabelRunes = 24
 )
 
-func (g *guardService) agentRunLimits() AgentRunLimits {
+// agentRunLimits 是此刻生效的频率护栏：每次检查现读（设置页保存时已经刷新了偏好缓存），所以改完对下一次调用立刻生效、不用重启。
+// 优先级：测试覆盖 > 界面上的设置 > 内置默认。
+func (g *guardService) agentRunLimits(ctx context.Context) AgentRunLimits {
 	if g.agentLimits != (AgentRunLimits{}) {
 		return g.agentLimits
 	}
-	return DefaultAgentRunLimits
+	return agentRunLimitsFrom(g.h.termPrefs(ctx))
 }
 
 // AgentRunActor 是经 MCP 发起预设运行的调用方；MCP 一侧已经确认它是所在项目的管理 Agent。
@@ -395,7 +429,7 @@ func (g *guardService) loadAgentLedger(ctx context.Context, actor AgentRunActor,
 	if err != nil {
 		return nil, err
 	}
-	l := &agentLedger{now: now, lim: g.agentRunLimits(), lastByPreset: map[string]time.Time{}}
+	l := &agentLedger{now: now, lim: g.agentRunLimits(ctx), lastByPreset: map[string]time.Time{}}
 	me := actor.ref()
 	for _, r := range rows {
 		if r.Result != ResultOK {

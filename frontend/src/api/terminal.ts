@@ -8,6 +8,7 @@
 import { api } from './client'
 import { ReadGate } from '../lib/terminal/readGate'
 import { carriesUnlock } from '../lib/terminal/unlockRetry'
+import { SSH_TIMEOUT_MS, openSessionTimeoutMs } from './terminalTimeouts'
 
 export const UNLOCK_HEADER = 'X-Terminal-Unlock'
 
@@ -53,6 +54,21 @@ export interface InstallSourceView {
   spki_pin?: string
   /** 这个服务端对应的 Release 标签（vX.Y.Z / vX.Y.Z-rc.N）；开发版与未知版本没有。没有安装源时，GitHub 来源的命令据此固定到同一个版本。 */
   version?: string
+  /**
+   * 服务端自带的 Android 安装包（分发目录里的 relaymesh-agent-android-*.apk），与 available 互不影响（只放了 APK 也会有）。
+   * 下载地址是 <服务端地址>/i/<ticket>/<name>，票据与 Agent 安装命令共用（随发现窗口生灭）。
+   */
+  android?: AndroidApkView[]
+}
+
+/** 服务端自带的一个 Android 安装包；校验和放在这里而不是 Agent 的 checksums.txt（后者只服务安装脚本）。 */
+export interface AndroidApkView {
+  name: string
+  size: number
+  /** 文件内容的 SHA-256（小写十六进制）。 */
+  sha256: string
+  /** 包里带的原生库架构，形如 arm64-v8a / x86_64。 */
+  abis: string[]
 }
 
 export interface TerminalStatus {
@@ -69,6 +85,8 @@ export interface TerminalStatus {
   ssh?: SshStatus
   /** 服务端生效的记录与保留策略（来自环境变量，只读）。 */
   retention?: RetentionView
+  /** 模型运行记录的存储与保护概况（条数上限、占用、文本列加密状态）。旧版 Hub 没有这一项。 */
+  run_storage?: RunStorageView
   /** 终端偏好（宽度保持、终端限高）：保存在服务端，所有浏览器共享。 */
   prefs?: TerminalPrefsView
 }
@@ -79,7 +97,13 @@ export interface TerminalPrefsLimits {
   fixed_cols_max: number
   record_max_lines_min: number
   record_max_lines_max: number
-  /** 终端启动器预设：数量与各字段的最大长度（按字符数）。旧版 Hub 没有这几项。 */
+  /** 保留天数与手动清理天数的取值范围（#363）；旧版 Hub 没有这几项。 */
+  record_days_min?: number
+  record_days_max?: number
+  run_days_min?: number
+  run_days_max?: number
+  prune_days_max?: number
+  /** 终端启动器预设：数量与各字段的最大长度（按字符数）。旧版 Hub 没有这几项。launcher_max 不是额度而是防自动化失控的安全阀（#399，现为 500；更早的 Hub 是 20）：界面不显示「x / N」，顶到它才提示。 */
   launcher_max?: number
   launcher_name_max?: number
   launcher_dir_max?: number
@@ -92,6 +116,20 @@ export interface TerminalPrefsLimits {
   launcher_run_new_prompt_default?: string
   /** 预设「最长运行时间」的上限，也是没填时的默认值（分钟）：平台单次运行上限 7 天；旧版 Hub 没有。 */
   launcher_run_max_minutes?: number
+  /** 「智能体发起的运行」四项频率限额的取值范围（#385）；没有「不限」这一档。旧版 Hub 没有这几项。 */
+  agent_run_concurrent_min?: number
+  agent_run_concurrent_max?: number
+  agent_run_per_hour_min?: number
+  agent_run_per_hour_max?: number
+  agent_run_per_day_min?: number
+  agent_run_per_day_max?: number
+  agent_run_gap_seconds_min?: number
+  agent_run_gap_seconds_max?: number
+  /** 同一小节里追加的两项的取值范围（#385，Q325 选 b）：GUI 唤醒每日次数、自动续跑次数；同样没有「不限」。旧版 Hub 没有。 */
+  gui_wake_daily_min?: number
+  gui_wake_daily_max?: number
+  auto_resume_count_min?: number
+  auto_resume_count_max?: number
 }
 
 export type HeadlessPosture = 'allowlist' | 'force'
@@ -105,7 +143,8 @@ export type LauncherAfterNew = 'remember' | 'stay' | 'continue'
 /**
  * 「非交互续聊」预设的运行配置（#126）：点「运行」后由 Hub 经主机的执行通道运行一次
  * `agent -p --resume <对话> … '<提示词>'`——不开终端、没有 TUI，结果显示在预设清单里。
- * 工作流编号与对话编号至少填一个：对话编号固定要续的对话；只填工作流编号时，取这个工作流里最近一次汇报的对话。
+ * 工作流编号与对话编号至少填一个：对话编号固定要续的对话；只填工作流编号时，取这个工作流里最近一次汇报的对话
+ * （SDK 引擎只认自己建的对话：取这个工作流里 SDK 运行记下的对话，不看编辑器 / CLI 汇报的，#396）。
  */
 export interface LauncherRun {
   /** 可执行文件名；留空 = agent。有的主机装的是旧名字 cursor-agent。 */
@@ -116,7 +155,7 @@ export interface LauncherRun {
   posture?: HeadlessPosture
   /** 智能体使用的 RelayMesh 工作流编号；运行记录与聊天里的系统行归到这个工作流。 */
   workflow_id?: string
-  /** 固定要续的对话编号；留空 = 取工作流里最近一次汇报的对话。 */
+  /** 固定要续的对话编号；留空 = 取工作流里最近一次汇报的对话（SDK 引擎：取 SDK 记着的对话，#396）。 */
   conversation_id?: string
   /** 提示词正文；留空用服务端的默认正文。支持 %workflow。 */
   prompt?: string
@@ -127,7 +166,7 @@ export interface LauncherRun {
   max_run_minutes?: number
   /**
    * 异常退出时自动续跑（#151，默认关闭）：这个预设发起的运行以 Cursor CLI 标为「可重试」的错误（如服务端限流 resource_exhausted、
-   * 连接失败）或崩溃类信号退出时，Hub 退避之后自动再续聊一次——24 小时内最多 3 次，连续 2 次没跑满判定时长又失败就熔断并通知你。
+   * 连接失败）或崩溃类信号退出时，Hub 退避之后自动再续聊一次——24 小时内最多 N 次（默认 3，设置 →「运行频率限额」里可调，#385），连续 2 次没跑满判定时长又失败就熔断并通知你。
    * 续跑出来的运行连续跑满判定时长（auto_resume_ok_minutes）就算续跑成功：累计的次数与退避从头算（#172）。
    * 你取消的、到运行时长上限的、需要你处理或认不出原因的失败不会重试。
    */
@@ -139,7 +178,7 @@ export interface LauncherRun {
    */
   auto_resume_ok_minutes?: number
   /**
-   * 对话来源（#191，三选一）：resume = 指定会话（命令带 --resume；填了 conversation_id 就固定接它，留空 = 取工作流里最近汇报的对话）；
+   * 对话来源（#191，三选一）：resume = 指定会话（命令带 --resume；填了 conversation_id 就固定接它，留空 = 取工作流里最近汇报的对话；SDK 引擎留空 = 取 SDK 记着的对话，#396）；
    * new = 新会话（命令不带 --resume，智能体按提示词带着工作流编号接入，Hub 从运行输出里学到新对话的编号）；
    * continue = 最近会话（命令用 --continue，接着该目录里 Cursor CLI 认的最近对话——接到哪个由 CLI 决定，可能不是这个工作流的）。
    * 不带 = 存量预设，按旧字段推导（有 new_conversation 是 new，其余是 resume）。旧版 Hub 不认识它。
@@ -157,10 +196,89 @@ export interface LauncherRun {
   new_conversation?: boolean
   /** 预设的来源标记：enable_agent = 由会话页「启用 Agent」创建（清单里据此标出来）；手工建的没有。保存时必须原样带回去。 */
   origin?: 'enable_agent' | string
+  /**
+   * 运行引擎（#384）：不带 / cli = Cursor CLI（默认，命令与以前一个字节都不变）；sdk = Cursor SDK（主机上的垫片 relaymesh-sdk-agent，命令行与 CLI 兼容）。
+   * SDK 会话与 CLI 会话互不通用：换引擎之后原来的对话编号接不上。旧版 Hub 不认识它（会当成 CLI 运行）。
+   */
+  engine?: LauncherEngine
+  /** SDK 引擎的专属开关；只有 engine 是 sdk 时才有意义，不带 = 全部默认。 */
+  sdk?: LauncherSDK
+  /**
+   * 记录资源占用（#407，只对 Cursor CLI 引擎有意义，默认关；不带 = 关）：打开后这个预设发起的运行，主机上的守护进程每隔几秒量一次运行进程树的内存 / 进程数 / CPU，
+   * 写成 system/rm_stats 行混进运行输出，Hub 据此画与 SDK 预设同款的资源曲线，并记下运行起点的对话存储大小。只有 Linux 主机、且 Agent 已升级到带这个功能的版本才有数据；
+   * 运行要被监视（填了工作流编号）才有曲线。SDK 引擎由垫片采样、没有这个开关（服务端保存时会清掉）。旧版 Hub 不认识它（会忽略）。
+   */
+  resource_stats?: boolean
+}
+
+/** 预设的运行引擎（#384）：Cursor CLI（默认）/ Cursor SDK。 */
+export type LauncherEngine = 'cli' | 'sdk'
+
+/** SDK 智能体模式：agent = 正常干活（默认）；plan = 规划模式，只出方案、不改文件。 */
+export type SdkMode = 'agent' | 'plan'
+
+/**
+ * 垫片转给 SDK 的 MCP 服务器范围：all = mcp.json 里的全部（接口里没写这一项就是它，旧预设也是）；workflow = 只转 RelayMesh 自己那一项；off = 一个都不转。
+ * 只在设置层关着时生效：设置层开着时 SDK 自己读 mcp.json，垫片不再转发（#384 Q331 a）。网页新建预设时默认选 off（保存时明写，#392）。
+ */
+export type SdkMcp = 'all' | 'workflow' | 'off'
+
+/**
+ * Cursor API Key 的来源（#384 二期）：host = 主机上的 Key（文件或环境变量，默认，接口里没写这一项就是它）；
+ * hub = 由 Hub 保管的 Key，每次运行时 Hub 给主机一张一次性票据，垫片凭票据换 Key、只放在自己的内存里。
+ */
+export type SdkKeySource = 'host' | 'hub'
+
+/**
+ * SDK 引擎的专属开关（#384）：每个预设自己带一份；与默认相同的字段服务端存盘时会抹掉，所以拿到的只有「改过的」。
+ */
+export interface LauncherSDK {
+  /** 不带 = agent。 */
+  mode?: SdkMode
+  /** 不带 = all。 */
+  mcp?: SdkMcp
+  /** 是否加载 Cursor 设置层（含用户级 hook / rules / skills）：不带 = 开；false = 关。 */
+  settings?: boolean
+  /** 是否允许子 Agent（task 工具）：不带 = 关。 */
+  sub_agents?: boolean
+  /** 是否选模型的 Max 变体：不带 = 关。 */
+  max?: boolean
+  /** 直接写进模型参数的 `id=值`，最多 8 个。 */
+  model_params?: string[]
+  /** 智能体名（SDK 会话列表里认人用）；不带 = Hub 按工作流派生「RelayMesh <工作流编号>」。 */
+  name?: string
+  /**
+   * 桥进程组的常驻内存上限（MB，#400）：超过就由垫片取消这次运行（算「可重试」，续跑接着原对话）。
+   * 不带 = 默认 4096；0 = 不限；其余收进 [256, 1048576]。命令里总是明写 --rss-limit-mb，不受主机环境变量与垫片旧默认（1536）影响。
+   */
+  rss_limit_mb?: number
+  /** Cursor API Key 的来源（#384 二期）：不带 / host = 主机上的 Key；hub = Hub 保管，运行时凭一次性票据取。旧版 Hub 不认识它。 */
+  key_source?: SdkKeySource
 }
 
 /**
- * 终端启动器（会话页顶栏的「终端」入口）的一条预设：「非交互续聊」——在哪台主机、哪个目录、接着哪个对话运行一次。
+ * 运行的资源现状：SDK 运行（#384）由垫片每隔几秒按桥进程组汇总一次；开了「记录资源占用」的 CLI 预设运行（#407）由主机守护进程按运行进程树汇总（字段沿用 sdk 这个名字）。
+ * 运行中是实时读到的最新一条，结束后取自输出末尾。只有 Linux 主机采样。
+ */
+export interface RunSDKView {
+  /** 桥进程组此刻的常驻内存（MB）。 */
+  rss_mb: number
+  /** 进程数。 */
+  procs: number
+  /** CPU 占用（一个核心满载 = 100）。 */
+  cpu_pct: number
+  /** 这次运行见到的内存峰值（MB）；没有就是 0 / 不带。 */
+  peak_mb?: number
+  /** CLI 运行起点的对话存储大小（MB，#407）：对话越长、存储越大，每次运行的起步越慢；SDK 运行、别的 CLI、没量到时不带。 */
+  store_mb?: number
+  /** 这份数据的采样时间（采样方的时钟：SDK 垫片或主机守护进程）。 */
+  at?: string
+  /** 为真 = 运行中实时读到的最新一条；不带 = 运行已结束，取自输出末尾预览。 */
+  live?: boolean
+}
+
+/**
+ * 终端启动器（会话页头「运行」面板里的「续聊预设」页，#383 之前是顶栏的「终端」按钮）的一条预设：「非交互续聊」——在哪台主机、哪个目录、接着哪个对话运行一次。
  * 保存在服务端、所有浏览器共享。旧版交互式「开终端」预设（kind 缺省、带命令与会话守护配置）已经停用（#245）：
  * 服务端还会把它们原样读出来，界面只认得出「这不是续聊预设」并提供删除；它们的会话守护配置不再有类型。
  */
@@ -199,6 +317,10 @@ export interface LauncherRunPlan {
   max_run_seconds?: number
   /** 需要提醒你的前提（例如白名单姿态要求 Cursor 的 Mcp(...) 白名单已放行 RelayMesh）。 */
   warnings?: string[]
+  /** 这次运行用的引擎（#384）：sdk = Cursor SDK 垫片；不带 = Cursor CLI。旧版 Hub 没有。 */
+  engine?: LauncherEngine
+  /** 这次运行的 Cursor API Key 由 Hub 保管、凭一次性票据取（#384 二期）；Key 在主机上的运行不带这个字段。 */
+  key_hub?: boolean
 }
 
 /** 一个「非交互续聊」预设最近一次运行的现状（运行记录本身在 ExecMesh 里）。 */
@@ -234,8 +356,13 @@ export interface LauncherRunView {
   /**
    * 这次运行实际接上的对话编号（#191）：指定会话就是命令里的编号；新会话与最近会话的命令里没有编号，从输出开头的 init 事件取
    * （运行还没读到、或认不出时没有）。最近会话接到哪个对话是 Cursor CLI 的决定，这里能看到实际结果。旧版 Hub 没有。
+   * SDK 运行（engine = sdk）的编号是 SDK 的 agentId（垫片把它当 session_id 写在 init 事件里）。
    */
   conversation?: string
+  /** 这次运行用的引擎（#384，从命令判断）：sdk = Cursor SDK 垫片；不带 = Cursor CLI。旧版 Hub 没有。 */
+  engine?: LauncherEngine
+  /** SDK 运行的资源现状：运行中是实时读到的最新一条，结束后取自输出末尾；没有数据（本平台不采样 / 还没读到）时不带。 */
+  sdk?: RunSDKView
 }
 
 /**
@@ -301,6 +428,51 @@ export interface LauncherOtherRun extends LauncherRunView {
   description?: string
 }
 
+/** 预设资源曲线（SDK 预设 #401；开了「记录资源占用」的 CLI 预设 #407）的三个视图：近 3 小时 / 24 小时 / 7 日；越长的视图一个点代表越长的时间，点数有固定上限。 */
+export type CurveViewId = '3h' | '24h' | '7d'
+
+/** 曲线上的一个点：它代表的那一段时间（1 / 5 / 30 分钟）里内存的峰值与平均、进程数的峰值、CPU 的平均与峰值。 */
+export interface CurvePoint {
+  /** 这一段的起点（Unix 毫秒）。 */
+  t: number
+  /** 内存峰值（MB）；判断桥有没有逼近内存上限看它，平均会把短暂的尖峰抹平。 */
+  peak_mb: number
+  avg_mb: number
+  procs: number
+  /** CPU 占用，一个核满载 = 100。 */
+  cpu_avg: number
+  cpu_peak: number
+  /** 为真表示这一段全是 Hub 按上一行补齐的（垫片这几分钟没有写新行），不是真实采样。 */
+  filled?: boolean
+}
+
+/** 曲线上「新的一次运行从这里开始」的标记（续跑、重启、再次运行都会换运行编号）。 */
+export interface CurveRunMark {
+  t: number
+  run_id: string
+}
+
+/** GET /terminal/launchers/:id/curve 的返回（#401）。 */
+export interface LauncherCurve {
+  launcher_id: string
+  view: CurveViewId
+  /** 每个点代表多少分钟。 */
+  step_min: number
+  /** 窗口起点 / 终点（Unix 毫秒；终点 = 服务端读取的这一刻）。 */
+  from: number
+  to: number
+  /** 有曲线的预设的引擎：sdk，或开了「记录资源占用」的 cli（#407）；其余预设不带（空曲线）。 */
+  engine?: string
+  /** 预设里的桥内存上限（MB）；0 = 不限（CLI 没有这个概念，恒为 0）。 */
+  limit_mb: number
+  points: CurvePoint[]
+  runs: CurveRunMark[]
+  /** 窗口里没有任何数据的分钟数（主机或 Hub 当时不在线、垫片没有采样）。 */
+  gap_minutes: number
+  /** 数据保存几天，更早的丢弃。 */
+  retention_days: number
+}
+
 // ---------- 会话页底部「运行」（#140） ----------
 
 /** 此刻点「运行」会被拒绝的一个原因；code 是稳定的机器可读标识。 */
@@ -325,6 +497,10 @@ export interface SessionLauncherView {
   mode?: LauncherSource
   model?: string
   posture: HeadlessPosture
+  /** 这个预设用的引擎（#384）：sdk = Cursor SDK 垫片；不带 = Cursor CLI。旧版 Hub 没有。 */
+  engine?: LauncherEngine
+  /** 这个预设的 Cursor API Key 由 Hub 保管、运行时凭一次性票据取（#384 二期）；Key 在主机上的预设不带这个字段。旧版 Hub 没有。 */
+  key_hub?: boolean
   /** 这次运行的最长运行时间（秒）。 */
   max_run_seconds: number
   /** 拼出的整行命令（只读预览）。 */
@@ -429,6 +605,8 @@ export interface SessionEnablePreview {
   /** 实际交给智能体的提示词（%workflow 已替换）；default_prompt 是没写自定义提示词时的默认正文（%workflow 原样保留）。 */
   prompt: string
   default_prompt: string
+  /** default_prompt 取自哪一层（session / global / builtin）；提示词留空时弹窗据此写明「留空时发出的是哪一份」（#410）。旧版 Hub 没有它。 */
+  default_prompt_layer?: string
   /** 将在主机上运行的完整命令（只读核对）；拼不出来时为空。 */
   command: string
   max_run_minutes: number
@@ -449,7 +627,8 @@ export interface SessionEnableResult {
 
 // ---------- 会话页「GUI 唤醒」（#295 后端，#300 网页入口） ----------
 // 把唤醒词输进装着 Cursor 的那台主机上 Cursor「Agents」窗口里的这个会话（续聊）。读（目标配置、预览、只读探查）登录即可；
-// 写（改目标配置）与发送需要刚刚解锁；没有 MCP 工具（模型不能触发它）。本期只做续聊（resume），不做新开会话、自动 / 定时 / 批量。
+// 写（改目标配置）与发送需要刚刚解锁；没有 MCP 工具（模型不能触发它）。动作有两个：续聊（resume，#300）与新开会话（new，#326）；
+// 不做自动 / 定时 / 批量。
 
 /** 唤醒词的来源：template = 渲染现有的唤醒词模板（与 CLI 唤醒同一套文字，默认）；plain = 只发一句「继续」（只对续聊开放）。 */
 export type GuiTextMode = 'template' | 'plain'
@@ -540,6 +719,31 @@ export interface GuiProbeComposer {
   submit_state?: string
 }
 
+/** 侧栏里的一个仓库分组。 */
+export interface GuiProbeRepo {
+  repo: string
+  rows: number
+  /** 分组里「New Agent」按钮的个数。 */
+  new_agents: number
+  /** 其中当前可用的个数；只有 level >= 1 的 Agent 才报（旧 Agent 缺它，0 不代表全被禁用）。 */
+  new_enabled?: number
+}
+
+/** Cursor 进程树的只读指标（不含命令行、路径与任何参数）；只在主机所有者开了 maintain=observe 时才有。 */
+export interface GuiProc {
+  /** running 指标有效 / warming 刚开始采样（CPU 还算不出来）/ not_found / ambiguous / unsupported / error。 */
+  state: 'running' | 'warming' | 'not_found' | 'ambiguous' | 'unsupported' | 'error' | string
+  procs?: number
+  uptime_sec?: number
+  /** 占一个逻辑核的百分比（和 top 一样，可以超过 100）：最近一个采样区间 / 窗口内平均。 */
+  cpu_now?: number
+  cpu_avg?: number
+  window_sec?: number
+  samples?: number
+  rss_mb?: number
+  note?: string
+}
+
 /** 主机上 Cursor 窗口的只读快照（不含标题与聊天内容）。 */
 export interface GuiProbeSnapshot {
   reachable: boolean
@@ -548,11 +752,45 @@ export interface GuiProbeSnapshot {
   selectors?: string
   selected?: string
   blockers?: number
+  /** 摘要的详细程度：缺省 0 = 较旧的 Agent，个别就绪度项只能是「读不出来」。 */
+  level?: number
   checks?: GuiProbeCheck[]
   rows_total?: number
+  repos_total?: number
+  running?: number
   rows?: GuiProbeRow[]
-  repos?: Array<{ repo: string; rows: number; new_agents: number }>
+  repos?: GuiProbeRepo[]
   composers?: GuiProbeComposer[]
+  proc?: GuiProc
+}
+
+/** 就绪度一项的结论：ok 通过 / fail 此刻点新建会在点发送之前被拒绝 / unknown 这份快照回答不了。 */
+export type GuiReadyState = 'ok' | 'fail' | 'unknown'
+
+export interface GuiReadyItem {
+  id: string
+  /** 这一项要满足的条件（红绿灯旁边的字）。 */
+  label?: string
+  state: GuiReadyState | string
+  /** state=fail 时 new 会返回的错误码。 */
+  code?: string
+  /** 一句话事实（个数）。 */
+  detail?: string
+  /** state=fail 时「你要做什么」。 */
+  advice?: string
+}
+
+/** 「在这个仓库下新建会话，此刻会不会在点发送之前就被拒绝」的评估（只读，不点任何东西）。 */
+export interface GuiNewReadiness {
+  repo: string
+  ready: boolean
+  /** 非空表示这次探查本身没成功（如主机没开 GUI 唤醒），一项也没法评估；advice 是对应的「你要做什么」。 */
+  code?: string
+  advice?: string
+  level: number
+  rows?: number
+  running?: number
+  items: GuiReadyItem[]
 }
 
 export interface GuiWakeResult {
@@ -561,6 +799,8 @@ export interface GuiWakeResult {
   outcome: GuiWakeOutcome | string
   code?: string
   message?: string
+  /** 没有发出去（not_sent）时「你要做什么」：一句话，Hub 按错误码查表给出（网页与命令行共用同一份文字）；已发送 / 不确定 / 只读成功没有。 */
+  advice?: string
   conversation_id?: string
   state?: string
   evidence?: string[]
@@ -568,11 +808,16 @@ export interface GuiWakeResult {
   notes?: string[]
   ms?: number
   probe?: GuiProbeSnapshot
+  /** 探查时给了 repo 才有：在这个仓库下新建会话的就绪度。 */
+  readiness?: GuiNewReadiness
 }
+
+/** GUI 唤醒的动作：resume = 续聊旧会话；new = 在目标仓库分组下新开一个会话（初始提示词带工作流编号，让它接进 RelayMesh）。 */
+export type GuiWakeAction = 'resume' | 'new'
 
 export interface GuiWakeRequest {
   workflow_id: string
-  action: 'resume'
+  action: GuiWakeAction
 }
 
 /** 「终端限高」对在线主机的覆盖情况：旧的会话守护进程不认识这项设置（升级只换 Agent、不会重启守护进程）。 */
@@ -596,7 +841,55 @@ export interface TerminalPrefsView {
    * 缺失 = 这台 Hub 还不认识自动升级（旧版本）。
    */
   agent_auto_upgrade?: boolean
+  /**
+   * 在界面里设置的终端记录保留天数（#363）：null / 缺失 = 没设置过（沿用环境变量）；0 = 不额外限制；N = 下发给主机的上限。
+   * 旧版 Hub 没有这三项。
+   */
+  record_days?: number | null
+  /** 在界面里设置的模型运行记录保留天数：null / 缺失 = 没设置过（内置默认 30 天）。 */
+  run_days?: number | null
+  /** 在界面里设置的记录加密开关：null / 缺失 = 没设置过（沿用环境变量 RELAYMESH_RECORD_ENCRYPT）。 */
+  record_encrypt?: boolean | null
+  /** 「智能体发起的运行」的频率限额（#385）：设置过的覆盖值、此刻生效的值与内置默认。缺失 = 旧版 Hub（限额是代码常量，界面不显示编辑区）。 */
+  agent_run?: AgentRunPrefsView
 }
+
+/** 四项频率限额的具体数字（preset_gap_seconds 是秒）。 */
+export interface AgentRunLimitsValues {
+  /** 同一个管理 Agent 同时进行的运行条数。 */
+  max_concurrent: number
+  /** 同一个管理 Agent 每小时发起的运行次数。 */
+  max_per_hour: number
+  /** 全部管理 Agent 每天合计的运行次数。 */
+  max_per_day: number
+  /** 同一个预设两次由 Agent 发起的运行之间至少相隔的秒数。 */
+  preset_gap_seconds: number
+}
+
+/** 同一小节里追加的两项（#385，Q325 选 b）：GUI 唤醒「同一个工作流 24 小时内最多几次」与自动续跑「同一个预设 24 小时内最多续跑几次」。 */
+export interface WakeResumeLimitsValues {
+  gui_wake_daily_max: number
+  auto_resume_max: number
+}
+
+/** 频率限额的覆盖值（null = 没设置过，用内置默认）+ 生效值 + 内置默认。 */
+export interface AgentRunPrefsView {
+  max_concurrent: number | null
+  max_per_hour: number | null
+  max_per_day: number | null
+  preset_gap_seconds: number | null
+  effective: AgentRunLimitsValues
+  defaults: AgentRunLimitsValues
+  /** 追加两项的覆盖值（null = 没设置过）；旧版 Hub 没有这几个字段——界面据此只显示前四项。 */
+  gui_wake_daily_max?: number | null
+  auto_resume_max?: number | null
+  /** 追加两项此刻生效的值与内置默认（另放一处，不改变 `effective` / `defaults` 里原来四个数的形状）。 */
+  wake_resume_effective?: WakeResumeLimitsValues
+  wake_resume_defaults?: WakeResumeLimitsValues
+}
+
+/** 修改频率限额的请求：每项三态——不写 = 不改，null = 恢复内置默认，整数 = 设置；至少要写一项，任何一项越界整个请求被拒。 */
+export type AgentRunLimitsPatch = Partial<{ [K in keyof AgentRunLimitsValues | keyof WakeResumeLimitsValues]: number | null }>
 
 export interface RetentionView {
   /** 服务端全局关闭终端记录。 */
@@ -608,6 +901,92 @@ export interface RetentionView {
   /** 已结束会话在清单里的保留天数 / 模型运行记录的保留天数。 */
   index_days: number
   run_days: number
+  /** 保留天数的来源（#363）：env = 环境变量 / 内置默认，ui = 在界面里设置的；*_default 是「恢复默认」会回到的值。旧版 Hub 没有这四项。 */
+  record_days_source?: 'env' | 'ui'
+  record_days_default?: number
+  run_days_source?: 'env' | 'ui'
+  run_days_default?: number
+}
+
+/** 模型运行记录在库里的占用（统计值，服务端缓存约 30 秒）。 */
+export interface RunUsageView {
+  total: number
+  /** 待批准 + 运行中的条数（清理时永不删除）。 */
+  active: number
+  /** 文本列（命令、说明、目录、输出预览）已加密的条数。 */
+  sealed: number
+  /** 最早一条的创建时间（RFC 3339）；库为空时缺省。 */
+  oldest?: string
+}
+
+/** 文本列加密的状态机：off 未开启；active 已开启且密钥可用；no_key 已开启但拿不到密钥；key_error 已开启但密钥无效。 */
+export type RecordEncryptionState = 'off' | 'active' | 'no_key' | 'key_error'
+
+/** 模型运行记录文本列加密的状态。永远不含密钥本身，只有指纹。 */
+export interface RecordEncryptionView {
+  /** 当前生效的开关是否开着：环境变量 RELAYMESH_RECORD_ENCRYPT，或在界面里设置的覆盖（见 overridden）。 */
+  switch: boolean
+  state: RecordEncryptionState
+  /** 密钥来源：环境变量或数据目录下的文件；没有密钥为空串。 */
+  source: '' | 'env' | 'file'
+  /** 密钥指纹，XXXX-XXXX-XXXX-XXXX；没有密钥为空串。 */
+  key_id: string
+  /** 密钥文件相对数据目录的路径，仅来源为文件时给。 */
+  file?: string
+  /** 自启动以来「想加密却失败、退回明文」的次数；正常为 0。 */
+  seal_failures: number
+  /** 密钥不可用时的原因（不含密钥内容）。 */
+  error?: string
+  /** 开关是不是在界面里设置的（覆盖了环境变量）；env_default 是环境变量给的值，「恢复默认」会回到它。旧版 Hub 没有这两项。 */
+  overridden?: boolean
+  env_default?: boolean
+}
+
+/** 主机一侧的终端记录加密覆盖（#329 第 2 期）：只在 Hub 要求主机加密新记录时才有。旧版 Hub 没有这一项。 */
+export interface RecEncCoverageView {
+  /** 在线且已启用的主机数。 */
+  online: number
+  /** 其中已按 Hub 公钥加密新记录的主机数。 */
+  enabled: number
+  /** 其中还没升级、新记录仍是明文的主机数。 */
+  unsupported: number
+}
+
+export interface RunStorageView {
+  /** 运行记录总条数上限；0 表示不限。 */
+  run_max: number
+  /** 占用概况；统计失败时缺省。 */
+  usage?: RunUsageView
+  encryption: RecordEncryptionView
+  /** 主机一侧的加密覆盖；Hub 不要求主机加密（开关关着或没有密钥）时缺省。 */
+  hosts?: RecEncCoverageView
+}
+
+/** 清理预览（GET /terminal/run-records/prune-preview）：只读，不改任何数据。 */
+export interface PrunePreview {
+  older_than_days: number
+  /** 服务端算出的截止时间（RFC 3339）：确认时原样带回，这样两次请求之间时间流逝也不会让预览的集合与删除的集合不一致。 */
+  cutoff: string
+  /** 会被删除的已结束记录条数。 */
+  count: number
+  /** 其中文本列已加密的条数。 */
+  sealed: number
+  oldest?: string | null
+  newest?: string | null
+  /** 库里的总条数 / 进行中与待批准的条数（永远不删）。 */
+  total: number
+  active: number
+}
+
+/** 保留天数 / 加密开关保存后的返回：一次带回偏好、生效的保留策略与存储概况，界面不必再读一遍状态。 */
+export interface RetentionSaveResult {
+  prefs: TerminalPrefsView
+  retention: RetentionView
+  run_storage: RunStorageView
+  /** 改短运行记录保留期并确认之后，立刻清理掉的条数。 */
+  pruned?: number
+  /** 保存成功，但确认之后又有记录结束、条数对不上，清理留给每天一次的定时清理。 */
+  prune_deferred?: boolean
 }
 
 export interface SessionInfo {
@@ -660,6 +1039,13 @@ export interface HostView {
    * 指纹只在 Agent 依赖的代码真的变了才变——是否「可升级」、守护进程是否「较旧」都以它为准（两边都有指纹时）。
    */
   agent_rev?: string
+  /**
+   * 主机上 Agent 的运行环境：`android` = 跑在 Android App 里的原生 Agent（缺失 = 普通进程）。
+   * Android 的 Agent 由 App 自己更新：服务端不判断「可升级」、不开升级窗口、不接受一键升级（见 lib/terminal/android.ts）。
+   */
+  env?: string
+  /** Android 上的权限提供者：native（普通 App 权限）/ shizuku / su；env 为空时缺失。 */
+  prov?: string
   privilege: string
   last_ip: string
   last_seen_at?: string
@@ -685,6 +1071,11 @@ export interface HostView {
    * 只是预填规则，令牌能否使用主机始终只看令牌自己的主机名单。
    */
   default_for_new_models?: HostDefault
+  /**
+   * 只对临时主机有值：被授权使用这台临时主机的模型令牌（凭据 ID）。授权只放在 Hub 内存里（#352），随主机一起消失；
+   * 持久主机的授权写在令牌自己的主机名单里（看令牌的 terminal_hosts），这里没有。
+   */
+  model_tokens?: number[]
   /** 此刻进行中的模型运行数（含待批准）。 */
   model_running?: number
   /** 主机类型：agent（装了 Agent）或 ssh（没有 Agent，经 SSH 接入：Hub 直连与经网关都有人工终端、模型获得授权后都能执行命令；都没有文件传输）；缺失按 agent 处理。 */
@@ -731,15 +1122,44 @@ export interface HostView {
    * notify = 只提醒（检查有没有新版本，不下载、不升级）；silent = 静默升级。这个开关只能在主机上改，服务端无法替主人选择。
    */
   auto_upgrade?: AutoUpgradeMode
+  /**
+   * 在线 Agent 声明「接受 Hub 远程设置自动升级模式」（#362）：true = 管理员可以在 Web 上把模式改成 off / notify / silent；
+   * 缺失 = 不接受（旧版本，或 Agent 不是 Linux 的 systemd 常驻服务），此时只能在主机上用命令设置。
+   */
+  auto_upgrade_remote?: boolean
   /** 这个 Agent 最近一次向 Hub 问「有没有新版本」的结果；还没问过则缺失。 */
   auto_check?: AutoCheckView
   /** 静默模式下 Agent 声明的「允许开始升级的时间段」（主机本地时间，HH:MM-HH:MM，可跨午夜）；没设则缺失。只供展示：是否在时间段内由 Agent 在本机判断。 */
   auto_window?: string
   /** 静默模式下最近一次升级请求得到的裁决（批准 / 没有签名 / 主机忙 …）；还没请求过则缺失。 */
   auto_grant?: AutoGrantView
+  /**
+   * 在线 Agent 声明的「设备日志读取」能力（#427；目前只有 Android App 里的 Agent）：缺失 = 不提供；off = 提供但设备所有者没有在手机上允许；
+   * on = 已允许。只是提示：每次读取 Agent 仍重读手机上的开关，是否被拒绝以读取时的应答为准；开关只能在手机上改，Hub 无法替所有者打开。
+   */
+  log_read?: HostLogState
+}
+
+export type HostLogState = 'on' | 'off'
+
+/** 设备日志的来源：device = App 自己的设备日志（生命周期、保活巡检、退出记录），agent = Agent 库的连接与会话日志。 */
+export type HostLogSource = 'device' | 'agent'
+
+/** 一次读取的结果：lines 按时间从旧到新；truncated = 比这些行更早的内容还有；at 是设备时钟的 Unix 毫秒。 */
+export interface HostLogView {
+  src: HostLogSource
+  lines: string[]
+  truncated: boolean
+  at: number
 }
 
 export type AutoUpgradeMode = 'off' | 'notify' | 'silent'
+
+/** 远程设置成功之后服务端返回的结果：mode 是 Agent 回执里本机生效的模式；gate 是服务端总闸此刻是否打开（关着时设为提示 / 静默的主机也不会有任何检查或升级）。 */
+export interface AutoUpgradeSetResult {
+  mode: AutoUpgradeMode
+  gate: boolean
+}
 
 /** Hub 对一次检查的回答：disabled 总闸关着；not_allowed 本机没开启；up_to_date 已是最新；available 有新版本；unavailable 暂时没有适用的程序。 */
 export type AutoCheckStatus = 'disabled' | 'not_allowed' | 'up_to_date' | 'available' | 'unavailable' | 'too_soon'
@@ -971,6 +1391,9 @@ export interface PendingView {
   os: string
   arch: string
   agent_version: string
+  /** 运行环境（android = 跑在 Android App 里）与权限提供者：管理员核对机器码时多一条线索。 */
+  env?: string
+  prov?: string
   privilege: string
   kind: 'persistent' | 'temporary' | string
   ip: string
@@ -1145,6 +1568,328 @@ export interface RunOutputPage {
 
 export type PauseScope = 'all' | 'host'
 
+// ---------- Cursor SDK 的垫片与桥管理（#384 二期） ----------
+// Hub 替你在主机上核对、安装、更新、回退官方 SDK 桥，并在需要时安装垫片本身；Cursor API Key 可以由 Hub 保管。
+// 全部经 Hub 的执行通道（总闸、暂停、主机「模型访问」与执行模式照常生效）：读与核对登录即可；安装、回退、装垫片、保存设置、
+// 设置 / 清除 Key 要「刚刚」重新输入过密码（unlock_fresh_required）。主机上回来的文字服务端都净化过，这里照常当文本显示即可。
+
+/** 一台主机上垫片与桥的状态：ready 就绪；no_shim 缺垫片；shim_old 垫片太旧（没有 bridge 子命令）；no_bridge 缺桥；bridge_broken 桥不可用；unsupported 这类主机不支持一键管理；blocked 现在不能在这台主机上执行命令；pending 探测还在跑 / 等批准；error 没得到可用的结果；unknown 还没探测过。 */
+export type SdkState = 'ready' | 'no_shim' | 'shim_old' | 'no_bridge' | 'bridge_broken' | 'unsupported' | 'blocked' | 'pending' | 'error' | 'unknown'
+
+export interface SdkShimView {
+  version: string
+  os?: string
+  arch?: string
+  protocol?: string
+  /** 垫片内置核对过的桥版本。 */
+  verified_bridge?: string
+  path?: string
+  capabilities?: string[]
+  /** 这个 Hub 自带的垫片版本；update_available 为真表示主机上的垫片比它旧。 */
+  hub_version?: string
+  update_available?: boolean
+}
+
+export interface SdkInstalledView {
+  version: string
+  current: boolean
+  previous: boolean
+  size?: number
+  source?: string
+  installed_at?: string
+}
+
+export interface SdkBridgeView {
+  found: boolean
+  /** flag | env | installed | path | none */
+  source: string
+  path?: string
+  version?: string
+  executable: boolean
+  size?: number
+  /** ok | mismatch | no_record | not_checked | not_installed */
+  integrity?: string
+  manifest_ok: boolean
+  current?: string
+  current_state?: string
+  previous?: string
+  previous_state?: string
+  installed?: SdkInstalledView[]
+}
+
+/** 主机上 Cursor API Key 的就绪情况（只有「有没有」与来源，垫片从不输出值）。 */
+export interface SdkHostKeyView {
+  ready: boolean
+  /** file | env | default-file | none */
+  source?: string
+  problem?: string
+}
+
+export interface SdkResources {
+  max_runs: number
+  slots_in_use: number
+  rss_limit_mb: number
+}
+
+export interface SdkHazardView {
+  code: string
+  message: string
+}
+
+export interface SdkStatusView {
+  state: SdkState
+  /** 机器可读的细分原因：blocked 的闸门码、error / bridge_broken 的原因。 */
+  reason?: string
+  /** 一句人话。 */
+  message: string
+  /** 建议的下一步（人话）。 */
+  next?: string
+  /** Hub 得到这个结果的时间；还没探测过时没有。 */
+  checked_at?: string
+  /** 产生这个结果的那次运行（可以去 ExecMesh 的历史里看原始输出）。 */
+  run_id?: string
+  shim?: SdkShimView
+  bridge?: SdkBridgeView
+  key?: SdkHostKeyView
+  resources?: SdkResources
+  hazards?: SdkHazardView[]
+}
+
+export interface SdkProbeView {
+  source: string
+  ok: boolean
+  latency_ms?: number
+  size?: number
+  message?: string
+}
+
+/** 「检查更新」的结果。 */
+export interface SdkCheckView {
+  platform?: string
+  installed?: string
+  latest: string
+  update_available: boolean
+  verified: boolean
+  hash_sources?: string[]
+  via?: string
+  probe?: SdkProbeView[]
+  message: string
+}
+
+export interface SdkSelfCheckView {
+  bridge_version?: string
+  protocol?: string
+  start_ms?: number
+}
+
+export interface SdkInstallView {
+  version: string
+  previous?: string
+  source?: string
+  hash_sources?: string[]
+  verified: boolean
+  downloaded_bytes?: number
+  elapsed_ms?: number
+  selfcheck?: SdkSelfCheckView
+}
+
+export interface SdkRollbackView {
+  from?: string
+  to: string
+  selfcheck?: SdkSelfCheckView
+}
+
+export interface SdkProgressView {
+  phase?: string
+  source?: string
+  bytes: number
+  total?: number
+}
+
+/** 一次操作的种类：status 是状态探测，其余是用户点的操作。 */
+export type SdkJobKind = 'status' | 'check' | 'install' | 'rollback' | 'shim_install'
+/** 任务状态：pending 在等批准；running 在主机上运行；succeeded 成功（含「已是最新，无需安装」）；failed 失败。 */
+export type SdkJobState = 'pending' | 'running' | 'succeeded' | 'failed'
+
+/** 一次操作的进展与结果。 */
+export interface SdkJobView {
+  id: string
+  kind: SdkJobKind
+  state: SdkJobState
+  run_id?: string
+  started_at: string
+  finished_at?: string
+  phase?: string
+  message: string
+  next?: string
+  /** 失败时稳定的错误码（垫片的 no_network / hash_mismatch…，或 Hub 的 run_denied / run_timeout…）。 */
+  code?: string
+  progress?: SdkProgressView
+  check?: SdkCheckView
+  install?: SdkInstallView
+  rollback?: SdkRollbackView
+}
+
+/** 「安装 / 更新垫片」这个动作现在能不能用。 */
+export interface SdkShimInstallView {
+  available: boolean
+  hub_version: string
+  reason?: string
+}
+
+/** SDK 页上一台主机的全部内容。 */
+export interface SdkHostView {
+  machine_code: string
+  name: string
+  os?: string
+  arch?: string
+  online: boolean
+  /** 执行模式：auto 自动执行；approve 每条命令都要在 ExecMesh 里批准（安装 / 回退 / 核对都会停在「等批准」）；readonly 只读（不能在这台主机上写文件）。 */
+  mode: 'auto' | 'approve' | 'readonly' | string
+  /** 管理命令使用的垫片路径：这台主机上第一条 SDK 预设里写的，没有预设用约定位置。 */
+  bin: string
+  /** 这台主机上的 SDK 预设个数。 */
+  presets: number
+  status: SdkStatusView
+  /** 最近一次「检查更新」的结果。 */
+  check?: SdkCheckView
+  /** 进行中的操作，或最近一次结束的操作（Hub 保留 30 分钟）。 */
+  job?: SdkJobView
+  /** 为真表示这次手动刷新被节流（同一台主机 10 秒内只认一次），返回的是缓存。 */
+  throttled?: boolean
+  shim_install: SdkShimInstallView
+}
+
+export interface SdkHostsResponse {
+  hosts: SdkHostView[]
+  hub: { shim_version: string; shim_dist: boolean }
+}
+
+/**
+ * 「会话」栏（#406）的状态：ok 主机上的列表拿到了；idle 主机是「需批准」模式、还没查（点刷新发起）；loading 查询正在主机上跑；
+ * pending 查询在等人批准；failed 查询失败（code / message / next 说明原因）；blocked 现在不能在这台主机上执行命令；
+ * unsupported 这类主机不支持一键管理；no_shim 主机上没有垫片；shim_old 垫片太旧、还不会列出会话；busy 主机上正在装 / 回退 / 更新；
+ * no_preset 这个工作流在这台主机上没有 SDK 预设（不知道该查哪个目录）。以后 Hub 加了新状态时原样显示，不当成错误。
+ */
+export type SdkSessionsState = 'ok' | 'idle' | 'loading' | 'pending' | 'failed' | 'blocked' | 'unsupported' | 'no_shim' | 'shim_old' | 'busy' | 'no_preset'
+
+/** 一条 SDK 预设在「会话」栏里的样子：下次运行会怎样接对话。 */
+export interface SdkSessionPresetView {
+  id: string
+  name: string
+  /** resume 指定会话 / new 新会话 / continue 最近会话。 */
+  mode: 'resume' | 'new' | 'continue' | string
+  /** resume 下次要接的对话：预设里固定的，或这个工作流里 SDK 记着的；还不知道时没有（problem 说明）。 */
+  conversation_id?: string
+  /** 为真表示 conversation_id 是预设里固定的编号（不是 Hub 记着的）。 */
+  pinned?: boolean
+  /** 只用于 continue：按主机上的列表，垫片会接最近一个没归档的；没拿到列表或列表里没有时没有。 */
+  next_conversation_id?: string
+  /** 这条预设此刻没法按这个方式运行的原因。 */
+  problem?: string
+}
+
+/** 表里的一行：一个 SDK 会话。 */
+export interface SdkSessionItemView {
+  id: string
+  name?: string
+  /** 主机报的最近使用时间。 */
+  last_modified?: string
+  created_at?: string
+  archived?: boolean
+  /** host 只在主机的列表里 / hub 只在 Hub 的记录里 / both 两边都有。 */
+  source: 'host' | 'hub' | 'both' | string
+  /** Hub 最近一次用它跑过的时间。 */
+  hub_used_at?: string
+  /** 为真表示它是这个工作流现在记着的 SDK 对话。 */
+  remembered?: boolean
+  /** 「下次接着它」的预设名字。 */
+  next_for?: string[]
+  /** 为真表示 Hub 记着它，但主机的列表里没有（只在列表完整时才会这样说）。 */
+  missing?: boolean
+}
+
+export interface SdkSessionsView {
+  state: SdkSessionsState
+  /** 机器可读的原因（failed 时是垫片或 Hub 的稳定错误码；blocked 时是闸门码）。 */
+  code?: string
+  message?: string
+  next?: string
+  machine_code: string
+  workflow_id?: string
+  /** 这次查询的工作目录；dirs 是这台主机上（这个工作流的）SDK 预设用到的全部目录，多于一个时让人选。 */
+  dir?: string
+  dirs: string[]
+  presets: SdkSessionPresetView[]
+  sessions: SdkSessionItemView[]
+  /** 为真表示主机上的会话列表拿到了（本次或缓存）；只有为真，「主机上找不到」才说得出口。 */
+  host_listed: boolean
+  /** 为真表示主机上的会话比列表多（超过了一次查询的条数 / 体积上限）。 */
+  truncated?: boolean
+  /** 这份主机列表（或失败结论）的取得时间；run_id 是产生它的那次运行（可以去 ExecMesh 的历史里看原始输出）。 */
+  checked_at?: string
+  run_id?: string
+  /** 为真表示回的是缓存；throttled 为真表示这次手动刷新被节流（同一目录 10 秒内只认一次）。 */
+  cached?: boolean
+  throttled?: boolean
+}
+
+export interface SdkMirrorView {
+  name: string
+  /** scheme://域名，从不含前缀本身（可能带令牌）。 */
+  origin: string
+  /** 前缀里还有路径（读接口只说有没有）。 */
+  has_path: boolean
+}
+
+export type SdkDetect = 'auto' | 'off'
+
+export interface SdkSettingsView {
+  mirrors: SdkMirrorView[]
+  /** 自动检测：auto（默认）每 10 分钟扫一次、对有 SDK 预设的在线主机每天只读核对一次，并在打开页面时核对；off 都不做，只有点「核对」才执行。 */
+  detect: SdkDetect
+  /** SDK 设置里填的主机访问地址（可空；空 = 用环境变量或设置页的「对外地址」）。 */
+  hub_url: string
+}
+
+/** 主机访问这个 Hub 用的地址：地址只来自配置，绝不按请求头推导。 */
+export interface SdkHubAddr {
+  url?: string
+  /** settings = SDK 设置里填的；env = 环境变量 RELAYMESH_PUBLIC_URL；oauth = 设置页的「对外地址」；none = 都没有（或填的不合法）。 */
+  source: 'settings' | 'env' | 'oauth' | 'none'
+  /** 地址合法，可以用来给主机装垫片。 */
+  install_ok: boolean
+  /** 可以用来送 Key 票据：https，或环回地址上的 http。 */
+  ticket_ok: boolean
+  /** 一句人话：没配置、配错了、或只能装垫片不能送 Key 时的原因与下一步。 */
+  note?: string
+}
+
+/** Hub 保管的 Cursor API Key 的状态：永远没有 Key 本身，也没有它的任何片段。 */
+export interface SdkHubKeyView {
+  set: boolean
+  saved_at?: string
+  /** 保存的 Key 现在解得开（主密钥文件丢了或被换过就解不开，要重新设置一次）；只在 set 时有意义。 */
+  readable: boolean
+  /** 这个 Hub 有地方放主密钥（持久的数据目录）；为 false 时「设置」会被拒绝。 */
+  vault_ok: boolean
+}
+
+/** GET / PUT /terminal/sdk/settings 与设置 / 清除 Key 的统一回复。 */
+export interface SdkSettingsBody {
+  settings: SdkSettingsView
+  hub: SdkHubAddr
+  limits: { max_mirrors: number }
+  key: SdkHubKeyView
+}
+
+/** 保存设置：每一项都可以省略（省略 = 这一项不动）。镜像不写 prefix = 保留这个名字原来的前缀。 */
+export interface SdkSettingsPatch {
+  mirrors?: { name: string; prefix?: string }[]
+  detect?: SdkDetect
+  hub_url?: string
+}
+
 // ---------- 错误 ----------
 
 /** 终端 REST 失败的统一形态：code 是 Hub 返回的稳定错误码，status 为 0 表示没有拿到响应。 */
@@ -1204,14 +1949,15 @@ async function call<T>(p: Promise<{ data: T }>): Promise<T> {
   }
 }
 
+/** GUI 动作（探查 / 发送）要等主机上的 Agent 操作 Cursor 窗口：Hub 最多等 60 秒，这里比它多留一点，让 Hub 的「没有应答」结论能作为正常回复到达，而不是先被浏览器超时打断。 */
+const GUI_TIMEOUT_MS = 75_000
+/** SDK 桥管理：Hub 同步等主机的结果最多 25 秒（核对 / 状态探测），没完成就回「进行中」；这里留出余量，别让浏览器先超时（默认 15 秒不够）。 */
+const SDK_TIMEOUT_MS = 40_000
+
 /**
  * 记录读取要穿过 Hub 读主机的磁盘，主机端同时只服务 2 个读取。按主机排队，并在「主机正忙」时退避重试，
  * 这样几个回放标签同时加载（刷新、主机重新上线）时只是稍慢，不会互相挤出错误。
  */
-const SSH_TIMEOUT_MS = 45_000
-/** GUI 动作（探查 / 发送）要等主机上的 Agent 操作 Cursor 窗口：Hub 最多等 60 秒，这里比它多留一点，让 Hub 的「没有应答」结论能作为正常回复到达，而不是先被浏览器超时打断。 */
-const GUI_TIMEOUT_MS = 75_000
-
 const recordGate = new ReadGate({ isBusy: e => (e as { code?: string } | null)?.code === 'busy' })
 
 export const terminalApi = {
@@ -1226,6 +1972,30 @@ export const terminalApi = {
   /** Agent 自动升级总闸（默认关）。它只是让 Hub 肯回答「有没有新版本」，真正要不要升级由主机所有者在本机决定；改动需要解锁并写审计。 */
   setAutoUpgradePrefs: (enabled: boolean) =>
     call(api.put<{ prefs: TerminalPrefsView }>('/terminal/prefs/auto-upgrade', { enabled })),
+  /**
+   * 「运行频率限额」小节的六项（#385）：管理 Agent 经 MCP 运行预设时的四道刹车，加 GUI 唤醒每日次数与自动续跑次数。
+   * 每项三态（不写 = 不改 / null = 恢复默认 / 整数 = 设置），任何一项越界整个请求被拒（400 bad_prefs）；
+   * 对下一次调用立刻生效；需要刚刚解锁，有变化才写审计。
+   */
+  setAgentRunLimits: (patch: AgentRunLimitsPatch) =>
+    call(api.put<{ prefs: TerminalPrefsView }>('/terminal/prefs/agent-run-limits', patch)),
+
+  /**
+   * 修改终端记录与模型运行记录的保留天数（#363；需要解锁并写审计）。字段没写 = 不改，null = 恢复默认，数字 = 设置
+   * （record_days 里 0 = 不额外限制）。模型运行记录改短且会让现有的已结束记录进入清理范围时，服务端回 409 prune_confirm_required
+   * （带 would_delete 等），带着同样的条数放进 confirm_prune 再发一次才会保存并清理。
+   */
+  setRetentionDays: (body: { record_days?: number | null; run_days?: number | null; confirm_prune?: number }) =>
+    call(api.put<RetentionSaveResult>('/terminal/prefs/retention-days', body)),
+  /** 记录加密开关（#363；需要解锁并写审计）：true 开启、false 关闭（旧记录仍能读）、null 恢复为环境变量的默认。没有可用密钥时开启回 409 key_unavailable。 */
+  setRecordEncrypt: (enabled: boolean | null) =>
+    call(api.put<RetentionSaveResult>('/terminal/prefs/record-encrypt', { enabled })),
+  /** 预览「清理 N 天前已结束的模型运行记录」会删掉什么（只读；需要解锁）。 */
+  previewRunPrune: (olderThanDays: number) =>
+    call(api.get<PrunePreview>('/terminal/run-records/prune-preview', { params: { older_than_days: olderThanDays } })),
+  /** 带着预览的截止时间与条数确认清理（需要解锁并写审计）；条数对不上回 409 prune_changed，一条都不删。 */
+  pruneRuns: (cutoff: string, expectCount: number) =>
+    call(api.post<{ deleted: number; run_storage: RunStorageView }>('/terminal/run-records/prune', { cutoff, expect_count: expectCount })),
 
   /**
    * 新建或覆盖一条「非交互续聊」预设（编号由界面生成）。预设决定人点「运行」之后会运行什么，所以和运行一样需要解锁。
@@ -1249,6 +2019,12 @@ export const terminalApi = {
    * 旧版 Hub 没有这个接口（404）；有接口但还没有 others 的版本不带这个字段。
    */
   launcherRuns: () => call(api.get<{ runs: Record<string, LauncherRunView>; others?: LauncherOtherRun[] }>('/terminal/launchers/runs')),
+  /**
+   * SDK 预设的资源占用曲线（#401；登录即可读）：view = 3h / 24h / 7d。Hub 按分钟存 7 天（内存峰值与平均、进程数、CPU），
+   * 读取时聚合成不超过 180 / 288 / 336 个点；预设不存在 404 launcher_not_found，view 不认识 400 bad_view；旧版 Hub 没有这个接口（404）。
+   */
+  launcherCurve: (id: string, view: CurveViewId) =>
+    call(api.get<LauncherCurve>(`/terminal/launchers/${enc(id)}/curve`, { params: { view } })),
   /**
    * 取消一次排期中的自动续跑（#151）；runId 是出事的那次运行。取消只会让系统少做一件事：登录即可，不需要解锁。
    * 已经开跑、已经作废或你取消过的回 409 not_pending。
@@ -1281,14 +2057,59 @@ export const terminalApi = {
   saveGuiWakeTargets: (cfg: GuiWakeConfig) => call(api.put<{ config: GuiWakeConfig }>('/terminal/gui-wake/targets', cfg)),
   /** 只读预览（登录即可）：不碰主机、不产生记录。 */
   guiWakePreview: (body: GuiWakeRequest) => call(api.post<{ preview: GuiWakePreview }>('/terminal/gui-wake/preview', body)),
-  /** 只读探查：让主机读一遍 Cursor 窗口的快照（不输入、不点击；登录即可）。 */
-  guiWakeProbe: (body: { host: string; conv?: string }) =>
+  /**
+   * 只读探查：让主机读一遍 Cursor 窗口的快照（不输入、不点击；登录即可）。
+   * 给了 repo（侧栏仓库分组编号）就在结果里附上 readiness：在这个仓库下新建会话的就绪度；repo 与 conv 不能同时给（就绪度要看整个窗口）。
+   */
+  guiWakeProbe: (body: { host: string; conv?: string; repo?: string }) =>
     call(api.post<{ result: GuiWakeResult }>('/terminal/gui-wake/probe', body, { timeout: GUI_TIMEOUT_MS })),
   /**
-   * 发送一次（续聊，需要刚刚解锁）：请求已经交给主机就一律 200 + result，调用方必须看 result.outcome；
+   * 发送一次（续聊或新开会话，需要刚刚解锁）：请求已经交给主机就一律 200 + result，调用方必须看 result.outcome；
    * 前置检查不通过（什么都没发生）才是 4xx + {error, code}。
    */
   guiWakeRun: (body: GuiWakeRequest) => call(api.post<{ result: GuiWakeResult }>('/terminal/gui-wake/run', body, { timeout: GUI_TIMEOUT_MS })),
+
+  // ---- Cursor SDK 的垫片与桥管理（#384 二期） ----
+  /** 所有已启用主机的卡片：只看 Hub 的缓存，不在任何主机上执行命令（登录即可）。 */
+  sdkHosts: () => call(api.get<SdkHostsResponse>('/terminal/sdk/hosts')),
+  /**
+   * 一台主机的卡片：缓存过期时 Hub 会在主机上执行一次只读核对（最多等 20 秒，没完成就是 pending，轮询即可）；
+   * refresh=true 无视缓存（同一台主机 10 秒内只认一次，被节流时 throttled 为真）。「自动检测」关着时打开页面只给缓存，refresh 照常执行。
+   */
+  sdkHost: (code: string, refresh = false) =>
+    call(api.get<{ host: SdkHostView }>(`/terminal/sdk/hosts/${enc(code)}${refresh ? '?refresh=1' : ''}`, { timeout: SDK_TIMEOUT_MS })),
+  /**
+   * 「会话」栏（只读，登录即可）：这台主机上某个 SDK 预设工作目录里的 SDK 会话，并上 Hub 记得的会话与各预设「下次接哪个」。
+   * 缓存过期时 Hub 在主机上执行一次只读查询（最多等 25 秒，没完成就是 loading / pending，轮询即可）；
+   * refresh 无视缓存（同一目录 10 秒内只认一次，被节流时 throttled 为真；「需批准」的主机只有它才会发起查询）。
+   * 「现在查不了」的各种情形都是 200 加对应的 state；dir 必须是这台主机上某个 SDK 预设的工作目录，否则 400 bad_dir。
+   */
+  sdkSessions: (code: string, q: { workflow?: string; dir?: string; refresh?: boolean } = {}) => {
+    const p = new URLSearchParams()
+    if (q.workflow) p.set('workflow', q.workflow)
+    if (q.dir) p.set('dir', q.dir)
+    if (q.refresh) p.set('refresh', '1')
+    const qs = p.toString()
+    return call(api.get<{ sessions: SdkSessionsView }>(`/terminal/sdk/hosts/${enc(code)}/sessions${qs ? `?${qs}` : ''}`, { timeout: SDK_TIMEOUT_MS }))
+  },
+  /** 检查桥的最新版本（只读，登录即可）；probe 再顺带测一遍各下载源。200 = 已完成，202 = 还在进行（轮询主机卡片）。 */
+  sdkCheck: (code: string, probe = false) =>
+    call(api.post<{ job: SdkJobView }>(`/terminal/sdk/hosts/${enc(code)}/check`, probe ? { probe: true } : undefined, { timeout: SDK_TIMEOUT_MS })),
+  /** 安装 / 更新官方桥（需要刚刚解锁）：不给 version = 最新，不给 source = 自动选源。同一台主机同时只有一个操作（409 sdk_busy）。 */
+  sdkInstall: (code: string, body?: { version?: string; source?: string }) =>
+    call(api.post<{ job: SdkJobView }>(`/terminal/sdk/hosts/${enc(code)}/install`, body, { timeout: SDK_TIMEOUT_MS })),
+  /** 把桥回退到上一个版本（需要刚刚解锁）。 */
+  sdkRollback: (code: string) => call(api.post<{ job: SdkJobView }>(`/terminal/sdk/hosts/${enc(code)}/rollback`, undefined, { timeout: SDK_TIMEOUT_MS })),
+  /** 从 Hub 给主机安装 / 更新垫片本身（需要刚刚解锁；要先有 Hub 对外地址，否则 409 hub_url_missing）。 */
+  sdkShimInstall: (code: string) => call(api.post<{ job: SdkJobView }>(`/terminal/sdk/hosts/${enc(code)}/shim-install`, undefined, { timeout: SDK_TIMEOUT_MS })),
+  /** 设置（镜像、自动检测、Hub 地址）、生效的 Hub 地址、上限与 Hub 保管的 Key 的状态（登录即可；镜像前缀与 Key 都不回显）。 */
+  sdkSettings: () => call(api.get<SdkSettingsBody>('/terminal/sdk/settings')),
+  /** 保存设置（需要刚刚解锁）：省略的项不动；校验失败 400 且什么都不改，原因可以直接展示。 */
+  saveSdkSettings: (patch: SdkSettingsPatch) => call(api.put<SdkSettingsBody>('/terminal/sdk/settings', patch)),
+  /** 保存 / 替换 Hub 保管的 Key（需要刚刚解锁）；回复里只有状态，没有 Key。 */
+  setSdkKey: (key: string) => call(api.put<SdkSettingsBody>('/terminal/sdk/key', { key })),
+  /** 清除 Hub 保管的 Key（需要刚刚解锁）；没保存过也算成功，尚未兑换的票据一并作废。 */
+  clearSdkKey: () => call(api.delete<SdkSettingsBody>('/terminal/sdk/key')),
 
   unlock: (password: string) => call(api.post<UnlockResponse>('/terminal/unlock', { password })),
   lock: () => call(api.post<{ ok: boolean }>('/terminal/lock')),
@@ -1333,6 +2154,13 @@ export const terminalApi = {
    */
   webUpgrade: (code: string, confirmSessions = false) =>
     call(api.post<{ upgrade_job: UpgradeJobView }>(`/terminal/hosts/${enc(code)}/web-upgrade`, confirmSessions ? { confirm_sessions: true } : undefined)),
+  /**
+   * 请这台主机的 Agent 把自动升级模式设为 off / notify / silent（#362；需要 Agent 在线且声明了 auto_upgrade_remote）。
+   * 只改「模式」：时间段、信任公钥、空闲条件仍只能在主机上改。服务端等 Agent 的回执（最多约 10 秒）；
+   * Agent 拒绝时回 409 refused，data.reason 是它的原因代码（no_keys / broken_file / broken_config / …），data.mode 是仍然生效的模式。
+   */
+  setAutoUpgrade: (code: string, mode: AutoUpgradeMode) =>
+    call(api.post<{ auto_upgrade: AutoUpgradeSetResult }>(`/terminal/hosts/${enc(code)}/auto-upgrade`, { mode })),
 
   /** 归档 / 取消归档侧栏条目（服务端保存，多台设备共享；会话本身不受影响）。 */
   archive: (keys: string[], archived: boolean) => call(api.post<{ ok: boolean; changed: number }>('/terminal/archive', { keys, archived })),
@@ -1345,11 +2173,14 @@ export const terminalApi = {
     call(api.post<{ ok: boolean; changed: number }>(`/terminal/hosts/${enc(code)}/lost/dismiss`, body)),
 
   sessions: (code: string) => call(api.get<{ online: boolean; sessions: SessionInfo[] }>(`/terminal/hosts/${enc(code)}/sessions`)),
+  /** 读取设备端日志最近的若干行（#427）：Hub 最多等主机 15 秒，这里多留一点，让「主机没有及时返回」作为正常回复到达。 */
+  hostLogs: (code: string, src: HostLogSource, max?: number) =>
+    call(api.get<HostLogView>(`/terminal/hosts/${enc(code)}/logs`, { params: { src, max }, timeout: 20_000 })),
   openSession: (
     code: string,
     body: { name?: string; rows?: number; cols?: number; incognito?: boolean; idle_seconds?: number; cwd?: string; ssh_target?: string },
-    // 经网关打开 SSH 会话要等网关拨号 + 认证，比本机 shell 慢得多。
-  ) => call(api.post<{ session: SessionInfo }>(`/terminal/hosts/${enc(code)}/sessions`, body, body.ssh_target ? { timeout: SSH_TIMEOUT_MS } : undefined)),
+    // 超时按目标区分：本机 shell 要给手机主机的额外等待留出余量，SSH 要等网关拨号 + 认证（见 openSessionTimeoutMs）。
+  ) => call(api.post<{ session: SessionInfo }>(`/terminal/hosts/${enc(code)}/sessions`, body, { timeout: openSessionTimeoutMs(body) })),
   /** 修改主机默认的会话生命周期（0 = 空闲不回收）；只影响没有单独设置的会话。 */
   setHostLifecycle: (code: string, idleSeconds: number) =>
     call(api.post<{ host: HostView }>(`/terminal/hosts/${enc(code)}/lifecycle`, { idle_seconds: idleSeconds })),
@@ -1392,6 +2223,9 @@ export const terminalApi = {
   grantModelsPreview: (code: string) => call(api.get<{ grant: HostGrantResult }>(`/terminal/hosts/${enc(code)}/grant-models`)),
   /** 把这台主机写入现有模型令牌的主机名单（只增不减；通配令牌与能力 URL 令牌不动）。 */
   grantModels: (code: string) => call(api.post<{ grant: HostGrantResult }>(`/terminal/hosts/${enc(code)}/grant-models`)),
+  /** 授权 / 收回一把令牌使用一台临时主机（只放 Hub 内存，随主机消失；持久主机不走这里，需要解锁）。 */
+  setTempModelToken: (code: string, credentialId: number, granted: boolean) =>
+    call(api.put<{ host: HostView }>(`/terminal/hosts/${enc(code)}/model-tokens`, { credential_id: credentialId, granted })),
 
   // ---------- SSH 主机 ----------
   // 连接远端要等握手，超时给宽一些（服务端自己的拨号超时更短）。

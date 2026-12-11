@@ -262,3 +262,147 @@ func TestMetaCarriesAutoWindowOnlyForSilent(t *testing.T) {
 		t.Errorf("空值不应序列化: %s", raw)
 	}
 }
+
+// ---------- 远程设置模式（#362）----------
+
+func TestMetaCarriesAutoUpgradeRemoteOnlyWithAutoUpgrade(t *testing.T) {
+	for _, mode := range []string{AutoUpgradeOff, AutoUpgradeNotify, AutoUpgradeSilent} {
+		raw, err := json.Marshal(Meta{Host: "h", AutoUpgrade: mode, AutoUpgradeRemote: AutoUpgradeRemoteAllowed})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out Meta
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatal(err)
+		}
+		if got := out.Sanitized().AutoUpgradeRemote; got != AutoUpgradeRemoteAllowed {
+			t.Errorf("模式 %q 下声明的远程设置能力经过握手后变成了 %q", mode, got)
+		}
+	}
+
+	// 没有声明自动升级（旧版本 / 临时身份 / 不支持的系统）：远程设置没有意义，一律丢弃。
+	if got := (Meta{AutoUpgradeRemote: AutoUpgradeRemoteAllowed}).Sanitized().AutoUpgradeRemote; got != "" {
+		t.Errorf("没有声明自动升级时，远程设置能力应被丢弃，实际 %q", got)
+	}
+	// 不认识的取值一律丢弃：对端不能借这个字段塞进别的取值。
+	for _, bad := range []string{"on", "yes", "ALLOWED", "allowed ", "allowed\n", "true", " "} {
+		if got := (Meta{AutoUpgrade: AutoUpgradeOff, AutoUpgradeRemote: bad}).Sanitized().AutoUpgradeRemote; got != "" {
+			t.Errorf("不认识的取值 %q 应被丢弃，实际 %q", bad, got)
+		}
+	}
+}
+
+func TestMetaWithAutoUpgradeRemoteStillDecodesForAnOlderHub(t *testing.T) {
+	// 旧版 Hub 没有这个字段：多出来的键必须被忽略，而不是让握手失败（反过来，旧 Agent 的 hello 没有它，得到空串）。
+	raw := []byte(`{"host":"h","auto_upgrade":"off","auto_upgrade_remote":"allowed","brand_new_field":1}`)
+	var m Meta
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	var old struct {
+		Host        string `json:"host"`
+		AutoUpgrade string `json:"auto_upgrade"`
+	}
+	if err := json.Unmarshal(raw, &old); err != nil || old.AutoUpgrade != "off" {
+		t.Fatalf("旧结构应忽略未知键: %+v %v", old, err)
+	}
+	if (Meta{AutoUpgrade: AutoUpgradeOff}).Sanitized().AutoUpgradeRemote != "" {
+		t.Fatal("旧 Agent 不声明，应为空串")
+	}
+}
+
+func TestValidAutoSetMode(t *testing.T) {
+	for _, ok := range []string{AutoUpgradeOff, AutoUpgradeNotify, AutoUpgradeSilent} {
+		if !ValidAutoSetMode(ok) {
+			t.Errorf("%q 应是合规的远程设置模式", ok)
+		}
+	}
+	for _, bad := range []string{"", "on", "Silent", "silent ", "notify\n", "auto", "none"} {
+		if ValidAutoSetMode(bad) {
+			t.Errorf("%q 不应是合规的远程设置模式", bad)
+		}
+	}
+	// ValidAutoUpgradeMode 仍不含 off：关闭是删除同意，不是「已开启」的一种模式。
+	if ValidAutoUpgradeMode(AutoUpgradeOff) {
+		t.Error("ValidAutoUpgradeMode 不应接受 off")
+	}
+}
+
+func TestAutoUpgradeSetValidate(t *testing.T) {
+	const id = "7f3a9c01d2e84b56a1c0f9e8d7b6a5c4"
+	for _, mode := range []string{AutoUpgradeOff, AutoUpgradeNotify, AutoUpgradeSilent} {
+		if err := (AutoUpgradeSet{T: TAutoUpgradeSet, ID: id, Mode: mode}).Validate(); err != nil {
+			t.Errorf("模式 %q 应合规: %v", mode, err)
+		}
+	}
+	for name, m := range map[string]AutoUpgradeSet{
+		"标识为空":    {ID: "", Mode: AutoUpgradeNotify},
+		"标识太短":    {ID: "abc", Mode: AutoUpgradeNotify},
+		"标识含非法字符": {ID: strings.Repeat("g", 32), Mode: AutoUpgradeNotify},
+		"模式为空":    {ID: id, Mode: ""},
+		"模式不认识":   {ID: id, Mode: "loud"},
+		"模式大小写不对": {ID: id, Mode: "SILENT"},
+	} {
+		if err := m.Validate(); err == nil {
+			t.Errorf("%s：应被拒绝", name)
+		}
+	}
+}
+
+// 帧里只有标识与模式：时间段、空闲参数、钉住的公钥、下载地址等一概不在其中，Hub 也无法借它塞进别的东西。
+func TestAutoUpgradeSetCarriesNothingButIDAndMode(t *testing.T) {
+	raw, err := Marshal(AutoUpgradeSet{T: TAutoUpgradeSet, ID: "7f3a9c01d2e84b56a1c0f9e8d7b6a5c4", Mode: AutoUpgradeSilent})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var generic map[string]any
+	if err := json.Unmarshal(raw, &generic); err != nil {
+		t.Fatal(err)
+	}
+	if len(generic) != 3 || generic["t"] != "auto_upgrade_set" || generic["mode"] != "silent" || generic["id"] == nil {
+		t.Fatalf("auto_upgrade_set 只应有 t / id / mode 三个字段: %s", raw)
+	}
+}
+
+func TestAutoUpgradeSetResultSanitized(t *testing.T) {
+	const id = "7f3a9c01d2e84b56a1c0f9e8d7b6a5c4"
+	ok := func(in AutoUpgradeSetResult) AutoUpgradeSetResult {
+		t.Helper()
+		out, good := in.Sanitized()
+		if !good {
+			t.Fatalf("应接受: %+v", in)
+		}
+		return out
+	}
+
+	// 成功：只保留标识与模式，帧里夹带的失败说明一律丢弃。
+	got := ok(AutoUpgradeSetResult{T: "whatever", ID: id, OK: true, Mode: AutoUpgradeNotify, Reason: "no_keys", Detail: "夹带"})
+	if got.T != TAutoUpgradeSetResult || !got.OK || got.ID != id || got.Mode != AutoUpgradeNotify || got.Reason != "" || got.Detail != "" {
+		t.Errorf("成功的回执: %+v", got)
+	}
+
+	// 失败：稳定代码与说明被净化并限长；模式不认识就丢掉（界面不显示「仍是 …」）。
+	got = ok(AutoUpgradeSetResult{ID: id, Mode: "loud", Reason: "no_keys\u202e", Detail: "第一行\n第二行" + strings.Repeat("长", 1000)})
+	if got.OK || got.Mode != "" || strings.ContainsAny(got.Reason, "\u202e\n") || strings.Contains(got.Detail, "\n") {
+		t.Errorf("失败的回执应被净化: %+v", got)
+	}
+	if n := len([]rune(got.Detail)); n == 0 || n > MaxUpgradeDetailRunes {
+		t.Errorf("说明应被限长到 %d 个字以内，实际 %d", MaxUpgradeDetailRunes, n)
+	}
+	if n := len([]rune(ok(AutoUpgradeSetResult{ID: id, Reason: strings.Repeat("x", 100)}).Reason)); n > 24 {
+		t.Errorf("原因代码应限长，实际 %d", n)
+	}
+
+	// 标识不合规、或「成功」却没有合规的模式：整帧丢弃（Hub 不能把一个说不清的回执当作成功）。
+	for name, in := range map[string]AutoUpgradeSetResult{
+		"标识为空":       {OK: true, Mode: AutoUpgradeNotify},
+		"标识格式不对":     {ID: "xyz", OK: true, Mode: AutoUpgradeNotify},
+		"成功但没有模式":    {ID: id, OK: true},
+		"成功但模式不认识":   {ID: id, OK: true, Mode: "loud"},
+		"成功但模式大小写不对": {ID: id, OK: true, Mode: "Notify"},
+	} {
+		if _, good := in.Sanitized(); good {
+			t.Errorf("%s：应整帧丢弃", name)
+		}
+	}
+}

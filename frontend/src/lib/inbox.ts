@@ -18,6 +18,44 @@ export interface InboxStatusView {
   canRetract: boolean
   retractLabel: string
   retractTitle: string
+  /** 还没被智能体读到、距过期不到 24 小时时的黄色提示（Q257 c）；其余情况是空串。 */
+  expireHint: string
+  /** 已过期、而且智能体始终没读到的追加：可以「重新排队」（复制成一条新的追加，保留期重新计）。 */
+  canRequeue: boolean
+  requeueLabel: string
+  requeueTitle: string
+}
+
+/** 距过期不到这么久（24 小时），还没被智能体读到的追加就亮黄色提示。 */
+export const EXPIRE_WARN_MS = 24 * 3600 * 1000
+
+/**
+ * 小时数向上取整时不计的零头（1 分钟）：卡片用 30 秒一跳的慢速时钟，浏览器与服务器的时钟也会差一点；
+ * 不放宽的话，6 小时保留期下刚发出的追加会在第一分钟里显示成「7 小时」（浏览器端到端抓到过）。
+ */
+export const EXPIRE_ROUND_GRACE_MS = 60 * 1000
+
+/**
+ * 「快过期」提示（Q257 c）：只给还没被智能体读到的追加用；没有 expires_at（永不过期、已读、已确认……）、还早于 24 小时、时间解析不了都是空串。
+ * 小时数向上取整（刚创建的 6 小时保留期显示「6 小时」而不是「5 小时」；代价是最多比真实时间多说不到 1 小时），
+ * 多出不到 1 分钟的零头不算（EXPIRE_ROUND_GRACE_MS）；不到 1 小时改说分钟，已经过点（清理还没来得及标记）说「马上就会过期」。
+ */
+export function expireHint(item: Pick<QueuedFeedback, 'expires_at'>, nowMs: number = Date.now()): string {
+  if (!item.expires_at) return ''
+  const t = Date.parse(item.expires_at)
+  if (!Number.isFinite(t)) return ''
+  const left = t - nowMs
+  if (left > EXPIRE_WARN_MS) return ''
+  const lead = '还没被智能体读到，'
+  if (left <= 0) return `${lead}马上就会过期`
+  const min = Math.ceil(left / 60000)
+  if (min < 60) return `${lead}将在 ${min} 分钟后过期`
+  return `${lead}将在 ${Math.max(1, Math.ceil((left - EXPIRE_ROUND_GRACE_MS) / 3600000))} 小时后过期`
+}
+
+/** 这条追加是用户自己的追加（旧行里 kind 为空也算）：确认项答复、群聊提醒、分支消息不走重新排队。 */
+function isPlainAppend(item: Pick<QueuedFeedback, 'kind'>): boolean {
+  return !item.kind || item.kind === 'append'
 }
 
 /** 服务端会直接给出 state；旧服务端没有这个字段时，按 status 与时间戳推导。 */
@@ -89,19 +127,31 @@ export function inboxStatus(item: QueuedFeedback, nowMs: number = Date.now()): I
       canRetract: false,
       retractLabel: '',
       retractTitle: '',
+      ...NO_EXPIRY_VIEW,
     }
   }
   if (state === 'expired') {
+    // 智能体读到过的（只是没确认就过期了）不需要再排一次队；已经重新排过的不能再排；只有始终没被读到的用户追加才给「重新排队」
+    const canRequeue = !item.delivered_at && !item.requeued_at && isPlainAppend(item)
+    const requeuedNote = item.requeued_at ? `；已重新排队（${ago(item.requeued_at, nowMs)}），新的追加在下面` : ''
+    // 读到过但没确认就过期的（过期只看创建时间）不能说成「没读到」
+    const base = item.delivered_at
+      ? 'Agent 读到过这条，但在保留期内一直没有确认，它不会再被送达'
+      : 'Agent 在保留期内一直没有读到这条，它不会再被送达'
     return {
       stage: 'expired',
       ticks: 0,
       label: '已过期',
       badge: '已过期',
-      detail: 'Agent 在保留期内一直没有读到这条，它不会再被送达',
+      detail: canRequeue ? `${base}；需要的话点「重新排队」再发一次` : `${base}${requeuedNote}`,
       tone: 'muted',
       canRetract: false,
       retractLabel: '',
       retractTitle: '',
+      expireHint: '',
+      canRequeue,
+      requeueLabel: '重新排队',
+      requeueTitle: '把这条原样再发一次：生成一条新的追加（保留期重新计算），这条过期的记录保持不变',
     }
   }
   if (state === 'delivered') {
@@ -115,6 +165,7 @@ export function inboxStatus(item: QueuedFeedback, nowMs: number = Date.now()): I
       canRetract: true,
       retractLabel: '撤回并通知 Agent',
       retractTitle: 'Agent 已经读过这条：撤回后内容回到输入框，并在它下次读取收件箱时告诉它忽略这条',
+      ...NO_EXPIRY_VIEW,
     }
   }
   const note = reminderNote(item, nowMs)
@@ -132,8 +183,15 @@ export function inboxStatus(item: QueuedFeedback, nowMs: number = Date.now()): I
     retractTitle: noticed
       ? 'Agent 已经被提醒过有这条追加（还没读到全文）：撤回后内容回到输入框，并在它下次读取收件箱或被 hook 提醒时告诉它忽略这条'
       : '撤回该追加指令并带回输入框重新编辑',
+    expireHint: expireHint(item, nowMs),
+    canRequeue: false,
+    requeueLabel: '',
+    requeueTitle: '',
   }
 }
+
+/** 没有「快过期 / 重新排队」这回事的状态（已确认、已读取）统一用的字段。 */
+const NO_EXPIRY_VIEW = { expireHint: '', canRequeue: false, requeueLabel: '', requeueTitle: '' } as const
 
 export interface AgentActivityView {
   text: string
@@ -195,17 +253,24 @@ export interface HookInstallCommands {
   windows?: string
   /** 无 agent-dist 时从 GitHub Release 安装（占位，由界面拼接 release 页说明）。 */
   github?: string
+  /**
+   * Grok 主机（#411）：这台机器上的 agent 已经是 Grok 时，Cursor 格式的 hook 不会被执行，要再装一份 Grok 的 hook 文件。
+   * 用户级、一台机器一次，对这台机器上的所有项目生效，所以与工作流无关；项目里仍要先有 primary 写下的项目配置（.cursor/relaymesh.json）。
+   */
+  grok?: string
 }
 
 /** 在项目根目录执行的安装命令（Go 二进制 relaymesh-hook；Python 版已移除）。 */
 export function hookInstallCommands(origin: string, workflowId: string): HookInstallCommands {
   const base = origin.replace(/\/+$/, '')
-  const primary = `curl -fsSL ${shQuote(base + '/hooks/cursor/install.sh')} | RELAYMESH_HOOK_INSTALL_BASE=${shQuote(base)} sh -s -- --workflow ${shQuote(workflowId)}`
+  const installSh = `curl -fsSL ${shQuote(base + '/hooks/cursor/install.sh')} | RELAYMESH_HOOK_INSTALL_BASE=${shQuote(base)} sh -s --`
+  const primary = `${installSh} --workflow ${shQuote(workflowId)}`
   const windows = `$env:RELAYMESH_HOOK_INSTALL_BASE='${base.replace(/'/g, "''")}'; irm '${base}/hooks/cursor/install.ps1' | iex; relaymesh-hook install --workflow '${workflowId.replace(/'/g, "''")}'`
   return {
     primary,
     windows,
     github: `见 GitHub Release 资产 relaymesh-hook-<平台>，下载后执行 relaymesh-hook install --workflow ${shQuote(workflowId)}`,
+    grok: `${installSh} --grok`,
   }
 }
 
@@ -273,6 +338,36 @@ export function retractedToast(notified: boolean | undefined): string {
   return notified
     ? '已撤回，内容已还原至输入框；Agent 读取收件箱时会被告知忽略这条'
     : '已撤回暂存指令，内容已还原至输入框'
+}
+
+/** 保留期下拉里的常用档位（小时）；0 = 永不过期。不在其中的值显示成「自定义」。 */
+export const RETENTION_PRESETS: ReadonlyArray<{ hours: number; label: string }> = [
+  { hours: 1, label: '1 小时' },
+  { hours: 6, label: '6 小时' },
+  { hours: 24, label: '1 天' },
+  { hours: 72, label: '3 天' },
+  { hours: 168, label: '7 天（默认）' },
+  { hours: 336, label: '14 天' },
+  { hours: 720, label: '30 天' },
+  { hours: 2160, label: '90 天' },
+  { hours: 0, label: '永不过期' },
+]
+
+/** 保留期的口语写法：0 = 永不过期；整天数说「N 天」，整小时说「N 小时」。 */
+export function retentionLabel(hours: number): string {
+  if (hours === 0) return '永不过期'
+  if (hours % 24 === 0) return `${hours / 24} 天`
+  return `${hours} 小时`
+}
+
+/** 保留期输入值能不能存：0（永不过期）或 1 ~ max 小时的整数（max 默认 2160 = 90 天）。 */
+export function validRetentionHours(hours: unknown, max: number = 2160): hours is number {
+  return typeof hours === 'number' && Number.isInteger(hours) && (hours === 0 || (hours >= 1 && hours <= max))
+}
+
+/** 「重新排队」成功之后的提示语（Q257 c）。 */
+export function requeuedToast(): string {
+  return '已重新排队：生成了一条新的追加，保留期从现在重新计算；这条过期的记录保持不变'
 }
 
 /** 还有没有「需要继续观察」的条目（已确认、已过期的不会再变；没有活跃条目时可以放慢轮询）。 */
@@ -348,17 +443,100 @@ export function inboxChipView(args: {
 }
 
 /**
- * 状态块上的文字是不是「会随时间自己变」的那种：hook 来问过时写成「hook 刚刚 / 12 秒前 / 3 分钟前 / 5 小时前」。
- * 这种文字每隔几秒就换一次、宽度跟着变，后面的芯片会被一次次推着走（手机上看起来就是整排在抖，#197）；
- * 所以要给它预留固定宽度。其余几种（提醒已关 / hook 未装 / 收件箱）只在状态变化时才换，不用预留。
+ * 收件箱段上的时间是不是「会随时间自己变」的那种：hook 来问过（active / recent / idle）时显示距今多久，
+ * 这种文字每隔几秒就换一次，要给它固定最小宽度，后面的芯片才不会被一次次推着走（#197）。
  */
 export function inboxChipTextIsTimed(level: InboxChipView['level']): boolean {
   return level === 'active' || level === 'recent' || level === 'idle'
 }
 
+/** 浮层里「活动 / hook 状态」那几行前面的小圆点颜色：一分钟内绿色脉动、十分钟内琥珀色、没来过偏红，其余灰。 */
+export function inboxDotClass(level: string): string {
+  if (level === 'active') return 'bg-emerald-500 animate-pulse'
+  if (level === 'recent') return 'bg-amber-500'
+  if (level === 'none') return 'bg-destructive/70'
+  return 'bg-muted-foreground/50'
+}
+
 /**
- * 给「随时间变」的状态块文字预留的最小宽度（单位 em，随字号走）。
- * 最宽的写法是「hook 59 分钟前」「hook 47 小时前」：ASCII 约 0.6em、汉字约 1em，合计约 7.8em，再留一点余量。
- * 模板里写的是字面量类名 `min-w-[8em]`（Tailwind 只认源码里完整出现的类名），由单测保证它与这个常量一致。
+ * 状态条里收件箱图标的颜色（#375：承接原来那颗小圆点的语义，不再单独画圆点）：
+ * 一分钟内正常（绿）/ 十分钟内偏旧（琥珀）/ 更久（灰）/ 没装（偏红）/ 已静音或提醒已关（淡灰）。
  */
-export const INBOX_CHIP_TIMED_TEXT_MIN_EM = 8
+export function inboxIconClass(level: InboxChipView['level']): string {
+  switch (level) {
+    case 'active':
+      return 'text-emerald-500'
+    case 'recent':
+      return 'text-amber-500'
+    case 'none':
+      return 'text-destructive/80'
+    case 'idle':
+      return 'text-muted-foreground'
+    default:
+      return 'text-muted-foreground/50'
+  }
+}
+
+/** 紧凑时间最多占几个字符：`n` 最多两位 + 一个单位字母（99d、59m、23h、59s）。 */
+export const COMPACT_AGE_MAX_CHARS = 3
+
+/**
+ * 给「随时间变」的收件箱段时间预留的最小宽度（单位 ch：等宽字体里一个字符的宽度，状态条是 font-mono，所以 3ch 恰好装下最宽的 `99d`）。
+ * 模板里写的是字面量类名 `min-w-[3ch]`（Tailwind 只认源码里完整出现的类名），由单测保证它与这个常量一致。
+ */
+export const INBOX_SEGMENT_TIME_MIN_CH = COMPACT_AGE_MAX_CHARS
+
+/** 紧凑时间的天数封顶：再久也写 99d（两位数，宽度不再变）。 */
+export const COMPACT_AGE_MAX_DAYS = 99
+
+/**
+ * 距今多久的紧凑写法（#375，Q322 a）：`n` + 单位，`n` 最多两位（封顶 99），单位只有 s / m / h / d；**不补零**。
+ * <60 秒 → `Ns`（不足 1 秒写 `0s`）；<60 分 → `Nm`；<24 小时 → `Nh`；之后 `Nd`，最大 `99d`。
+ * 例：`0s` `3s` `42s` `59s` `1m` `5m` `59m` `1h` `3h` `23h` `1d` `2d` `99d`。向下取整（59.9 秒仍是 `59s`，60 秒才进位成 `1m`）。
+ * 空 / 无法解析的时间返回空串，由调用方决定写 `--` 还是不写；未来的时间（时钟略有偏差）当作刚刚，不会出现负数。
+ */
+export function compactAge(iso: string | null | undefined, nowMs: number = Date.now()): string {
+  if (!iso) return ''
+  const t = Date.parse(iso)
+  if (!Number.isFinite(t)) return ''
+  const sec = Math.max(0, Math.floor((nowMs - t) / 1000))
+  if (sec < 60) return `${sec}s`
+  const min = Math.floor(sec / 60)
+  if (min < 60) return `${min}m`
+  const hour = Math.floor(min / 60)
+  if (hour < 24) return `${hour}h`
+  return `${Math.min(COMPACT_AGE_MAX_DAYS, Math.floor(hour / 24))}d`
+}
+
+export interface InboxSegmentView {
+  /** 图标颜色与提示的依据，与 InboxChipView.level 同一套（active / recent / idle 为 hook 来问过；none 为从没来过；muted / off 为已关）。 */
+  level: InboxChipView['level']
+  /**
+   * 图标右边的短文字：hook 来问过 = 距今多久（紧凑写法）；hook 层开着却从没来过 = `--`（没装，或装了但还没被用过）；
+   * 提醒已关 / hook 已静音时不写时间（它们不是「活着」的信号），返回空串。
+   */
+  time: string
+  /** 排队中（还没被 Agent 读到）的条数：图标右上角的角标，> 0 才出现。 */
+  queued: number
+  /** 已读取、等待确认的条数：只在浮层里展示（#375：「待确认」不再占状态条），悬停提示里有。 */
+  delivered: number
+  /** 读屏与悬停用的完整说明：hook 状态 + 提醒方式 + 排队与待确认条数。 */
+  title: string
+  /** 读屏用的一句话：「收件箱 hook 3 分钟前 待提取 2」之类，短、不带换行。 */
+  label: string
+}
+
+/**
+ * 状态条里「收件箱段」（图标 + 紧凑时间 + 待提取角标）的摘要（#375）：并入原来独立的 hook 条。
+ * 级别、条数、悬停说明都沿用 `inboxChipView`（同一数据源）；配置还没取到时返回 null（整段不出现）。
+ */
+export function inboxSegmentView(args: Parameters<typeof inboxChipView>[0]): InboxSegmentView | null {
+  const base = inboxChipView(args)
+  if (!base) return null
+  const nowMs = args.nowMs ?? Date.now()
+  let time = ''
+  if (inboxChipTextIsTimed(base.level)) time = compactAge(args.hookSeenAt, nowMs) || '0s'
+  else if (base.level === 'none') time = '--'
+  const label = [`收件箱 ${base.text}`, base.queued > 0 ? `待提取 ${base.queued}` : ''].filter(Boolean).join(' ')
+  return { level: base.level, time, queued: base.queued, delivered: base.delivered, title: base.title, label }
+}

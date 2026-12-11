@@ -14,7 +14,7 @@ import EventStatus from '../feedback/EventStatus.vue'
 import type { ConfirmItem } from '../../api/confirms'
 import { useConfirmFocus } from '../../composables/useConfirmFocus'
 import { useConfirmStore } from '../../stores/confirms'
-import { KIND_LABEL, RISK_LABEL, RISK_SHORT, STATUS_LABEL, ageText, answerLead, answerText, answeredByMain, customAnswerOf, escalationText, recallOptions, recallTimes, riskTone } from '../../lib/confirms'
+import { KIND_LABEL, RISK_LABEL, RISK_SHORT, STATUS_LABEL, ageText, answerLead, answerText, answeredByMain, customAnswerOf, escalationText, recallDetail, recallOptions, recallTimes, riskTone } from '../../lib/confirms'
 import { confirmRefToken } from '../../lib/replyRef'
 import { EVENT_BOX } from '../../lib/eventRow'
 import { CARD_CHIP_BASE, CARD_TONE_CLASS, CARD_TYPES, cardTimeText } from '../../lib/messageCard'
@@ -39,7 +39,20 @@ const escalation = computed(() => escalationText(props.item))
 
 // 回看：默认收起，只留一行结局；展开状态属于这张卡自己（时间线重新渲染不会丢）
 const expanded = ref(false)
-const options = computed(() => recallOptions(props.item))
+// 展开后的正文与选项说明（#365 S4）：时间线上已处理的确认项是 slim 形态（只有标题与结局），展开时才按需取这一张的详情（store.details 缓存）。
+// detail 为 null = 还没有可用的详情（正在取、或取失败），这时展开体先显示「正在加载」或「重试」，选项先只列标签。
+const detail = computed(() => recallDetail(props.item, store.details[props.item.seq]))
+const detailError = computed(() => (detail.value ? '' : (store.detailErrors[props.item.seq] ?? '')))
+const view = computed(() => detail.value ?? props.item)
+const body = computed(() => view.value.body ?? '')
+const options = computed(() => recallOptions(view.value))
+watch(
+  [expanded, () => props.item.slim, () => props.item.updated_at],
+  () => {
+    if (expanded.value && !pending.value && !detail.value) void store.ensureDetail(props.item)
+  },
+  { immediate: true }
+)
 const times = computed(() => recallTimes(props.item))
 const note = computed(() => (props.item.status === 'answered' ? props.item.answer?.note?.trim() ?? '' : ''))
 // 用户在「其他（自定义）」里写的答复全文（#183）；折叠行只给摘要
@@ -172,13 +185,33 @@ watch(
 
         <ConfirmLinks :item="item" :workflow-id="store.workflowId" :testid="`confirm-tl-${item.ref}`" />
 
+        <!-- 瘦身形态（#365 S4）：正文与选项说明展开时才取；取到之前显示「正在加载」，失败了给「重试」 -->
+        <p
+          v-if="!detail && !detailError"
+          class="text-[11px] text-muted-foreground"
+          :data-testid="`confirm-tl-${item.ref}-detail-loading`"
+        >正在加载方案正文…</p>
+        <p
+          v-else-if="!detail"
+          class="flex flex-wrap items-center gap-x-2 text-[11px] text-destructive"
+          :data-testid="`confirm-tl-${item.ref}-detail-error`"
+        >
+          <span class="min-w-0 break-words">{{ detailError }}</span>
+          <button
+            type="button"
+            class="shrink-0 cursor-pointer underline underline-offset-2"
+            :data-testid="`confirm-tl-${item.ref}-detail-retry`"
+            @click="store.ensureDetail(item)"
+          >重试</button>
+        </p>
+
         <div
-          v-if="item.body"
+          v-if="body"
           class="rounded-xs border border-border/50 bg-background/60 px-2.5 py-2"
           :class="compact ? '' : 'max-h-72 overflow-y-auto'"
           :data-testid="`confirm-tl-${item.ref}-body`"
         >
-          <MarkdownRenderer :content="item.body" :workflow-id="store.workflowId" />
+          <MarkdownRenderer :content="body" :workflow-id="store.workflowId" />
         </div>
 
         <ul v-if="options.length" class="space-y-1" :data-testid="`confirm-tl-${item.ref}-options`">

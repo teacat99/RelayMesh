@@ -1,8 +1,11 @@
 package api
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -199,7 +202,7 @@ func TestListSessions_CarriesUnackedKeyNoticeCountPerWorkflow(t *testing.T) {
 	check("确认一条后", map[string]float64{"wf-kn-a": 1, "wf-kn-arch": 0, "wf-kn-plain": 0})
 }
 
-// 没有强调的会话在接口里与以前逐字一致：不带 notice_level / acked_at（它们是只增的可空字段，不进旧数据的 JSON）。
+// 没有强调的会话在接口里与以前逐字一致：不带 notice_level / acked_at / ack_told_at（它们是只增的可空字段，不进旧数据的 JSON）。
 func TestPlainSessionsDoNotCarryKeyNoticeFields(t *testing.T) {
 	e := newCfEnv(t)
 	ctx := context.Background()
@@ -216,8 +219,126 @@ func TestPlainSessionsDoNotCarryKeyNoticeFields(t *testing.T) {
 		if res.Code != http.StatusOK {
 			t.Fatalf("取会话应 200: %d %s", res.Code, res.Raw)
 		}
-		if strings.Contains(res.Raw, `"notice_level"`) || strings.Contains(res.Raw, `"acked_at"`) {
-			t.Fatalf("没有强调的会话不该带 notice_level / acked_at: %s", res.Raw)
+		if strings.Contains(res.Raw, `"notice_level"`) || strings.Contains(res.Raw, `"acked_at"`) || strings.Contains(res.Raw, `"ack_told_at"`) {
+			t.Fatalf("没有强调的会话不该带 notice_level / acked_at / ack_told_at: %s", res.Raw)
 		}
+	}
+}
+
+// agentTool 以凭据库令牌（智能体）经真实的 /mcp 入口调一次工具，返回所有文本块拼成的回执原文。
+func (e *cfEnv) agentTool(t *testing.T, tool string, args map[string]any) string {
+	t.Helper()
+	body, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+		"params": map[string]any{"name": tool, "arguments": args},
+	})
+	req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+e.cred)
+	req.Header.Set("Content-Type", "application/json")
+	req.RemoteAddr = "198.51.100.7:4040"
+	w := httptest.NewRecorder()
+	e.srv.Engine().ServeHTTP(w, req)
+	var rpc struct {
+		Result struct {
+			IsError bool `json:"isError"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+		Error *struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &rpc); err != nil {
+		t.Fatalf("MCP 响应不是 JSON-RPC: %v %s", err, w.Body.String())
+	}
+	if rpc.Error != nil {
+		t.Fatalf("%s 的 JSON-RPC 错误: %s", tool, rpc.Error.Message)
+	}
+	var parts []string
+	for _, c := range rpc.Result.Content {
+		parts = append(parts, c.Text)
+	}
+	return strings.Join(parts, "\n")
+}
+
+func ackLinesIn(text string) []string {
+	var out []string
+	for _, ln := range strings.Split(text, "\n") {
+		if strings.HasPrefix(ln, "ack: ") {
+			out = append(out, ln)
+		}
+	}
+	return out
+}
+
+// 静默确认回执的整条真实链路（#377）：网页确认 → 智能体的下一次工具调用里恰有一行 ack: → 库里记下 ack_told_at，
+// 并经真实 SSE 广播（session_updated 带 ack_told_at，网页据此从「已确认」换成「智能体已知晓」）→ 再调不再重复。
+func TestKeyNoticeAck_TellsTheAgentOnceAndBroadcastsTold(t *testing.T) {
+	e := newCfEnv(t)
+	const wf = "wf-ack-told"
+	k := e.keyNotice(t, wf, "要告知的")
+
+	now := time.Now()
+	e.srv.store.RecordHookSeen(wf, now)
+	on := true
+	if _, err := e.srv.store.UpdateWorkflowMode(context.Background(), wf, store.ModePatch{Enabled: &on}, now); err != nil {
+		t.Fatalf("开启异步失败: %v", err)
+	}
+	inbox := func() string {
+		return e.agentTool(t, "workflow_context", map[string]any{"action": "inbox", "workflow_id": wf})
+	}
+	events := watchSSE(t, e.srv)
+	events()
+
+	if lines := ackLinesIn(inbox()); len(lines) != 0 {
+		t.Fatalf("用户还没确认，回执里不该有 ack: 行: %v", lines)
+	}
+
+	res := e.call("POST", ackPath(k.ID), nil)
+	if res.Code != http.StatusOK || res.Body["changed"] != true {
+		t.Fatalf("网页确认应 200 且 changed=true: %d %s", res.Code, res.Raw)
+	}
+	webEvents := strings.Join(events(), "")
+	if !strings.Contains(webEvents, `"acked_at"`) || strings.Contains(webEvents, `"ack_told_at"`) {
+		t.Fatalf("网页确认时已确认但智能体还不知道：广播带 acked_at、不带 ack_told_at: %q", webEvents)
+	}
+	if sess, _ := res.Body["session"].(map[string]any); sess == nil || sess["ack_told_at"] != nil {
+		t.Fatalf("确认响应里的会话不该带 ack_told_at（智能体还没被告知）: %s", res.Raw)
+	}
+
+	// 智能体的下一次调用：恰有一行 ack:，点名这条重点消息，并声明不等于批准
+	got := inbox()
+	lines := ackLinesIn(got)
+	if len(lines) != 1 || !strings.Contains(lines[0], "「重点」") || !strings.Contains(lines[0], "不等于批准") {
+		t.Fatalf("确认后的下一次调用应恰有一行 ack:（点名、不等于批准）: %v\n%s", lines, got)
+	}
+	toldEvents := strings.Join(events(), "")
+	if !strings.Contains(toldEvents, "event: session_updated") || !strings.Contains(toldEvents, `"ack_told_at"`) || !strings.Contains(toldEvents, `"session_id":"`+k.ID+`"`) {
+		t.Fatalf("告知智能体后应广播 session_updated（带 ack_told_at 与 session_id）: %q", toldEvents)
+	}
+	read := e.call("GET", "/api/v1/sessions/"+k.ID, nil)
+	if read.Code != http.StatusOK || !strings.Contains(read.Raw, `"ack_told_at"`) || !strings.Contains(read.Raw, `"acked_at"`) {
+		t.Fatalf("取会话应同时带 acked_at 与 ack_told_at: %d %s", read.Code, read.Raw)
+	}
+
+	// 只一次：智能体再调、网页重复确认，都不再有 ack: 行，也不再广播
+	if lines := ackLinesIn(inbox()); len(lines) != 0 {
+		t.Fatalf("同一次确认只告诉一次，再调不该重复: %v", lines)
+	}
+	if again := e.call("POST", ackPath(k.ID), nil); again.Code != http.StatusOK || again.Body["changed"] != false {
+		t.Fatalf("重复确认应 200 且 changed=false: %d %s", again.Code, again.Raw)
+	}
+	if lines := ackLinesIn(inbox()); len(lines) != 0 {
+		t.Fatalf("重复确认不会让智能体再被告知一次: %v", lines)
+	}
+	if extra := strings.Join(events(), ""); strings.Contains(extra, "event: session_updated") {
+		t.Fatalf("没有新的确认就不该再有 session_updated: %q", extra)
+	}
+
+	// 静默：智能体从头到尾没有多出任何收件箱消息
+	sum, err := e.srv.store.InboxSummary(context.Background(), wf, time.Now().Add(-time.Hour))
+	if err != nil || sum.Unread != 0 {
+		t.Fatalf("静默回执不应在收件箱里留下任何东西: %+v %v", sum, err)
 	}
 }

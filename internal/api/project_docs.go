@@ -111,7 +111,10 @@ func (h *APIHandler) ListProjectDocs(c *gin.Context) {
 		log.Printf("[project_docs] 工作流文档统计查询失败")
 		stats = []store.DocWorkflowStat{}
 	}
-	c.JSON(http.StatusOK, gin.H{"items": items, "workflows": stats, "body_omitted": !withBody})
+	// 弱 ETag（#353 B）：切换工作流时每次都取一遍文档目录，内容绝大多数时候没变
+	if err := respondJSONETag(c, gin.H{"items": items, "workflows": stats, "body_omitted": !withBody}); err != nil {
+		respondDocError(c, err)
+	}
 }
 
 // queryTruthy 把 ?flag=1 / true / yes 视为开（大小写不敏感），其余（含缺省）为关。

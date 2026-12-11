@@ -48,6 +48,9 @@ describe('预览视图阶段 C1：列表的接线', () => {
     assert.ok(!/:status=/.test(attrs), '追加卡不再从列表接收 status')
     assert.ok(!/statusOf|inboxStatus|inboxNow|inboxClock/.test(list), '列表里不再有页级的 10 秒追加时钟 / 状态函数')
     assert.match(attrs, /@revoke="emit\('revoke-queued', block\.entry\.q\.id\)"/)
+    // Q257 c：已过期、始终没被读到的追加可以「重新排队」，转成 requeue-queued
+    assert.match(attrs, /@requeue="emit\('requeue-queued', block\.entry\.q\.id\)"/)
+    assert.match(list, /\(e: 'requeue-queued', queuedId: number\): void/)
     assert.ok(tpl.indexOf('<PreviewInboxCard') < tpl.indexOf('<CapsuleMarker'), '追加卡在恢复胶囊之前的分支里')
   })
 
@@ -75,9 +78,11 @@ describe('预览视图阶段 C1：列表的接线', () => {
     }
   })
 
-  it('图片地址函数来自 lib/sessionImages（下载队列的入队仍在列表里）', () => {
-    assert.match(list, /import \{ getImageUrl \} from '\.\.\/\.\.\/\.\.\/lib\/sessionImages'/)
-    assert.match(list, /imageLoader\.enqueue\(url\)/)
+  it('图片下载的入队不在列表里：不再为整个工作流看不见的旧轮次排队（#353 D），由附件缩略图挂上时登记', () => {
+    const code = withoutComments(list)
+    for (const gone of ['imageLoader', 'useImageLoader', 'getImageUrl', 'sessionImages']) {
+      assert.ok(!code.includes(gone), `列表里不该再有 ${gone}（入队已移到 PreviewAttachments）`)
+    }
   })
 })
 
@@ -221,11 +226,20 @@ describe('预览视图阶段 C1：您的追加卡', () => {
   })
 
   it('撤回只在还能撤回时出现（已排队 / 已读取未确认），放在脚注里，发 revoke 事件', () => {
-    assert.match(tpl, /<template v-if="status\.canRetract" #footer>/)
-    assert.match(tpl, /:data-testid="`inbox-retract-\$\{q\.id\}`"/)
+    assert.match(tpl, /<template v-if="status\.canRetract \|\| status\.canRequeue" #footer>/)
+    assert.match(tpl, /v-if="status\.canRetract"[\s\S]*?:data-testid="`inbox-retract-\$\{q\.id\}`"/)
     assert.match(tpl, /:title="status\.retractTitle"/)
     assert.match(tpl, /<span>\{\{ status\.retractLabel \}\}<\/span>/)
-    assert.match(src, /defineEmits<\{ \(e: 'revoke'\): void \}>\(\)/)
+    assert.match(src, /defineEmits<\{ \(e: 'revoke'\): void; \(e: 'requeue'\): void \}>\(\)/)
+  })
+
+  it('Q257 c：快过期提示（黄字、不到 24 小时、没被读到）与「重新排队」按钮（已过期且始终没被读到），都由状态对象决定', () => {
+    const hint = tpl.match(/<p\s+v-if="status\.expireHint"\s+class="([^"]*)"\s+:data-testid="`inbox-expire-hint-\$\{q\.id\}`"/)
+    assert.ok(hint, '找不到快过期提示')
+    assert.match(hint[1], /text-amber-600/)
+    assert.match(tpl, /<span>\{\{ status\.expireHint \}\}<\/span>/)
+    assert.match(tpl, /v-if="status\.canRequeue"[\s\S]*?:title="status\.requeueTitle"[\s\S]*?:data-testid="`inbox-requeue-\$\{q\.id\}`"[\s\S]*?@click="emit\('requeue'\)"/)
+    assert.match(tpl, /<span>\{\{ status\.requeueLabel \}\}<\/span>/)
   })
 
   it('徽标上的字取预览状态词汇表（待读取 / 已读 / 已过期，阶段 D2）；悬停仍是全称', () => {
@@ -291,6 +305,19 @@ describe('预览视图阶段 C1：附件缩略图（PreviewAttachments）', () =
     assert.equal((src.match(/data-testid="attachment-thumb"/g) ?? []).length, 1)
     assert.match(src, /from '\.\.\/\.\.\/\.\.\/lib\/sessionImages'/)
     for (const fn of ['getImageKey', 'getImageStyle', 'getImageUrl', 'isImageLoaded', 'markImageLoaded']) assert.ok(src.includes(fn), `缺少 ${fn}`)
+  })
+
+  it('挂上才下载：缩略图挂上时登记、卸载与列表变化时注销；内联 base64 不走队列；重复的图只算一份关心（#353 D）', () => {
+    assert.match(src, /imageLoader\.want\(url\)/)
+    assert.match(src, /imageLoader\.unwant\(url\)/)
+    assert.match(src, /!url\.startsWith\('data:'\)/)
+    assert.match(src, /\[\.\.\.new Set\(urls\)\]/)
+    // 立即登记（首次渲染就入队）+ 卸载时把当前这一份全部注销
+    assert.match(src, /\{ immediate: true \}/)
+    assert.match(src, /onBeforeUnmount\(\(\) => \{\s*for \(const url of wantedUrls\.value\) imageLoader\.unwant\(url\)/)
+    // 列表变化按差量：新增的登记、不见的注销
+    assert.match(src, /for \(const url of now\) if \(!before\?\.includes\(url\)\) imageLoader\.want\(url\)/)
+    assert.match(src, /for \(const url of before \?\? \[\]\) if \(!now\.includes\(url\)\) imageLoader\.unwant\(url\)/)
   })
 
   it('点击放大：先让这张图优先下载，再打开预览（没有文件名用 fallbackName-序号）', () => {

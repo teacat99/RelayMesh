@@ -24,8 +24,17 @@ import (
 
 const (
 	masterKeyFileName = "master.key"
-	vaultPurpose      = "embedding-api-key"
 	masterKeyHexLen   = 64
+)
+
+// 密封用途：同一把主密钥按用途派生互不相通的子密钥（HKDF 的 info），用途名也写进每份密文的 AAD——
+// 一种用途的密文，拿另一种用途去解永远失败，不会因为有人把库里的密文挪了位置就被解开。
+// 新增用途要在这里登记（SealFor / OpenFor 只认登记过的），并配一条与其他用途的隔离测试。
+const (
+	// PurposeEmbeddingKey 是语义检索所用嵌入服务的 API Key（Seal / Open 用的就是它，密文格式一个字节没变）。
+	PurposeEmbeddingKey = "embedding-api-key"
+	// PurposeSDKKey 是 Hub 保管的 Cursor API Key（#384 二期：由一次性票据兑换后交给主机上的垫片，只放内存）。
+	PurposeSDKKey = "sdk-cursor-api-key"
 )
 
 var (
@@ -55,30 +64,58 @@ func NewVault(dir string) *Vault {
 // Available 报告是否有可用的数据目录。
 func (v *Vault) Available() bool { return v != nil && v.path != "" }
 
-func aadFor(boundHost string) string { return vaultPurpose + "|" + boundHost }
+// ErrUnknownPurpose 表示 SealFor / OpenFor 收到了没有登记的用途（见上面的 Purpose 常量）：这是代码错误，不是用户输入问题。
+var ErrUnknownPurpose = errors.New("未知的密封用途")
 
-// Seal 把密钥密封，绑定到 boundHost。主密钥文件不存在时在这里创建（0600，O_EXCL）。
+// registeredPurposes 是 SealFor / OpenFor 认可的用途；传进来的用途名不在这里，一律拒绝，
+// 免得拼写错误或外部输入悄悄派生出一把无人审视过的子密钥。
+var registeredPurposes = map[string]bool{
+	PurposeEmbeddingKey: true,
+	PurposeSDKKey:       true,
+}
+
+// aadFor 是密文的附加认证数据：用途名 + 绑定对象。嵌入 Key 的用途名与最初的写法一致，旧密文照常能解。
+func aadFor(purpose, bound string) string { return purpose + "|" + bound }
+
+// Seal 把嵌入服务的 API Key 密封，绑定到 boundHost（SealFor 的嵌入用途特例，行为与密文格式都没变）。
 func (v *Vault) Seal(plain, boundHost string) (string, error) {
+	return v.SealFor(PurposeEmbeddingKey, plain, boundHost)
+}
+
+// Open 解开 Seal 的输出（OpenFor 的嵌入用途特例）。
+func (v *Vault) Open(sealed, boundHost string) (string, error) {
+	return v.OpenFor(PurposeEmbeddingKey, sealed, boundHost)
+}
+
+// SealFor 把密钥按用途密封，绑定到 bound。主密钥文件不存在时在这里创建（0600，O_EXCL）。
+// 用途必须是登记过的（ErrUnknownPurpose）；不同用途互相解不开。
+func (v *Vault) SealFor(purpose, plain, bound string) (string, error) {
+	if !registeredPurposes[purpose] {
+		return "", ErrUnknownPurpose
+	}
 	if !v.Available() {
 		return "", ErrVaultUnavailable
 	}
-	if plain == "" || boundHost == "" {
-		return "", errors.New("密封需要非空的密钥与主机")
+	if plain == "" || bound == "" {
+		return "", errors.New("密封需要非空的密钥与绑定对象")
 	}
 	master, err := v.masterKey(true)
 	if err != nil {
 		return "", err
 	}
-	sealer, err := secure.NewSealer(master, vaultPurpose)
+	sealer, err := secure.NewSealer(master, purpose)
 	if err != nil {
 		return "", err
 	}
-	return sealer.Seal([]byte(plain), aadFor(boundHost))
+	return sealer.Seal([]byte(plain), aadFor(purpose, bound))
 }
 
-// Open 解开 Seal 的输出。主密钥文件不存在返回 ErrNoMasterKey（不会创建）；密文被篡改、主密钥不对、
-// 主机不一致都返回 secure.ErrSealOpen（故意不区分原因）。
-func (v *Vault) Open(sealed, boundHost string) (string, error) {
+// OpenFor 解开 SealFor 的输出。主密钥文件不存在返回 ErrNoMasterKey（不会创建）；密文被篡改、主密钥不对、
+// 用途不一致、绑定对象不一致都返回 secure.ErrSealOpen（故意不区分原因）。
+func (v *Vault) OpenFor(purpose, sealed, bound string) (string, error) {
+	if !registeredPurposes[purpose] {
+		return "", ErrUnknownPurpose
+	}
 	if !v.Available() {
 		return "", ErrVaultUnavailable
 	}
@@ -86,11 +123,11 @@ func (v *Vault) Open(sealed, boundHost string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	sealer, err := secure.NewSealer(master, vaultPurpose)
+	sealer, err := secure.NewSealer(master, purpose)
 	if err != nil {
 		return "", err
 	}
-	plain, err := sealer.Open(sealed, aadFor(boundHost))
+	plain, err := sealer.Open(sealed, aadFor(purpose, bound))
 	if err != nil {
 		return "", err
 	}

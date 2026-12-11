@@ -364,6 +364,48 @@ func TestCancelEscalatesToKill(t *testing.T) {
 	}
 }
 
+// 回归：取消脚本的宽限期按墙钟计（约 3~4 秒），而不是「30 圈 × 每圈多久都行」。
+// 进程很多的主机上（生产跳板机、共用的开发机），每圈枚举进程就要几百毫秒，旧写法会把约 3 秒的宽限拖成 20 秒上下。
+// 这里用一个每次调用都先睡 0.8 秒的 ps 垫片稳定地复现「枚举很慢」：旧写法 30 圈 × 0.9 秒 ≈ 27 秒以上，新写法 8 秒上下。
+func TestCancelGraceIsBoundedByWallClock(t *testing.T) {
+	if _, err := exec.LookPath("setsid"); err != nil {
+		t.Skip("需要 setsid")
+	}
+	realPS, err := exec.LookPath("ps")
+	if err != nil {
+		t.Skip("需要 ps")
+	}
+	shimDir := t.TempDir()
+	shim := "#!/bin/sh\nsleep 0.8\nexec " + realPS + " \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(shimDir, "ps"), []byte(shim), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	e := newJobEnv(t)
+	id := newRunID(t)
+	n := uniqSleep(3)
+	e.launch(LaunchSpec{RunID: id, Command: fmt.Sprintf("trap '' TERM; while true; do sleep %d; done", n), Shell: "sh", TimeoutSec: 600})
+	time.Sleep(400 * time.Millisecond)
+	start := time.Now()
+	r := e.cancel(id)
+	elapsed := time.Since(start)
+	if !r.Killed {
+		t.Fatalf("忽略 TERM 的命令应被 KILL: %+v", r)
+	}
+	t.Logf("取消耗时 %v（ps 垫片每次 +0.8 秒）", elapsed)
+	if elapsed > 15*time.Second {
+		t.Fatalf("枚举进程很慢时，宽限期仍应按墙钟约 3~4 秒计（再加最后几次枚举与 KILL，8 秒上下），实际 %v", elapsed)
+	}
+	if elapsed < 2500*time.Millisecond {
+		t.Fatalf("宽限期不应被缩得比约 3 秒还短（给优雅退出留的时间）: %v", elapsed)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if left := e.countProcs(fmt.Sprint(n)); left != 0 {
+		t.Fatalf("KILL 之后仍有 %d 个残留进程", left)
+	}
+}
+
 func TestCancelAfterFinishAndUnknown(t *testing.T) {
 	e := newJobEnv(t)
 	id := newRunID(t)

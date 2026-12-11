@@ -63,7 +63,7 @@ export function uninstallOutcomeNotice(outcome: UninstallOutcome | undefined, os
       return {
         level: 'success',
         title: '已删除，并通知设备卸载 Agent',
-        description: '卸载在设备上异步完成，几秒内 Agent 会停止；终端录像与命令输出仍保留在设备的数据目录里。',
+        description: '卸载在设备上异步完成，几秒内 Agent 会停止，并连同它保存的终端录像与命令输出一起清掉、无法恢复（版本较旧的 Agent 只移除服务与身份，这些内容仍留在设备的数据目录里）。',
       }
     case 'offline':
       return { level: 'warning', title: '已删除，但设备离线，没能卸载设备端', description: manual }

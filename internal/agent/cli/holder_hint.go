@@ -34,18 +34,25 @@ type invocation struct {
 	sudoUser string
 	// defaultSocket 是以「当前这个身份」执行 holder 子命令、不带任何选项时会去连的套接字。
 	defaultSocket string
+	// userDataDir 是 Windows 用户级安装的数据目录（%LocalAppData%\RelayMesh\Agent），与当前是否提权无关；其他系统为空。
+	// 管理员窗口的 defaultSocket 指向系统级的 %ProgramData%，用户级（尤其是「最高权限」）安装的守护进程却在这里（#367）。
+	userDataDir string
 	// onPath 报告命令名 name 在当前 PATH 里是否就解析到已安装的程序 installed。
 	onPath func(name, installed string) bool
 }
 
 func realInvocation() invocation {
-	return invocation{
+	iv := invocation{
 		goos:          runtime.GOOS,
 		elevated:      agent.IsElevated(),
 		sudoUser:      os.Getenv("SUDO_USER"),
 		defaultSocket: holder.SocketPath(agent.DefaultDataDir()),
 		onPath:        lookPathSame,
 	}
+	if runtime.GOOS == "windows" {
+		iv.userDataDir = agent.WindowsUserDataDir()
+	}
+	return iv
 }
 
 // invocation 用 sysOps 里（可注入的）系统类别与权限状态，其余取真实环境。
@@ -58,11 +65,19 @@ func (s sysOps) invocation() invocation {
 	return iv
 }
 
-// invocation 同理，Windows 版取 winOps 里的权限状态。
+// invocation 同理，Windows 版取 winOps 里的权限状态与目录：
+// 默认套接字按「这个身份默认会去的数据目录」推（管理员 → %ProgramData%，普通用户 → %LocalAppData%），
+// 而不是照搬宿主进程自己的默认值——两者在真机上一致，在测试用的假环境里不一致，提示里的 --holder-socket 判断全靠它。
 func (w winOps) invocation() invocation {
 	iv := realInvocation()
 	iv.goos = "windows"
 	iv.elevated = w.elevated
+	if sc, err := w.scopeOf(!w.elevated); err == nil {
+		iv.defaultSocket = holder.SocketPath(sc.dataDir)
+	}
+	if sc, err := w.scopeOf(true); err == nil {
+		iv.userDataDir = sc.dataDir
+	}
 	return iv
 }
 
@@ -207,12 +222,38 @@ func systemHolderHint(env Env, iv invocation, socket string, exists func(string)
 		cmdLine("sudo "+iv.holderCommand(env, "", "", "restart")), cmdLine("sudo "+iv.holderCommand(env, "", "", "status")))
 }
 
+// userHolderHint 是 systemHolderHint 的镜像，补另一种「明明在跑却报没有运行」的原因（#367）：
+// Windows 上守护进程是用户级安装的（install --user；「最高权限」安装要停 / 重启它还必须在管理员窗口里做），
+// 而管理员窗口不带选项时，默认去找的是 %ProgramData% 下系统级的套接字，它的套接字在当前用户的 %LocalAppData% 里。
+// 此前升级 / 安装结束时印出的 holder restart 提示不带 --holder-socket，在管理员窗口里照抄就会撞上这个（现在提示本身会带上，这里兜底手敲的情形）。
+// 不是这种情形（不在 Windows、不是管理员、使用者明确指了别的套接字、没有用户级的数据目录、本来连的就是它）返回空串。
+// 说得有条件（「如果守护进程是用户级安装的」）：数据目录存在只说明装过，不能证明守护进程在那里。
+func userHolderHint(iv invocation, socket string, exists func(string) bool) string {
+	if iv.goos != "windows" || !iv.elevated || iv.userDataDir == "" || socket != iv.defaultSocket {
+		return ""
+	}
+	if !exists(iv.userDataDir) {
+		return ""
+	}
+	userSocket := holder.SocketPath(iv.userDataDir)
+	if userSocket == socket {
+		return ""
+	}
+	return fmt.Sprintf("当前是管理员窗口，不带选项时去找的是系统级的套接字；但这台机器上有当前用户的用户级数据目录 %s。"+
+		"如果会话守护进程是用户级安装的（install --user，含 --highest 最高权限），它的套接字在 %s："+
+		"请在刚才那条命令的末尾加上下面这段选项，再执行一次（只想查看时，把 restart 换成 status）：%s",
+		iv.userDataDir, userSocket, cmdLine("--holder-socket "+psQuote(userSocket)))
+}
+
 var errNoHolderTask = errors.New("没有找到会话守护进程的计划任务")
 
 // kickWindowsHolderTask 在守护进程退出之后立刻启动它的计划任务。
 // 计划任务本来也会拉起它（看门狗触发器每 5 分钟一次），但要等；这里不等，让 holder restart 在 Windows 上也是「立刻换上」。
 // 管理员先看系统级任务再看用户级；普通用户只看用户级（它连得上的也只有用户级守护进程）。返回被启动的任务名。
-func kickWindowsHolderTask(w winOps) (string, error) {
+//
+// refresh 为真时，启动之前先把守护进程的程序文件换成已安装的 Agent 程序（#364，见 wintask_holder_refresh.go）：
+// 计划任务启动的就是那份文件，不换的话「重启」只会把旧代码复活。
+func kickWindowsHolderTask(env Env, w winOps, refresh bool) (holderKick, error) {
 	scopes := []bool{true}
 	if w.elevated {
 		scopes = []bool{false, true}
@@ -225,10 +266,14 @@ func kickWindowsHolderTask(w winOps) (string, error) {
 		if _, err := w.run("schtasks", "/Query", "/TN", sc.holderTaskName); err != nil {
 			continue
 		}
-		if out, err := w.run("schtasks", "/Run", "/TN", sc.holderTaskName); err != nil {
-			return sc.holderTaskName, fmt.Errorf("启动计划任务 %s 失败: %v %s", sc.holderTaskName, err, strings.TrimSpace(out))
+		k := holderKick{Task: sc.holderTaskName}
+		if refresh {
+			k.Refresh = refreshWindowsHolderImage(env, w, sc)
 		}
-		return sc.holderTaskName, nil
+		if out, err := w.run("schtasks", "/Run", "/TN", sc.holderTaskName); err != nil {
+			return k, fmt.Errorf("启动计划任务 %s 失败: %v %s", sc.holderTaskName, err, strings.TrimSpace(out))
+		}
+		return k, nil
 	}
-	return "", errNoHolderTask
+	return holderKick{}, errNoHolderTask
 }

@@ -218,3 +218,246 @@ func TestWorkflowSessionsConditionalGet(t *testing.T) {
 		t.Fatalf("未登录应 401: %d", anon.Code)
 	}
 }
+
+// GET /work-items（#353 B）：任务清单带弱 ETag 与 no-cache，If-None-Match 命中回 304（无正文、gzip 下也不带 Content-Encoding）；
+// 任务变化或换了查询条件就回 200；正文形状与改造前一致（items / counts / workflows / board_key / links）。
+func TestWorkItemsConditionalGet(t *testing.T) {
+	srv, _ := newConvergenceServer(t, nil)
+	jwt := wiredLogin(t, srv)
+	auth := []string{"Authorization", "Bearer " + jwt}
+	const wf = "wf-etag-items"
+	path := "/api/v1/work-items?workflow_id=" + wf + "&with_links=1"
+	create := func(title string) {
+		t.Helper()
+		if res := wiredCall(srv, "POST", "/api/v1/work-items", map[string]any{"workflow_id": wf, "title": title}, auth...); res.Code != http.StatusCreated {
+			t.Fatalf("创建应 201: %d %s", res.Code, res.Raw)
+		}
+	}
+	create("第一件")
+
+	first := rawGet(srv, path, auth...)
+	if first.Code != http.StatusOK {
+		t.Fatalf("首次应 200: %d %s", first.Code, first.Body.String())
+	}
+	etag := first.Header().Get("ETag")
+	if !strings.HasPrefix(etag, `W/"`) {
+		t.Fatalf("应带弱 ETag: %q", etag)
+	}
+	if cc := first.Header().Get("Cache-Control"); cc != "private, no-cache" {
+		t.Fatalf("Cache-Control 应为 private, no-cache: %q", cc)
+	}
+	if ct := first.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		t.Fatalf("Content-Type 应为 JSON: %q", ct)
+	}
+	var parsed map[string]json.RawMessage
+	if err := json.Unmarshal(first.Body.Bytes(), &parsed); err != nil {
+		t.Fatalf("正文应是 JSON 对象: %v %s", err, first.Body.String())
+	}
+	for _, key := range []string{"items", "counts", "workflows", "board_key", "links"} {
+		if _, ok := parsed[key]; !ok {
+			t.Fatalf("正文缺少 %q（形状应与改造前一致）: %s", key, first.Body.String())
+		}
+	}
+	var items []map[string]any
+	if err := json.Unmarshal(parsed["items"], &items); err != nil || len(items) != 1 || items[0]["title"] != "第一件" {
+		t.Fatalf("items 应是这一件任务: %v %s", err, parsed["items"])
+	}
+
+	// 同样内容再取一次：ETag 不变（内容哈希，不依赖请求时间）
+	if again := rawGet(srv, path, auth...); again.Header().Get("ETag") != etag {
+		t.Fatalf("内容没变时 ETag 必须不变: %q → %q", etag, again.Header().Get("ETag"))
+	}
+
+	// 条件请求命中：304，无正文，仍带 ETag 与 no-cache
+	hit := rawGet(srv, path, append([]string{"If-None-Match", etag}, auth...)...)
+	if hit.Code != http.StatusNotModified || hit.Body.Len() != 0 {
+		t.Fatalf("命中应 304 且无正文: %d len=%d", hit.Code, hit.Body.Len())
+	}
+	if hit.Header().Get("ETag") != etag || hit.Header().Get("Cache-Control") != "private, no-cache" {
+		t.Fatalf("304 也要带回 ETag 与 Cache-Control: %q %q", hit.Header().Get("ETag"), hit.Header().Get("Cache-Control"))
+	}
+
+	// 走 gzip：200 压缩且 ETag 一致，304 不带 Content-Encoding
+	gz200 := rawGet(srv, path, append([]string{"Accept-Encoding", "gzip"}, auth...)...)
+	if gz200.Code != http.StatusOK || gz200.Header().Get("ETag") != etag {
+		t.Fatalf("gzip 200: code=%d etag=%q（压缩与否 ETag 必须一致）", gz200.Code, gz200.Header().Get("ETag"))
+	}
+	gz304 := rawGet(srv, path, append([]string{"Accept-Encoding", "gzip", "If-None-Match", etag}, auth...)...)
+	if gz304.Code != http.StatusNotModified || gz304.Header().Get("Content-Encoding") != "" || gz304.Body.Len() != 0 {
+		t.Fatalf("gzip 下 304 不能带 Content-Encoding 与正文: code=%d enc=%q len=%d", gz304.Code, gz304.Header().Get("Content-Encoding"), gz304.Body.Len())
+	}
+
+	// 别人的 ETag 不命中；换了查询条件（不带 with_links，正文少了 links）是另一份内容，旧 ETag 不能命中它
+	if miss := rawGet(srv, path, append([]string{"If-None-Match", `W/"nope"`}, auth...)...); miss.Code != http.StatusOK {
+		t.Fatalf("不同 ETag 应 200: %d", miss.Code)
+	}
+	other := rawGet(srv, "/api/v1/work-items?workflow_id="+wf, append([]string{"If-None-Match", etag}, auth...)...)
+	if other.Code != http.StatusOK || other.Header().Get("ETag") == etag {
+		t.Fatalf("另一种查询的响应不能被这份的 ETag 命中: code=%d etag=%q", other.Code, other.Header().Get("ETag"))
+	}
+
+	// 任务变化：新 ETag，旧 ETag 不再命中
+	create("第二件")
+	changed := rawGet(srv, path, append([]string{"If-None-Match", etag}, auth...)...)
+	if changed.Code != http.StatusOK || changed.Header().Get("ETag") == etag {
+		t.Fatalf("内容变化后应 200 且 ETag 变化: %d %q", changed.Code, changed.Header().Get("ETag"))
+	}
+	if !strings.Contains(changed.Body.String(), "第二件") {
+		t.Fatalf("变化后的正文应带上新任务: %s", changed.Body.String())
+	}
+
+	// 鉴权不受影响：没有凭据照旧 401（不能因为带了 If-None-Match 就绕过）
+	if anon := rawGet(srv, path, "If-None-Match", etag); anon.Code != http.StatusUnauthorized {
+		t.Fatalf("未登录应 401: %d", anon.Code)
+	}
+}
+
+// 切换工作流时每次都要取一遍的那几份（#353 B）：分支动态、检查点、确认项、待答复、进展流、文档目录都带弱 ETag——
+// 200 带 ETag 与 no-cache，同样内容 ETag 不变，If-None-Match 命中回 304 且无正文（gzip 下也不带 Content-Encoding），别人的 ETag 不命中，没登录照旧 401。
+func TestSwitchFetchEndpointsConditional(t *testing.T) {
+	srv := newWiredServer(t, nil)
+	tok := wiredLogin(t, srv)
+	auth := []string{"Authorization", "Bearer " + tok}
+	const wf = "wf-switch-fetch"
+	for _, path := range []string{
+		"/api/v1/workflows/" + wf + "/branch-feed",
+		"/api/v1/workflows/" + wf + "/checkpoints",
+		"/api/v1/workflows/" + wf + "/confirms",
+		"/api/v1/workflows/" + wf + "/confirms/board",
+		"/api/v1/workflows/" + wf + "/work-updates?limit=60",
+		"/api/v1/workflows/" + wf + "/docs",
+	} {
+		first := rawGet(srv, path, auth...)
+		if first.Code != http.StatusOK {
+			t.Fatalf("%s 首次应 200: %d %s", path, first.Code, first.Body.String())
+		}
+		etag := first.Header().Get("ETag")
+		if !strings.HasPrefix(etag, `W/"`) {
+			t.Fatalf("%s 应带弱 ETag: %q", path, etag)
+		}
+		if cc := first.Header().Get("Cache-Control"); cc != "private, no-cache" {
+			t.Fatalf("%s 的 Cache-Control 应为 private, no-cache: %q", path, cc)
+		}
+		if !json.Valid(first.Body.Bytes()) {
+			t.Fatalf("%s 的正文应是 JSON: %s", path, first.Body.String())
+		}
+		if again := rawGet(srv, path, auth...); again.Header().Get("ETag") != etag {
+			t.Fatalf("%s 内容没变时 ETag 必须不变: %q → %q", path, etag, again.Header().Get("ETag"))
+		}
+		hit := rawGet(srv, path, append([]string{"If-None-Match", etag}, auth...)...)
+		if hit.Code != http.StatusNotModified || hit.Body.Len() != 0 || hit.Header().Get("ETag") != etag {
+			t.Fatalf("%s 命中应 304、无正文且带回 ETag: %d len=%d etag=%q", path, hit.Code, hit.Body.Len(), hit.Header().Get("ETag"))
+		}
+		gz304 := rawGet(srv, path, append([]string{"Accept-Encoding", "gzip", "If-None-Match", etag}, auth...)...)
+		if gz304.Code != http.StatusNotModified || gz304.Header().Get("Content-Encoding") != "" || gz304.Body.Len() != 0 {
+			t.Fatalf("%s gzip 下 304 不能带 Content-Encoding 与正文: code=%d enc=%q", path, gz304.Code, gz304.Header().Get("Content-Encoding"))
+		}
+		if miss := rawGet(srv, path, append([]string{"If-None-Match", `W/"nope"`}, auth...)...); miss.Code != http.StatusOK {
+			t.Fatalf("%s 不同 ETag 应 200: %d", path, miss.Code)
+		}
+		if anon := rawGet(srv, path, "If-None-Match", etag); anon.Code != http.StatusUnauthorized {
+			t.Fatalf("%s 未登录应 401（不能因为带了 If-None-Match 就绕过）: %d", path, anon.Code)
+		}
+	}
+
+	// Agent 会话列表的正文带「现在」时间（页面用它校准相对时间），每次内容都不同——加 ETag 只会永远不命中，
+	// 命中时还会让页面拿着旧的「现在」去算「N 分钟前」。所以它不带 ETag；切换时的重复请求在页面一侧去掉。
+	as := rawGet(srv, "/api/v1/agent-sessions?workflow_id="+wf+"&limit=50", auth...)
+	if as.Code != http.StatusOK || as.Header().Get("ETag") != "" {
+		t.Fatalf("agent-sessions 不应带 ETag: code=%d etag=%q", as.Code, as.Header().Get("ETag"))
+	}
+}
+
+// weakETagIgnoringNumber（#353 B / D-519）：只略过指定键的数值，其余一字不差地计入；没出现这个键时与 weakETag 完全相同。
+func TestWeakETagIgnoringNumber(t *testing.T) {
+	const key = "due_in_sec"
+	same := []struct{ name, a, b string }{
+		{"数值不同（正负、位数都不同）", `{"items":[{"id":1,"due_in_sec":259200,"due_state":""},{"id":2,"due_in_sec":-5}]}`, `{"items":[{"id":1,"due_in_sec":259199,"due_state":""},{"id":2,"due_in_sec":120}]}`},
+		{"键在对象末尾", `{"a":1,"due_in_sec":10}`, `{"a":1,"due_in_sec":9}`},
+		{"键在对象开头", `{"due_in_sec":10,"a":1}`, `{"due_in_sec":99999,"a":1}`},
+		{"嵌套里也略过", `{"x":{"y":[{"due_in_sec":3}]}}`, `{"x":{"y":[{"due_in_sec":4}]}}`},
+	}
+	for _, tc := range same {
+		if a, b := weakETagIgnoringNumber([]byte(tc.a), key), weakETagIgnoringNumber([]byte(tc.b), key); a != b {
+			t.Errorf("%s：只有 %s 的数值不同，ETag 应相同: %s ≠ %s", tc.name, key, a, b)
+		}
+	}
+	diff := []struct{ name, a, b string }{
+		{"别的字段变了", `{"id":1,"due_in_sec":10}`, `{"id":2,"due_in_sec":10}`},
+		{"状态翻转：due_state 是另一个键，照常计入", `{"due_state":"","due_in_sec":86401}`, `{"due_state":"soon","due_in_sec":86399}`},
+		{"键出现与否", `{"id":1}`, `{"id":1,"due_in_sec":10}`},
+		{"键后面不是数字时一个字节也不略过", `{"due_in_sec":null}`, `{"due_in_sec":5}`},
+		{"字符串值里写着键名的文字不被误判（引号带反斜杠）", `{"note":"x\"due_in_sec\":1"}`, `{"note":"x\"due_in_sec\":2"}`},
+		{"类似的键名不被略过", `{"due_in_sec2":1}`, `{"due_in_sec2":2}`},
+	}
+	for _, tc := range diff {
+		if a, b := weakETagIgnoringNumber([]byte(tc.a), key), weakETagIgnoringNumber([]byte(tc.b), key); a == b {
+			t.Errorf("%s：内容真的不同，ETag 不能相同: %s", tc.name, a)
+		}
+	}
+	for _, body := range []string{`{"id":1}`, ``, `[]`, `{"due_in_sec2":7}`} {
+		if got, want := weakETagIgnoringNumber([]byte(body), key), weakETag([]byte(body)); got != want {
+			t.Errorf("正文里没有 %q 这个键时应与 weakETag 完全相同: %q → %s ≠ %s", key, body, got, want)
+		}
+	}
+	if e := weakETagIgnoringNumber([]byte(`{"due_in_sec":5}`), key); !strings.HasPrefix(e, `W/"`) || !strings.HasSuffix(e, `"`) {
+		t.Errorf("应是弱校验符: %s", e)
+	}
+}
+
+// GET /work-items 的 ETag 不被 due_in_sec（距截止的秒数，读取时现算、每秒都变）拖累：带截止时间的任务在清单里每过一秒数值就不同，
+// 内容哈希若算进去，生产上就一次 304 也拿不到（#353 B 复测：D-519）。过一秒多再取：正文不同、ETag 相同、If-None-Match 命中 304；
+// 真正的内容变化（新增任务）照常换 ETag。
+func TestWorkItemsETagIgnoresDueCountdown(t *testing.T) {
+	srv, _ := newConvergenceServer(t, nil)
+	jwt := wiredLogin(t, srv)
+	auth := []string{"Authorization", "Bearer " + jwt}
+	const wf = "wf-etag-due"
+	path := "/api/v1/work-items?workflow_id=" + wf + "&with_links=1"
+	due := time.Now().Add(72 * time.Hour).UTC().Format(time.RFC3339)
+	for _, body := range []map[string]any{
+		{"workflow_id": wf, "title": "有截止", "due_at": due},
+		{"workflow_id": wf, "title": "没截止"},
+	} {
+		if res := wiredCall(srv, "POST", "/api/v1/work-items", body, auth...); res.Code != http.StatusCreated {
+			t.Fatalf("创建应 201: %d %s", res.Code, res.Raw)
+		}
+	}
+
+	first := rawGet(srv, path, auth...)
+	if first.Code != http.StatusOK {
+		t.Fatalf("首次应 200: %d %s", first.Code, first.Body.String())
+	}
+	if !strings.Contains(first.Body.String(), `"due_in_sec":`) {
+		t.Fatalf("夹具应带 due_in_sec（否则这条测试什么也没守住）: %s", first.Body.String())
+	}
+	etag := first.Header().Get("ETag")
+	if !strings.HasPrefix(etag, `W/"`) {
+		t.Fatalf("应带弱 ETag: %q", etag)
+	}
+
+	time.Sleep(1100 * time.Millisecond) // due_in_sec 是向下取整的秒数：过了一秒多必然少 1
+	second := rawGet(srv, path, auth...)
+	if second.Code != http.StatusOK {
+		t.Fatalf("再取应 200: %d", second.Code)
+	}
+	if second.Body.String() == first.Body.String() {
+		t.Fatalf("过了一秒多 due_in_sec 应已变化（夹具没覆盖到会漂移的字段）")
+	}
+	if got := second.Header().Get("ETag"); got != etag {
+		t.Fatalf("只有 due_in_sec 变了，ETag 必须不变: %q → %q", etag, got)
+	}
+	hit := rawGet(srv, path, append([]string{"If-None-Match", etag}, auth...)...)
+	if hit.Code != http.StatusNotModified || hit.Body.Len() != 0 {
+		t.Fatalf("带着第一次的 ETag 应命中 304 且无正文: %d len=%d", hit.Code, hit.Body.Len())
+	}
+
+	// 真的有内容变化（新增一件任务）：新 ETag，旧的不再命中
+	if res := wiredCall(srv, "POST", "/api/v1/work-items", map[string]any{"workflow_id": wf, "title": "第三件"}, auth...); res.Code != http.StatusCreated {
+		t.Fatalf("创建应 201: %d %s", res.Code, res.Raw)
+	}
+	changed := rawGet(srv, path, append([]string{"If-None-Match", etag}, auth...)...)
+	if changed.Code != http.StatusOK || changed.Header().Get("ETag") == etag {
+		t.Fatalf("内容变化后应 200 且 ETag 变化: %d %q", changed.Code, changed.Header().Get("ETag"))
+	}
+}

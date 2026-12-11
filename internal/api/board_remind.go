@@ -6,12 +6,12 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log"
-	"net/url"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/teacat99/RelayMesh/v2/internal/deeplink"
 	"github.com/teacat99/RelayMesh/v2/internal/notify"
 	"github.com/teacat99/RelayMesh/v2/internal/store"
 )
@@ -176,12 +176,11 @@ func boardStaleEventID(o store.BoardStaleOffer, now time.Time) string {
 
 // boardStaleLink 是点开提醒后去的地方：只有一个指派时直达它的详情，否则打开承接者的任务页并套上「待接取」快捷筛选。
 func boardStaleLink(o store.BoardStaleOffer) string {
-	link := "/work/" + url.PathEscape(o.AssigneeWorkflowID)
 	// ?task= 是任务的数据库编号，不是文案里的 #N（板内序号）：用错了会打开别的任务（或别的项目的任务）。
 	if len(o.Seqs) == 1 && o.ID != 0 {
-		return link + "?task=" + strconv.FormatUint(uint64(o.ID), 10)
+		return deeplink.WorkTask(o.AssigneeWorkflowID, uint64(o.ID))
 	}
-	return link + "?quick=offered"
+	return deeplink.WorkOffered(o.AssigneeWorkflowID)
 }
 
 // boardStaleText 是提醒的正文：谁那里有哪些指派、超过多久没人接；等得比阈值久得多（例如刚升级、或关掉提醒很久后又打开）时补一句最久已等多久。

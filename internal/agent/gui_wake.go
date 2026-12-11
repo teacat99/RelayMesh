@@ -19,6 +19,10 @@ type GuiWakeOptions struct {
 	// Timing 与 Now 供测试注入（零值取默认）。
 	Timing guiwake.Timing
 	Now    func() time.Time
+	// Procs、ProcInterval、ProcWindow 供测试注入进程指标的来源与节奏（零值取默认）。它们只有在同意文件里 maintain=observe 时才会被用到。
+	Procs        guiwake.ProcSource
+	ProcInterval time.Duration
+	ProcWindow   time.Duration
 }
 
 // guiWakeWatchInterval 是检查同意文件有没有变化的间隔；变化后 Agent 重新握手，Hub 随即看到新的状态。

@@ -22,9 +22,12 @@ const templateOf = (src: string) => src.slice(src.indexOf('\n<template>'))
 describe('待接取：每一环都接上了', () => {
   it('api 封装把响应里的 offered 透传出来（没带时统一成空数组）', () => {
     const api = read('api/workItems.ts')
+    // 响应整理成 WorkItemList 集中在 normalizeWorkItemList：list() 与会话页的 listFeed()（#365 S2a）都经过它，offered 在这里透传
+    const norm = api.slice(api.indexOf('function normalizeWorkItemList'))
+    const mapped = norm.slice(0, norm.indexOf('\n}\n'))
+    assert.match(mapped, /offered:\s*Array\.isArray\(data\.offered\)\s*\?\s*data\.offered\s*:\s*\[\]/, '响应重拼成固定字段的对象时漏了 offered，侧栏徽标就永远不出现')
     const list = api.slice(api.indexOf('async list(q: WorkItemListQuery'))
-    const mapped = list.slice(0, list.indexOf('\n  },'))
-    assert.match(mapped, /offered:\s*Array\.isArray\(data\.offered\)\s*\?\s*data\.offered\s*:\s*\[\]/, 'list() 把响应重拼成固定字段的对象，漏了 offered 侧栏徽标就永远不出现')
+    assert.match(list.slice(0, list.indexOf('\n  },')), /return normalizeWorkItemList\(res\.data\)/, 'list() 要经过 normalizeWorkItemList')
     assert.match(api, /offered:\s*WorkOffered\[\]/, '返回类型里要声明 offered')
   })
 
@@ -39,7 +42,7 @@ describe('待接取：每一环都接上了', () => {
   it('侧栏会话卡按工作流读 offered，并把徽标画在页脚；徽标自己读慢时钟，不当 prop 灌', () => {
     const card = read('components/sidebar/SidebarItemCard.vue')
     assert.match(scriptOf(card), /workStore\.offeredOf\(props\.item\.workflow_id\)/)
-    assert.match(templateOf(card), /<SidebarOfferedBadge v-if="offered" :offered="offered" \/>/)
+    assert.match(templateOf(card), /<SidebarOfferedBadge v-if="offered"(?: class="compact:hidden")? :offered="offered" \/>/)
     const badge = read('components/sidebar/SidebarOfferedBadge.vue')
     assert.match(badge, /useCoarseNow\(\)/)
     assert.match(badge, /data-testid="sidebar-board-offered"/)

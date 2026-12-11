@@ -226,7 +226,7 @@ func TestSessionParams_PermissionBoundaries(t *testing.T) {
 	if row, _ := srv.store.GetWorkflowPrompt(ctx, bwf); row.ResidentRev != 0 {
 		t.Fatalf("整条拒绝时 resident 也不该写: %+v", row)
 	}
-	for _, key := range []string{"profile", "credentials", "directory", "host", "terminal", "launch", "expose", "params", "parent", "workflow_id", "strict_wrapup"} {
+	for _, key := range []string{"profile", "credentials", "directory", "host", "terminal", "launch", "expose", "params", "parent", "workflow_id", "strict_wrapup", "auth_rules", "auth_level"} {
 		if m := paramsFail(t, srv, "wf-main", map[string]any{"action": "set", "patch": map[string]any{key: "x"}}); !strings.Contains(m, "永不对主会话开放") {
 			t.Fatalf("%s 应被点名拒绝: %s", key, m)
 		}

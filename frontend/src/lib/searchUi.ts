@@ -85,15 +85,21 @@ function firstString(v: unknown): string {
 }
 
 /**
- * 从当前路由读出「在哪个项目 / 哪个会话里」：项目页与项目内文档页有 projectId，任务页 / 文档页有 workflowId（路径参数），
- * 会话页（首页）看的是侧栏里选中的会话——地址里的 ?wf= 深链参数用完就被页面去掉，所以首页以 selectedWorkflowId 为准（地址里还带着时以地址为准）。
- * 都读不到就是空上下文，对话框里不提供「当前项目 / 当前会话」两个范围。
+ * 从当前路由读出「在哪个项目 / 哪个会话里」：项目页与项目内文档页有 projectId，任务页 / 文档页有 workflowId（路径参数）。
+ * 会话页（首页）看的是侧栏里选中的会话 selectedWorkflowId：会话有了自己的地址（?wf=，#353 C1）之后，地址是从选中状态派生的、
+ * 写入是异步的，刚点了另一张会话卡片的那一瞬间地址还是旧的，所以首页不能再「地址里有就以地址为准」。
+ * 只有一种情况以地址为准：深链刚到、目标还没选中（pendingWorkflowId，来自 usePendingDeepLinkWf），此时选中的只是占位的默认会话。
+ * 首页上什么都没选中时，退回地址里的 wf。都读不到就是空上下文，对话框里不提供「当前项目 / 当前会话」两个范围。
  */
-export function searchContextFromRoute(route: RouteLike, selectedWorkflowId = ''): SearchContext {
+export function searchContextFromRoute(route: RouteLike, selectedWorkflowId = '', pendingWorkflowId = ''): SearchContext {
   const pid = Number(firstString(route.params?.projectId))
   const projectId = Number.isInteger(pid) && pid > 0 ? pid : 0
-  const fromRoute = firstString(route.params?.workflowId) || firstString(route.query?.wf)
-  const workflowId = fromRoute || (route.name === 'home' ? selectedWorkflowId.trim() : '')
+  const fromParams = firstString(route.params?.workflowId)
+  const fromQuery = firstString(route.query?.wf)
+  let workflowId: string
+  if (fromParams) workflowId = fromParams
+  else if (route.name === 'home') workflowId = pendingWorkflowId.trim() || selectedWorkflowId.trim() || fromQuery
+  else workflowId = fromQuery
   return { projectId, workflowId }
 }
 

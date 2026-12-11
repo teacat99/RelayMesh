@@ -59,6 +59,15 @@ func (s *socketSource) Dial(ctx context.Context) (*holder.Client, error) {
 	return holder.Handshake(ctx, conn, holder.RoleController, s.version)
 }
 
+// DialAdmin 以管理端身份连接守护进程：只能查询与请求关停，不会取代 Hub 那条控制连接（见 adminDialer）。
+func (s *socketSource) DialAdmin(ctx context.Context) (*holder.Client, error) {
+	conn, err := holder.Dial(ctx, s.path)
+	if err != nil {
+		return nil, err
+	}
+	return holder.Handshake(ctx, conn, holder.RoleAdmin, s.version)
+}
+
 // embeddedSource 连接进程内的 Host（经内存管道，走与外置模式完全相同的协议）。
 type embeddedSource struct {
 	host    *holder.Host
@@ -69,4 +78,11 @@ func (e *embeddedSource) Dial(ctx context.Context) (*holder.Client, error) {
 	client, server := holder.NewPipe()
 	go func() { _ = e.host.Serve(context.Background(), server) }()
 	return holder.Handshake(ctx, client, holder.RoleController, e.version)
+}
+
+// DialAdmin 以管理端身份连进程内的 Host（见 adminDialer）。
+func (e *embeddedSource) DialAdmin(ctx context.Context) (*holder.Client, error) {
+	client, server := holder.NewPipe()
+	go func() { _ = e.host.Serve(context.Background(), server) }()
+	return holder.Handshake(ctx, client, holder.RoleAdmin, e.version)
 }

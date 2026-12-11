@@ -25,8 +25,9 @@ type interactiveFeedbackArgs struct {
 	Phase            string `json:"phase,omitempty"`
 	// Commit 是交付锚点：仓库最新提交，通常是 `git log -1 --format='%h %s'` 的输出（可选）。
 	Commit string `json:"commit,omitempty"`
-	// Wait 只有显式 false 才有意义：异步对话生效时发布不阻塞的进度通知；其余情况（缺省、true、
-	// 异步没生效）都按普通汇报阻塞等待。用原始 JSON 接收，只认明确的 false 写法，宁可多等也不误放行。
+	// Wait：异步对话生效时，显式 false 发布不阻塞的进度通知；没写（缺省 / null）时，全局开关「异步下默认不阻塞」开着
+	// 也发布通知（#369 / E1）；其余情况（显式 true、认不出的值、异步没生效、开关关着）都按普通汇报阻塞等待。
+	// 用原始 JSON 接收，只认明确的 false 写法与「没写」，宁可多等也不误放行。
 	Wait json.RawMessage `json:"wait,omitempty"`
 	// Level 是进度通知的强调级别（#275）：只认 "key"（重点）与 "normal"（普通，等于没传），且只对 wait:false 发布的通知有意义。
 	// 同样用原始 JSON 接收并宽松解析：写错了不报错，按普通处理并在回执里说明——宁可少强调，也不因为一次手滑拒掉整条汇报。
@@ -118,9 +119,18 @@ func (s *Server) handleInteractiveFeedback(ctx context.Context, raw json.RawMess
 		} else {
 			info, mErr := s.store.WorkflowModeInfo(ctx, wf, time.Now())
 			if mErr == nil && info.State.Effective {
-				return s.publishNotice(ctx, args, anchorHash, anchorSubject, anchorOK, anchorWarn, levelNote)
+				return s.publishNotice(ctx, args, anchorHash, anchorSubject, anchorOK, anchorWarn, levelNote, "")
 			}
 			waitNote = waitIgnoredNote(info.State)
+		}
+	} else if waitUnset(args.Wait) {
+		// 没写 wait（#369 / E1）：异步对话生效、且全局开关「异步下默认不阻塞」开着，就按不阻塞的通知发布，回执头写明
+		// 这是默认值；其余（同步、异步没生效、没有 workflow_id、开关关着）完全照旧阻塞，不多一个字。
+		if wf := strings.TrimSpace(args.WorkflowID); wf != "" && s.store.AsyncDefaultNonBlocking(ctx) {
+			info, mErr := s.store.WorkflowModeInfo(ctx, wf, time.Now())
+			if mErr == nil && info.State.Effective {
+				return s.publishNotice(ctx, args, anchorHash, anchorSubject, anchorOK, anchorWarn, levelNote, waitDefaultNote())
+			}
 		}
 	}
 	// 走到这里就是普通的阻塞汇报：想发重点通知的，说明这次没有生效（没有等同于「发了一条重点」的误会）。
@@ -156,10 +166,13 @@ func (s *Server) handleInteractiveFeedback(ctx context.Context, raw json.RawMess
 	if err != nil {
 		return nil, err
 	}
+	// 编号上原来的已归档会话被整体移走了（#322）：网页那边重取，回执头里写明。
+	s.notifyReleased(session.Released)
 
 	// 回执里的 anchor_saved / anchor_warning 行（没有传 commit 时为空，回执与以前逐字节一致）；
-	// wait_ignored 行只在 wait:false 没放行时才有；level_ignored 行只在传了 level 但这次不是通知时才有。
-	anchorNote := joinHeaderNotes(s.anchorNoteFor(ctx, session, anchorHash, anchorSubject, anchorOK, anchorWarn), waitNote, levelNote)
+	// wait_ignored 行只在 wait:false 没放行时才有；level_ignored 行只在传了 level 但这次不是通知时才有；
+	// workflow_released 行只在这次汇报把编号上已归档的旧会话移走时才有。
+	anchorNote := joinHeaderNotes(s.anchorNoteFor(ctx, session, anchorHash, anchorSubject, anchorOK, anchorWarn), waitNote, levelNote, releasedNote(session.Released))
 
 	s.applyReportedPhase(ctx, session.WorkflowID, args.Phase)
 
@@ -234,7 +247,7 @@ func (s *Server) handleContinueFeedbackSession(ctx context.Context, raw json.Raw
 		}
 	}
 	if sess.Kind == model.FeedbackKindNotice {
-		return nil, store.NewConflictError(fmt.Sprintf("session %q 是不阻塞的进度通知，没有什么可等待的。想读用户的追加请调用 workflow_context(action: \"inbox\")；需要等用户回复请用不带 wait:false 的 interactive_feedback。", sess.ID), 0)
+		return nil, store.NewConflictError(fmt.Sprintf("session %q 是不阻塞的进度通知，没有什么可等待的。想读用户的追加请调用 workflow_context(action: \"inbox\")；需要等用户回复请用显式写 wait:true 的 interactive_feedback。", sess.ID), 0)
 	}
 	if sess.Status == "completed" {
 		if sess.ConsumedByAI {
@@ -306,6 +319,14 @@ func (s *Server) handleGetSystemInfo(ctx context.Context, raw json.RawMessage) (
 	return string(bytes), nil
 }
 
+// waitSecond 是一个「等待秒」的真实时长：生产恒为 1 秒；只有测试会把 waitUnit 调小（见 Server.waitUnit）。
+func (s *Server) waitSecond() time.Duration {
+	if s.waitUnit > 0 {
+		return s.waitUnit
+	}
+	return time.Second
+}
+
 func (s *Server) waitForFeedback(ctx context.Context, sessionID string, timeoutSec int) (any, error) {
 	return s.holdFeedback(ctx, sessionID, timeoutSec, 0)
 }
@@ -346,11 +367,26 @@ func (s *Server) holdFeedback(ctx context.Context, sessionID string, timeoutSec 
 		s.notifySessionUpdate(sessionID)
 	}()
 
+	// 先登记等待者、再复查库里的状态：会话从创建到登记等待者之间有一小段空窗，用户若恰好在这段时间里提交（或取消），
+	// NotifySessionCompleted 找不到等待者，通知落了空，之后不会有第二次。不复查，这次挂起就要白等到期限、
+	// 到期才重读库交付一份早已躺在库里的回复。压测里 8 路高输出叠在 Hub 上时，这个空窗被拉长到能稳定撞上。
+	if cur, gErr := s.store.GetFeedbackSession(ctx, sessionID); gErr == nil && cur != nil {
+		switch cur.Status {
+		case "completed":
+			delivered = true
+			s.markConsumedAndBroadcast(ctx, cur)
+			return s.formatFeedbackResultWithCtx(ctx, cur), nil
+		case "cancelled":
+			delivered = true
+			return s.formatCancelledResultWithCtx(ctx, cur), nil
+		}
+	}
+
 	s.notifySessionUpdate(sessionID)
 
-	waitDuration := time.Duration(effectiveWaitSec) * time.Second
-	if waitDuration < 1*time.Second {
-		waitDuration = 1 * time.Second
+	waitDuration := time.Duration(effectiveWaitSec) * s.waitSecond()
+	if waitDuration < s.waitSecond() {
+		waitDuration = s.waitSecond()
 	}
 
 	timer := time.NewTimer(waitDuration)
@@ -466,6 +502,18 @@ func (s *Server) formatSessionHeaderWithContext(ctx context.Context, sess *model
 		}
 	}
 
+	// 追踪块（#330 R1）：久未更新的进行中任务、待收口的父任务、在等用户的确认卡（track: 行）。
+	// 放在常驻规则之前，让压缩过上下文的智能体每次汇报都先看到；只对异步生效的工作流出现，其余回执逐字节一致（INV-2）。
+	for _, line := range s.trackingLines(ctx, wID, time.Now(), false) {
+		header += "\n" + line
+	}
+
+	// 重点消息的确认回执（#377）：用户确认过智能体发的重点消息、智能体还没被告知时，多一行 ack:（只出现一次，批量确认合成一行）。
+	// 紧跟追踪块；同步会话与没有新确认时不输出，回执逐字节不变（INV-2）。
+	if line := s.keyAckLine(ctx, wID, time.Now()); line != "" {
+		header += "\n" + line
+	}
+
 	// 会话常驻提示词（#232）：用户在 Web 里为这个会话写的规则；没配置过的工作流不输出，回执与以前逐字节一致。
 	if line := s.residentHeaderLine(ctx, wID); line != "" {
 		header += "\n" + line
@@ -496,8 +544,18 @@ func (s *Server) formatSessionHeaderWithContext(ctx context.Context, sess *model
 		}
 	}
 
+	// 恢复胶囊的主动提醒（#348）：该保存新胶囊了才多一行 capsule:；没到点 / 被静默 / 在冷却时不输出，回执逐字节不变。
+	if line := s.capsuleHeaderLine(ctx, wID, time.Now()); line != "" {
+		header += "\n" + line
+	}
+
 	// 任务清单概况：有清单时回显各状态数量与最近的任务；没有清单时就是那句「请用 task_board」的提醒。
 	if line := s.taskDigestHeader(ctx, wID); line != "" {
+		header += "\n" + line
+	}
+
+	// 队列里的下一个（#378）：异步会话里、名下有可开工的待办时才多一行 next:；同步会话与没有候选时不输出，回执逐字节不变。
+	if line := s.nextTaskHeaderLine(ctx, wID); line != "" {
 		header += "\n" + line
 	}
 
@@ -690,13 +748,6 @@ func (s *Server) formatSessionImagesBlock(sess *model.FeedbackSession, credCtx *
 		baseURL = fmt.Sprintf("http://127.0.0.1:%d", s.cfg.Port)
 	}
 
-	tokenQuery := ""
-	if credCtx != nil && credCtx.TokenString != "" {
-		tokenQuery = "?token=" + credCtx.TokenString
-	} else if s.cfg.MCPToken != "" {
-		tokenQuery = "?token=" + s.cfg.MCPToken
-	}
-
 	for i, img := range sess.Images {
 		imgNum := i + 1
 		imgName := img.Name
@@ -734,14 +785,9 @@ func (s *Server) formatSessionImagesBlock(sess *model.FeedbackSession, credCtx *
 			sb.WriteString(fmt.Sprintf("  本地文件路径: %s (请使用 Read 工具直接读取查看)\n", savedPath))
 		} else {
 			// URL / HTTP 远程无本地落盘模式：回执明确提供标准规范 MCP 调用语法，备选提供下载直链
-			relURL := model.BuildSessionImageRelativeURL(sess.ID, i, img.Hash)
-			if tokenQuery != "" {
-				if strings.Contains(relURL, "?") {
-					relURL += "&" + strings.TrimPrefix(tokenQuery, "?")
-				} else {
-					relURL += tokenQuery
-				}
-			}
+			// 链接里的 ?hash= 就是取图凭据（图片接口是匿名的，见 api.GetSessionImage），所以哈希没存时按正文现算。
+			// 不再把调用者的 MCP 令牌拼进链接：图片接口从来不看它，拼进去只会让令牌出现在模型上下文、会话记录与访问日志里（#366）。
+			relURL := model.BuildSessionImageRelativeURL(sess.ID, i, img.ContentHash())
 			downloadURL := baseURL + relURL
 			sb.WriteString(fmt.Sprintf("  优先MCP看图: CallDynamicTool({ namespace: \"user-relaymesh\", toolName: \"get_session_image\", arguments: { session_id: \"%s\", image_index: %d } })\n", sess.ID, i))
 			sb.WriteString(fmt.Sprintf("  备用下载直链: %s\n", downloadURL))

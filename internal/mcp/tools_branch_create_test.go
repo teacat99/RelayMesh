@@ -93,7 +93,7 @@ func TestBranchTool_CreateWithIDDirectoryAndExpose(t *testing.T) {
 	if msg := branchFail(t, srv, "wf-main", map[string]any{"action": "create", "title": "越权", "branch": "rej-cross", "branch_directory": "/code/b"}); !strings.Contains(msg, "proj-b") {
 		t.Fatalf("别的项目的目录应被拒绝并点名项目: %s", msg)
 	}
-	if msg := branchFail(t, srv, "wf-main", map[string]any{"action": "create", "title": "重名", "branch": "cache-plan"}); !strings.Contains(msg, "already exists") {
+	if msg := branchFail(t, srv, "wf-main", map[string]any{"action": "create", "title": "重名", "branch": "cache-plan"}); !strings.Contains(msg, "已存在") {
 		t.Fatalf("编号已存在应报冲突: %s", msg)
 	}
 	if msg := branchFail(t, srv, "wf-main", map[string]any{"action": "create", "title": "坏编号", "branch": "a b"}); !strings.Contains(msg, "workflow_id") {

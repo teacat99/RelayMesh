@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
+import { ref, reactive, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import dayjs from 'dayjs'
 import type { FeedbackSession } from '../../../api/types'
 import type { ChatMessage } from '../../../api/conversations'
@@ -23,13 +23,21 @@ import {
   shortHash
 } from '../../../lib/anchor'
 import { useCoarseNow } from '../../../composables/useCoarseNow'
-import { useImageLoader } from '../../../composables/useImageLoader'
 import { sessionStatusBadge } from '../../../lib/messageCard'
-import { getImageUrl } from '../../../lib/sessionImages'
 import { useConfirmStore } from '../../../stores/confirms'
 import { confirmRef } from '../../../lib/confirms'
 import { usePreviewSearch } from '../../../composables/usePreviewSearch'
 import { findEntryBlock, nearestRoundBefore, resolveHit, roundIdOfGap, windowToShow } from '../../../lib/previewSearch'
+import {
+  isAtBottom as readingAtBottom,
+  latestPendingId,
+  pickAnchor,
+  planArrival,
+  readingMemory,
+  type AnchorCandidate,
+  type ArrivalPlan,
+  type ReadingSnap,
+} from '../../../lib/readingMemory'
 import { usePreviewUnread } from '../../../composables/usePreviewUnread'
 import { offsetInContainer, useScrollSettle } from '../../../composables/useScrollSettle'
 import { holdBoundaryKeys } from '../../../lib/scrollSettle'
@@ -66,8 +74,6 @@ import {
   TAIL_EXPLICIT_MUTE_MS,
   TAIL_FILL_FALLBACK_MS,
   TAIL_FILL_IDLE_TIMEOUT_MS,
-  blockFirstEntryKey,
-  effectiveTailStart,
   initialTailStart,
   nextTailStart,
   resolvePinnedIndex,
@@ -80,6 +86,21 @@ import {
   type TailPinHow,
   type TailWhy,
 } from '../../../lib/tailWindow'
+import {
+  GAP_WINDOW_MIN_BLOCKS,
+  gapStart,
+  hiddenEntryCount,
+  initialPin,
+  lightNoticeIds,
+  makePin,
+  pickFillTarget,
+  snapshotTail,
+  tailMovedAway,
+  type GapPin,
+  type GapProbe,
+  type TailSnapshot,
+} from '../../../lib/gapWindow'
+import { isLightRow } from '../../../lib/lightRows'
 import { diag } from '../../../lib/pageDiag'
 import {
   FOLLOW_RECHECK_DELAY_MS,
@@ -101,6 +122,7 @@ import TimelineCardEntry from '../TimelineCardEntry.vue'
 import PreviewBranchCard from './PreviewBranchCard.vue'
 import PreviewConfirmCard from './PreviewConfirmCard.vue'
 import PreviewDateSeparator from './PreviewDateSeparator.vue'
+import PreviewGapBar from './PreviewGapBar.vue'
 import PreviewInboxCard from './PreviewInboxCard.vue'
 import PreviewNoticeCard from './PreviewNoticeCard.vue'
 import PreviewReplyCard from './PreviewReplyCard.vue'
@@ -149,11 +171,11 @@ const emit = defineEmits<{
   (e: 'scroll-state-change', isScrolledUp: boolean): void
   (e: 'revoke-session', sessionId: string): void
   (e: 'revoke-queued', queuedId: number): void
+  (e: 'requeue-queued', queuedId: number): void
   (e: 'delete-session', sessionId: string): void
 }>()
 
 const sessionStore = useSessionStore()
-const imageLoader = useImageLoader()
 
 const confirmDeleteSessionId = ref<string | null>(null)
 let confirmDeleteTimer: number | null = null
@@ -204,35 +226,17 @@ async function restoreDeletedSession() {
   }
 }
 
-// 自动将当前会话流中的图片按从上到下、组内从左到右的阅读顺序加入串行下载队列
-watch(() => props.conversationRounds, (rounds) => {
-  if (!rounds || rounds.length === 0) return
-  for (const r of rounds) {
-    if (r.images && r.images.length > 0) {
-      for (const img of r.images) {
-        const url = getImageUrl(img)
-        if (url && !url.startsWith('data:')) {
-          imageLoader.enqueue(url)
-        }
-      }
-    }
-  }
-}, { immediate: true, deep: true })
-
-// 追加信息里已确认 / 已过期的条目服务端不再内联 base64，只给按需取图的直链：
-// 和会话图片一样加入串行下载队列（带鉴权取图），否则 <img> 会不带令牌直接请求直链而 401，缩略图就「消失」了。
-watch(() => sessionStore.queuedFeedbacks, (items) => {
-  for (const q of items ?? []) {
-    for (const img of q.images ?? []) {
-      const url = getImageUrl(img)
-      if (url && !url.startsWith('data:')) {
-        imageLoader.enqueue(url)
-      }
-    }
-  }
-}, { immediate: true, deep: true })
-
+// 图片的下载入队不在这里：以前这里把整个工作流所有轮次与所有追加的图按阅读顺序一次性塞进串行队列（最老的在最前），
+// 窗口化之后屏幕上只有最新十来条，重工作流首开却先为看不见的旧轮次下载了 21 张约 1 MB（#353 D 的剖析）。
+// 现在由附件缩略图（PreviewAttachments）挂上时登记、卸载时注销，只下渲染出来的；
+// 追加条目已确认 / 已过期后只给按需取图的直链，同样由它带鉴权取图（回复卡与追加卡共用这一个组件）。
 const settingsStore = useSettingsStore()
+
+// 消息搜索的状态（面板开关 / 命中）。必须声明在 watch(conversationRounds, …, { immediate: true }) 之前：
+// 列表带着内容挂载时（去任务清单 / 群聊 / 项目页再回来，右侧整页换回会话视图）那个 watch 在 setup 里同步执行，
+// 切换分支里会调 previewSearch.close()；声明在后面（原来在文件中部）就撞上暂时性死区——抛 ReferenceError，
+// 分支半途中断（已知轮次、间隙窗口、到达定位都没初始化），页面上只有一条控制台报错，悄悄坏了很久（#402 的离开会话页回来还原位置时才暴露）。
+const previewSearch = usePreviewSearch()
 
 function formatSessionProjectDirectory(session: FeedbackSession): string {
   if (!session.project_directory) return ''
@@ -370,12 +374,23 @@ function markUpIntent() {
  *     pinnedAtBottom / isScrolledUp 还停在「在底部」；紧接着摞展开 / 卡片挂载引起的第一次大小变化会被补强当成「底部的内容变了」，
  *     把页面拽回底部，盖掉刚起跑的平滑滚动（preview-search「命中已答复的提问」：卡亮了边框，页面却停在最底部）。
  * 跳转没有真的动页面（目标本来就在视口里）时，标记会在下一次滚动事件或下一次贴底请求里恢复，不会从此不再跟随。
+ * 同时作废还没做完的「到达定位」（arrivalToken，#402）：切到一个会话后的位置还原要先取正文、撑窗口，等待期间用户（或别的调用）
+ * 又发起了跳转，那次还原就不能再落下来盖掉它。还原自己要摆目标时传 keepArrival，不作废自己。
  */
-function beginJump() {
+function beginJump(keepArrival = false) {
+  if (!keepArrival) arrivalToken++
   markUpIntent()
   pinnedAtBottom = false
   deferredPinned = false
 }
+
+// ---- 切换会话时的阅读位置（#402）----
+// 到达定位的令牌：切换工作流时领一个新号；之后任何显式的定位（到底部 / 滚到某一轮 / 搜索命中 / 右侧轨……）都会让它自增，
+// 还没做完的还原发现号变了就放弃。lastArrival 记最近一次切换工作流时选的策略（FeedbackView 点侧栏之后据此决定要不要再动手，见 arrive）。
+let arrivalToken = 0
+let lastArrival: { wf: string; plan: ArrivalPlan } | null = null
+// 还原进行中（还没把位置摆好）的那次到达的令牌：这段时间里页面上看到的不是用户读到的位置，此时又切走就不记（保留更早记下的那份）。null = 没有
+let restoreInFlightToken: number | null = null
 function onWheelIntent(e: WheelEvent) {
   if (isUpwardWheel(e.deltaY)) markUpIntent()
 }
@@ -540,12 +555,32 @@ function copyCommand(command: string, label: string) {
 // 窗口里不出现骨架，向上载入 / 跳转时的锚点与高度校准也不会被「正文到了才变高」打乱。
 // 取失败不阻塞：照常放进来，卡片自己显示骨架并隔一会儿重试（PreviewBodyGate）。取回不抛错。
 
-/** 取回「窗口撑到 count 轮」时窗口里所有行（含轮次之间的进度通知）的正文；没有轻量行时立即返回。 */
+/**
+ * 取回「窗口撑到 count 轮」时窗口里要渲染的行的正文；没有轻量行时立即返回。
+ * 间隙窗口开着（light=2 的表，#353）时只取轮次本身，以及各个间隙里将要渲染的那一部分通知（窗口起点之后）、末尾将要渲染的通知——
+ * 间隙里更早的通知（异步工作流里成百上千张）不整段取，等间隙补齐那一批时再取（fillGapBatch）。
+ * 间隙窗口关着（?rm_diag=off，表是 light=1 取的）时仍是「第 k 轮到最后一轮」之后的所有行（含间隙里的通知）。
+ */
 async function ensureWindowBodies(workflowId: string | null, count: number, opts: { force?: boolean } = {}): Promise<void> {
   if (!workflowId) return
   const rounds = props.conversationRounds
   const first = Math.max(0, rounds.length - count)
-  await sessionStore.ensureBodiesAfter(workflowId, first > 0 ? rounds[first - 1].session_id : null, opts)
+  if (!GAP_WINDOWED) {
+    await sessionStore.ensureBodiesAfter(workflowId, first > 0 ? rounds[first - 1].session_id : null, opts)
+    return
+  }
+  const ids: string[] = []
+  const wantGap = (key: string) => {
+    const blocks = gapBlocksOf(key)
+    ids.push(...lightNoticeIds(blocks, gapStartOf(key), blocks.length, isLightRow))
+  }
+  for (let i = first; i < rounds.length; i++) {
+    if (isLightRow(rounds[i])) ids.push(rounds[i].session_id)
+    wantGap(rounds[i].session_id)
+    wantGap(inRoundKey(rounds[i].session_id))
+  }
+  wantGap(TIMELINE_TAIL_KEY)
+  await sessionStore.ensureSessionBodies(workflowId, ids, opts)
 }
 
 /** 把窗口撑到至少 count 轮：先取回正文再增长（跳转用，用户手势，无视自动重试的退避）。等待期间换了工作流就放弃。 */
@@ -674,7 +709,7 @@ watch(topSentinelRef, () => {
 // ---- 追加信息（无交互期间您追加的指令）----
 // 它们是对话的一部分，不再是对话底下一条独立的状态带：按创建时间落在对应两轮之间，
 // 格式与「您的确认回复」一致（标题行右侧是 hook 提取状态，下面是内容）。
-// Agent 最近活动、提醒方式、hook 状态与安装命令搬到了工具栏的「收件箱状态块」（InboxStatusChip），重新拉取也由它负责。
+// Agent 最近活动、提醒方式、hook 状态与安装命令搬到了工具栏首个状态条（AgentStatusChip，#375 起并入原来的收件箱状态块），重新拉取也由它负责。
 // 「3 分钟前确认」这类相对时间由每张追加卡自己读慢速时钟、在自己的 computed 里算好（PreviewInboxCard，经 stableComputed）：
 // 以前这里用一个 10 秒的页级时钟，在模板里为每张追加卡算好状态再当 prop 传下去——每 10 秒整页的追加卡（生产上 178 张）连同外壳卡与徽标
 // 全部重画一遍（实测约 80～100 ms，随卡数线性增长），而其中几乎没有一张的显示真的变了（#287；违反 lib/stable.ts 与 useCoarseNow 立下的规矩）。
@@ -738,9 +773,12 @@ const timelineBlocks = computed(() => {
 })
 const tailBlocks = computed(() => timelineBlocks.value[TIMELINE_TAIL_KEY] || [])
 
-// ── 末尾通知渐进渲染（#169 第三期，规则与取舍见 lib/tailWindow.ts）──
-// 末尾先只渲染最新的一批块，更早的在浏览器空闲时一批一批补齐；用户向上够到插入点附近就不等空闲、立刻补齐；
+// ── 间隙窗口（#353 A1）：末尾通知的渐进渲染（#169 第三期）推广到时间线上的每一个间隙，规则与取舍见 lib/tailWindow.ts 与 lib/gapWindow.ts ──
+// 时间线上的条目落在三种位置：某一轮之前的间隙、某一轮「提问与回复之间」的间隙、比所有轮次都新的末尾（见 lib/timeline 的 placeTimeline）。
+// 每一处都先只渲染最新的一批块，更早的在浏览器空闲时一批一批补齐；用户向上够到插入点附近就不等空闲、立刻补齐；
 // 被点名要看的块（右侧轨 / 搜索命中 / 「待答复」徽标 / Q 引用）先露出来再滚动。内容一个不少，只是晚几百毫秒出现。
+// 以前只有末尾这样做，轮次之间的两种间隙整段渲染：异步模式的智能体连发进度通知之后，生产上最重的一个会话有 1,077 块落在间隙里、占整页 99% 的元素（72,019 个）——
+// 页面窗口（INITIAL_VISIBLE_ROUNDS）与服务端的整表切点都以「轮」为单位，管不到它们。
 // 起点按「块的键」钉住：新通知追加在尾部、晚到的确认项 / 收件箱条目按时间插进中间，窗口都不会滑动；
 // 钉住的那一块不见了（重新分摞）就整段渲染——宁可多渲染一点，也不让已经出现的内容消失。
 // 有界渲染（TAIL_BOUNDED）下不再这样「整段渲染」：块的键会变（晚到的卡片排到摞的最前面、摞被新来的话隔开……），一旦丢了就等于一次画出几万个元素，
@@ -755,91 +793,118 @@ const tailBlocks = computed(() => timelineBlocks.value[TIMELINE_TAIL_KEY] || [])
 const TAIL_BAR = diag.on('tailbar')
 const TAIL_BOUNDED = diag.on('tailfill')
 const DIAG = diag.active
+// 阅读位置面包屑里带的实例号：同一个页面里列表会被卸载 / 重新挂载（去任务清单再回来），看面包屑时要分得清是哪一个实例写的
+const rdInst = DIAG ? Math.random().toString(36).slice(2, 6) : ''
+// 非末尾的间隙（轮前间隙、轮内间隙）也开窗口：跟随有界渲染（tailfill，默认开）；?rm_diag=off 关掉之后它们整段渲染（同时整表取 light=1），与 #353 之前完全一致。
+const GAP_WINDOWED = TAIL_BOUNDED
 
-const tailPinnedKey = ref<string | null>(null) // null = 还没钉；'' = 全部渲染
-// 有界渲染下起点再按「条目」钉一道（#296）：钉住时那一块的第一条条目的键，以及当时的块下标（条目也被收走时的兜底）；旧路径不读它们
-const tailPinEntryKey = ref('')
-const tailPinIndex = ref(0)
-const tailStart = computed(() => {
-  const blocks = tailBlocks.value
-  const key = tailPinnedKey.value
-  let pinned: number | null = null
-  if (key !== null) {
-    if (key === '') pinned = 0
-    else if (TAIL_BOUNDED) pinned = resolvePinnedIndex(blocks, key, tailPinEntryKey.value, tailPinIndex.value).index
-    else pinned = Math.max(0, blocks.findIndex(b => b.key === key))
-  }
-  return effectiveTailStart(pinned, blocks.length)
-})
+// 每个间隙的窗口钉子（末尾也在里面，键是 TIMELINE_TAIL_KEY）。没有这个键 = 还没钉；PIN_ALL = 整段渲染；起点怎么从钉子算出来见 lib/gapWindow 的 gapStart。
+const gapPins = reactive<Record<string, GapPin>>({})
+// 「全部展开」（细条上的按钮）：这些间隙的空闲补齐不再受有界前瞻限制、一路补到头——想用浏览器自带的 Ctrl+F 搜整个间隙时用；换工作流重置，补完自动移出
+const gapExpandAll = reactive(new Set<string>())
+const gapBlocksOf = (key: string): TimelineBlock[] => timelineBlocks.value[key] || []
+
+/** 这个间隙当前的窗口起点：起点之前的块暂不渲染。非末尾的间隙在窗口关着时恒为 0。 */
+function gapStartOf(key: string): number {
+  if (key !== TIMELINE_TAIL_KEY && !GAP_WINDOWED) return 0
+  return gapStart(gapBlocksOf(key), gapPins[key] ?? null, TAIL_BOUNDED)
+}
+/** 这个间隙要渲染的块（模板里的 ReuseGap 用）：不延后任何块时就是原数组本身。 */
+function visibleGapBlocks(key: string): TimelineBlock[] {
+  const blocks = gapBlocksOf(key)
+  const start = gapStartOf(key)
+  return start > 0 ? blocks.slice(start) : blocks
+}
+/** 窗口顶端还没展开的那些块一共有多少条条目（一摞卡片算多条）：窗口顶部「更早还有 N 条未展开」的细条用（#287） */
+function gapHiddenEntries(key: string): number {
+  return hiddenEntryCount(gapBlocksOf(key), gapStartOf(key))
+}
+
+const tailStart = computed(() => gapStartOf(TIMELINE_TAIL_KEY))
 const visibleTailBlocks = computed(() => (tailStart.value > 0 ? tailBlocks.value.slice(tailStart.value) : tailBlocks.value))
-// 窗口顶端还没展开的那些块一共有多少条条目（一摞卡片算多条）：窗口顶部「更早还有 N 条未展开」的细条用（#287）
-const tailHiddenEntries = computed(() => {
-  const blocks = tailBlocks.value
-  const end = Math.min(tailStart.value, blocks.length)
-  let n = 0
-  for (let i = 0; i < end; i++) {
-    const b = blocks[i]
-    n += b.type === 'stack' ? b.entries.length : 1
-  }
-  return n
-})
-// 「全部展开」（细条上的按钮）：空闲补齐不再受有界前瞻限制、一路补到头——想用浏览器自带的 Ctrl+F 搜整条时间线时用；换工作流重置
-const tailExpandAll = ref(false)
+const tailHiddenEntries = computed(() => hiddenEntryCount(tailBlocks.value, tailStart.value))
+const tailExpandAll = computed(() => gapExpandAll.has(TIMELINE_TAIL_KEY))
 const tailMarkerRef = ref<HTMLElement | null>(null)
+// 此刻还有块没渲染的间隙（钉子里起点大于 0 的）。没渲染在页面上的间隙（所在的轮次还在窗口之外）也算：补齐时再按有没有挂载过滤
+const hiddenGapKeys = computed(() => {
+  const keys: string[] = []
+  for (const key of Object.keys(gapPins)) if (gapStartOf(key) > 0) keys.push(key)
+  return keys
+})
+// 签名 = 每个有隐藏块的间隙及其起点：任何一个间隙的起点变了（补了一批、被点名露出）它就变，用来触发下一批的空闲补齐
+const hiddenGapSignature = computed(() => hiddenGapKeys.value.map(k => `${k}:${gapStartOf(k)}`).join('|'))
 
-// 诊断（tail:jump）：最近一次是谁钉的起点；钉的动作与它引起的起点变化（pre 时机的 watch）在同一个微任务批里，批后清掉——
+// 诊断（tail:jump）：最近一次是谁钉的末尾起点；钉的动作与它引起的起点变化（pre 时机的 watch）在同一个微任务批里，批后清掉——
 // 起点变了而这里是空的，就是没有人钉、是块的分摞变了（regroup）。只在诊断开着时才记。
 let tailWhy: TailWhy | '' = ''
 function noteTailWhy(why: TailWhy) {
   tailWhy = why
   queueMicrotask(() => { tailWhy = '' })
 }
-function pinTailStart(index: number, why: TailWhy) {
-  const blocks = tailBlocks.value
-  if (DIAG) noteTailWhy(why)
-  if (index <= 0 || index >= blocks.length) {
-    tailPinEntryKey.value = ''
-    tailPinIndex.value = 0
-    tailPinnedKey.value = ''
-    return
-  }
-  tailPinEntryKey.value = blockFirstEntryKey(blocks[index])
-  tailPinIndex.value = index
-  tailPinnedKey.value = blocks[index].key
+/** 把间隙 key 的起点钉在块下标 index（≤ 0 或越界 = 整段渲染）。 */
+function pinGapStart(key: string, index: number, why: TailWhy) {
+  if (DIAG && key === TIMELINE_TAIL_KEY) noteTailWhy(why)
+  gapPins[key] = makePin(gapBlocksOf(key), index)
 }
+const pinTailStart = (index: number, why: TailWhy) => pinGapStart(TIMELINE_TAIL_KEY, index, why)
 // 诊断（tail:jump，#296）：起点一次性往前跳了很多块 = 一下子要多渲染一大段；记下是谁推的、钉子是怎么找回来的。只在诊断开着时才装这个 watch。
 if (DIAG) {
   watch(tailStart, (to, from) => {
     const blocks = tailBlocks.value
-    const key = tailPinnedKey.value
-    const how: TailPinHow = key === null ? 'none' : key === '' ? 'all' : TAIL_BOUNDED ? resolvePinnedIndex(blocks, key, tailPinEntryKey.value, tailPinIndex.value).how : blocks.some(b => b.key === key) ? 'key' : 'lost'
+    const pin = gapPins[TIMELINE_TAIL_KEY]
+    const how: TailPinHow = !pin ? 'none' : pin.key === '' ? 'all' : TAIL_BOUNDED ? resolvePinnedIndex(blocks, pin.key, pin.entryKey, pin.index).how : blocks.some(b => b.key === pin.key) ? 'key' : 'lost'
     const jump = tailJumpDetail(from, to, blocks.length, tailWhy || 'regroup', how)
     tailWhy = ''
     if (jump) diag.crumb('tail:jump', { ...jump }, true)
   })
 }
-// 第一次看到末尾有块（或换了工作流、重置之后）：把起点钉住。用默认的 pre 时机（先于这一次渲染）；
-// 不用 sync：每次依赖变化都要重算整条时间线，得不偿失。
-watch(() => tailBlocks.value.length > 0 && tailPinnedKey.value === null, needPin => {
-  if (needPin) pinTailStart(initialTailStart(tailBlocks.value.length), 'init')
-}, { immediate: true })
 
-/** 让下标 index 的末尾块渲染出来（起点只会往前退）。 */
-function revealTailIndex(index: number) {
-  const next = revealTailStart(tailStart.value, index)
-  if (next !== tailStart.value) {
+// 给还没有钉子的间隙钉上，并为下一次「末尾换名」拍快照。第一次看到有块（或换了工作流、重置之后）时钉起点。
+//   · 末尾：沿用 #169 第三期的规则——块数不超过窗口就整段（之后新通知追加进来也不再窗口化），超过就只先渲染最新的一批；
+//   · 其它间隙：块数超过窗口才钉（不超过的整段渲染，用不着钉子）；如果它装着换名之前的末尾（新的一轮到来：原来的末尾搬进这一轮之前的间隙；
+//     您回复之后：落在提问与回复之间的那一段搬进轮内间隙），继承原来的窗口（lib/gapWindow 的 inheritPin），用户刚看过的内容不会被拆掉。
+// 用默认的 pre 时机（先于这一次渲染）；也在换工作流重置时直接调一次，不依赖 watch 与重置谁先谁后。
+let tailSnap: TailSnapshot | null = null
+function syncGapPins() {
+  const all = timelineBlocks.value
+  // 继承用「换名这一刻」的钉子，不是快照里的：快照是上一次同步时拍的，而用户之后补了几批 / 点名露出过（pinGapStart 换的是钉子本身，
+  // 不会触发这个 watch），快照里的钉子已经过期——拿它继承，新间隙会缩回「最新 12 块」（e2e preview-gap-window 的 inherit 步骤抓到的）
+  const snap = tailSnap ? { ...tailSnap, pin: gapPins[TIMELINE_TAIL_KEY] ?? tailSnap.pin } : null
+  if (GAP_WINDOWED) {
+    for (const key of Object.keys(all)) {
+      if (key === TIMELINE_TAIL_KEY || gapPins[key] !== undefined) continue
+      const list = all[key]
+      if (list.length > GAP_WINDOW_MIN_BLOCKS) gapPins[key] = initialPin(list, snap)
+    }
+    // 原来的末尾整个（或开头那一段）搬进了某个间隙：窗口已经交给了它，末尾上的钉子作废，新的末尾从头钉（见 tailMovedAway）
+    if (tailMovedAway(all, TIMELINE_TAIL_KEY, snap)) delete gapPins[TIMELINE_TAIL_KEY]
+  }
+  const tail = all[TIMELINE_TAIL_KEY] || []
+  if (tail.length > 0 && gapPins[TIMELINE_TAIL_KEY] === undefined) pinTailStart(initialTailStart(tail.length), 'init')
+  tailSnap = snapshotTail(tail, gapPins[TIMELINE_TAIL_KEY])
+}
+watch(timelineBlocks, syncGapPins, { immediate: true })
+
+/** 让间隙 key 里下标 index 的块渲染出来（起点只会往前退）。 */
+function revealGapIndex(key: string, index: number) {
+  const cur = gapStartOf(key)
+  const next = revealTailStart(cur, index)
+  if (next !== cur) {
     tailChainLeft = TAIL_CHAIN_BATCHES // 用户点名要看：再给一份预取额度（落地后视口上方补到约两屏）
-    pinTailStart(next, 'reveal')
+    pinGapStart(key, next, 'reveal')
   }
 }
-function revealTailBlock(blockKey: string) {
-  revealTailIndex(tailBlocks.value.findIndex(b => b.key === blockKey))
+function revealGapBlock(key: string, blockKey: string) {
+  revealGapIndex(key, gapBlocksOf(key).findIndex(b => b.key === blockKey))
 }
 
 /** 点「展开更多」时，细条停在视口顶边下面多少 px（留一点呼吸空间，免得贴着边）。 */
 const TAIL_MARKER_TOP_PX = 12
+/** 补一批之前，等这一批里还只有首行预览的通知取回正文最多等多久：等不到就照常插入（卡片自己显示骨架并隔一会儿重试，见 PreviewBodyGate）。 */
+const GAP_BODY_WAIT_MS = 1500
 
 type TailFillHandle = { kind: 'idle'; id: number } | { kind: 'timer'; id: ReturnType<typeof setTimeout> }
+// 补齐的调度状态由所有间隙共用一份：同一时刻只补一批，一次触发给的额度、点细条之后的静默期都是全局的
 let tailFillHandle: TailFillHandle | null = null
 let tailFilling = false
 let tailProbeFrame = 0
@@ -868,29 +933,66 @@ function cancelTailFill() {
 
 /**
  * 空闲时补下一批；浏览器一直忙也最多等 TAIL_FILL_IDLE_TIMEOUT_MS。不支持 requestIdleCallback 的浏览器（Safari）退回定时器。
- * 排上的这一批到点时还会再看一眼要不要补（有界前瞻，见 fillTailBatch）：视口上方已经备好两屏就什么都不做、也不再排下一批。
+ * 排上的这一批到点时还会再看一眼要不要补、补哪个间隙（有界前瞻，见 fillGapBatch）：视口上方已经备好两屏就什么都不做、也不再排下一批。
  */
-function scheduleTailFill() {
-  if (tailFillHandle || tailFilling || tailStart.value <= 0) return
+function scheduleGapFill() {
+  if (tailFillHandle || tailFilling || hiddenGapKeys.value.length === 0) return
   const run = () => {
     tailFillHandle = null
-    void fillTailBatch()
+    void fillGapBatch(null)
   }
   tailFillHandle = typeof window.requestIdleCallback === 'function'
     ? { kind: 'idle', id: window.requestIdleCallback(run, { timeout: TAIL_FILL_IDLE_TIMEOUT_MS }) }
     : { kind: 'timer', id: setTimeout(run, TAIL_FILL_FALLBACK_MS) }
 }
 
+// 属性选择器里的引号写法：间隙键是会话号 / in:<会话号> / __tail__，不含引号与反斜杠，这里仍转义以防万一
+const attrQuote = (s: string) => s.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
 /**
- * 末尾已渲染的第一块（补齐总是发生在它的上面）。末尾容器用 data-tail-total 认（只有它带这个属性），
+ * 间隙已渲染的第一块（补齐总是发生在它的上面）。每个块的外层 div 带 data-gap-key（见 DefineGap），按文档顺序的第一个就是它；
  * 不写 data-testid 的字面量——对等测试的负向对照按文字找模板里的 testid，脚本里多一处字面量会让它找错地方。
  */
-function firstTailBlockEl(): HTMLElement | null {
-  return chatScrollContainer.value?.querySelector<HTMLElement>('[data-tail-total] > [data-timeline-key]') ?? null
+function firstGapBlockEl(key: string): HTMLElement | null {
+  return chatScrollContainer.value?.querySelector<HTMLElement>(`[data-gap-key="${attrQuote(key)}"]`) ?? null
+}
+/** 间隙顶部的细条：末尾的细条在本组件里（有 ref），其它间隙的细条由 PreviewGapBar 渲染（带 data-gap-bar）。 */
+function gapBarEl(key: string): HTMLElement | null {
+  if (key === TIMELINE_TAIL_KEY) return tailMarkerRef.value
+  return chatScrollContainer.value?.querySelector<HTMLElement>(`[data-gap-bar="${attrQuote(key)}"]`) ?? null
 }
 
 /**
- * 补齐一批。插入点在已渲染的第一块之上，用什么保住视口由 tailHoldMode 定（理由见 lib/tailWindow.ts）：
+ * 这一次该补哪个间隙：只看已经挂载在页面上的（所在的轮次在窗口之外的不补，补了也没人看）；
+ * 点了「全部展开」的直接补；其余按几何判定（lib/gapWindow 的 pickFillTarget）：立刻补的优先，同级里取文档里最靠下的。
+ * 有界前瞻关着（?rm_diag=off）时只有末尾有窗口，沿用 #287 之前的做法：有隐藏块就补。
+ */
+function pickGapToFill(container: HTMLElement): { key: string; need: 'now' | 'idle' } | null {
+  if (!TAIL_BOUNDED) return hiddenGapKeys.value.includes(TIMELINE_TAIL_KEY) ? { key: TIMELINE_TAIL_KEY, need: 'now' } : null
+  const probes: GapProbe[] = []
+  for (const key of hiddenGapKeys.value) {
+    const first = firstGapBlockEl(key)
+    if (!first) continue
+    if (gapExpandAll.has(key)) return { key, need: 'now' }
+    probes.push({ key, firstTop: offsetInContainer(container, first), hidden: gapStartOf(key) })
+  }
+  return pickFillTarget(probes, container.clientHeight)
+}
+
+/** 等 p 完成，但最多等 ms 毫秒；p 失败也当完成（取正文失败的行保持轻量，卡片自己重试）。 */
+function raceTimeout(p: Promise<unknown>, ms: number): Promise<void> {
+  return new Promise<void>(resolve => {
+    const timer = setTimeout(resolve, ms)
+    const done = () => {
+      clearTimeout(timer)
+      resolve()
+    }
+    p.then(done, done)
+  })
+}
+
+/**
+ * 补一批。target = 补哪个间隙（点了细条 / 用户向上够到时点名）；null = 空闲补齐，由 pickGapToFill 按几何挑。
+ * 插入点在已渲染的第一块之上，用什么保住视口由 tailHoldMode 定（理由见 lib/tailWindow.ts）：
  *   · 用户停在底部：不钉锚点，批插入之后走贴底（followBottom；内容再变由 ResizeObserver 的 repinIfPinned 接着贴）。
  *     以前这里也钉第一块，补齐期间锚点下方长高（占位换真实高度、末尾晚到的卡 / 新通知）时钉锚点写得最晚，页面停在底部上方（#252）；
  *   · 视口在已渲染的第一块或它下面、但没贴底：把这一块钉在原位，视口里的内容纹丝不动；
@@ -900,30 +1002,53 @@ function firstTailBlockEl(): HTMLElement | null {
  * 空闲回调那几个任务并没有变短（每次补齐有近似固定的渲染 / 版面成本，切小只会让总量变多），已撤销——没有对照数据别再改回去（D-381）。
  *
  * 有界前瞻（#287）：空闲补齐（force = false）只在 tailFillNeed 说要补时才补——已渲染的第一块的顶边在视口顶边之上已有约两屏就不再往前补，
- * 直接返回、不排下一批；更早的块等用户向上够到（probeTailFill 以 force 调用）、被点名要看（revealTailBlock）、或点窗口顶部细条上的按钮
+ * 直接返回、不排下一批；更早的块等用户向上够到（probeGapFill 以 force 调用）、被点名要看（revealGapBlock）、或点窗口顶部细条上的按钮
  * （explicit）。「全部展开」打开之后不受限。之后再要补的触发点：滚动探测、起点变化的 watch、换工作流。
  * explicit = 用户点了细条：先把细条带到视口顶端，新展开的内容就出现在它下面（贴底 / 钉锚点都不要，贴底的标记同时作废：他明确要看更早的）。
+ *
+ * 这一批里还只有首行预览的通知（light=2 下间隙里较早的通知都是），先取回正文再插入（#353）：插入之后骨架换成正文会让这一批变高，
+ * 钉锚点 / 贴底都是按插入那一刻的几何算的，之后再变高就是位移。最多等 GAP_BODY_WAIT_MS，等不到照常插入（骨架 + 自助重试）。
  */
-async function fillTailBatch(force = false, explicit = false) {
+async function fillGapBatch(target: string | null, force = false, explicit = false) {
   const container = chatScrollContainer.value
-  if (!container || tailFilling || tailStart.value <= 0) return
+  if (!container || tailFilling) return
   tailFilling = true
   try {
-    const first = firstTailBlockEl()
-    const firstTop = first ? offsetInContainer(container, first) : 0
-    if (TAIL_BOUNDED && !force && !tailExpandAll.value) {
+    let key = target
+    if (key === null) {
+      const picked = pickGapToFill(container)
+      if (!picked) return
+      key = picked.key
+    }
+    const start = gapStartOf(key)
+    if (start <= 0) return
+    const expandAll = gapExpandAll.has(key)
+    let first = firstGapBlockEl(key)
+    let firstTop = first ? offsetInContainer(container, first) : 0
+    if (TAIL_BOUNDED && !force && !expandAll) {
       if (tailChainLeft <= 0) return
-      if (first !== null && tailFillNeed(firstTop, container.clientHeight, tailStart.value) === 'none') return
+      if (first !== null && tailFillNeed(firstTop, container.clientHeight, start) === 'none') return
       tailChainLeft--
     }
     if (explicit) {
       // 点一次只补一批：不接着排空闲补齐（额度清零），自己滚细条产生的滚动事件也别当成「正在向上够」（静默一小会儿）
       tailChainLeft = 0
       tailProbeMuteUntil = performance.now() + TAIL_EXPLICIT_MUTE_MS
-      const marker = tailMarkerRef.value
+      const marker = gapBarEl(key)
       if (marker && marker.isConnected) container.scrollTop += offsetInContainer(container, marker) - TAIL_MARKER_TOP_PX
       pinnedAtBottom = false
       deferredPinned = false
+    }
+    const workflowId = currentWorkflowId.value
+    if (GAP_WINDOWED && workflowId) {
+      const ids = lightNoticeIds(gapBlocksOf(key), nextTailStart(start), start, isLightRow)
+      if (ids.length > 0) {
+        await raceTimeout(sessionStore.ensureSessionBodies(workflowId, ids, { force: force || explicit }), GAP_BODY_WAIT_MS)
+        // 等待期间换了工作流 / 列表被重建 / 起点被别处动了（点名露出、全部展开）：放弃这一次，不在过期的几何上插入
+        if (chatScrollContainer.value !== container || currentWorkflowId.value !== workflowId || gapStartOf(key) !== start) return
+        first = firstGapBlockEl(key)
+        firstTop = first ? offsetInContainer(container, first) : 0
+      }
     }
     // 贴底与 repinIfPinned 同一口径：滚动事件记下的标记，或「上一次的大小 + 现在的 scrollTop」推算，或迟到的帧里让掉的那次的判定（deferredPinned）；
     // 三项都没有才看当前几何。只看标记不够：内容长高之后才派发的 scroll 事件（主线程忙时晚到一帧）会按长高之后的几何把标记翻成假，
@@ -941,16 +1066,17 @@ async function fillTailBatch(force = false, explicit = false) {
     if (DIAG) {
       // 面包屑（#290 诊断）：起点往前挪、渲染这一批之前的最后一刻，立刻写进本地存储——崩溃若发生在这一批的渲染 / 版面里，留下的最后一条就是它
       diag.crumb('fill:begin', {
-        start: tailStart.value, total: tailBlocks.value.length, mode, force, explicit,
+        gap: key === TIMELINE_TAIL_KEY ? 'tail' : key.slice(0, 24),
+        start, total: gapBlocksOf(key).length, mode, force, explicit,
         top: Math.round(firstTop), st: Math.round(container.scrollTop), sh: container.scrollHeight, ch: container.clientHeight,
         ...diag.mem(true),
       }, true)
     }
-    pinTailStart(nextTailStart(tailStart.value), 'fill')
+    pinGapStart(key, nextTailStart(start), 'fill')
     await nextTick()
     if (DIAG) {
       // 起点已变、Vue 的这一批 DOM 更新已完成（版面还没读）：之后才出事就是版面 / 绘制阶段
-      diag.crumb('fill:ticked', { start: tailStart.value, sh: container.scrollHeight, ...diag.mem() }, true)
+      diag.crumb('fill:ticked', { start: gapStartOf(key), sh: container.scrollHeight, ...diag.mem() }, true)
     }
     if (mode === 'bottom') followBottom()
     else if (mode === 'anchor' && first && first.isConnected && chatScrollContainer.value === container) {
@@ -966,40 +1092,41 @@ async function fillTailBatch(force = false, explicit = false) {
       }
     }
     if (DIAG) diag.crumb('fill:done', { st: Math.round(container.scrollTop), sh: container.scrollHeight })
+    if (gapStartOf(key) <= 0) gapExpandAll.delete(key)
   } finally {
     tailFilling = false
   }
-  if (!explicit) scheduleTailFill()
+  if (!explicit) scheduleGapFill()
 }
 
 /**
- * 滚动时（rAF 去抖）：已渲染的第一块的顶边离视口顶边不到 TAIL_PROBE_PX = 用户正在向上够它，不等空闲、立刻补一批；
- * 在前瞻距离之内（约两屏）排一次空闲预取；更远（视口上方已经备好、或插入点还在视口下方很远）什么都不做。判定见 tailFillNeed。
+ * 滚动时（rAF 去抖）：有隐藏块的间隙里，已渲染的第一块的顶边离视口顶边不到 TAIL_PROBE_PX = 用户正在向上够它，不等空闲、立刻补一批；
+ * 在前瞻距离之内（约两屏）排一次空闲预取；更远（视口上方已经备好、或插入点还在视口下方很远）什么都不做。判定见 tailFillNeed，多个间隙同时有隐藏块时挑哪个见 pickGapToFill。
  */
-function probeTailFill() {
-  if (tailProbeFrame || tailFilling || tailStart.value <= 0 || performance.now() < tailProbeMuteUntil) return
+function probeGapFill() {
+  if (tailProbeFrame || tailFilling || hiddenGapKeys.value.length === 0 || performance.now() < tailProbeMuteUntil) return
   tailProbeFrame = requestAnimationFrame(() => {
     tailProbeFrame = 0
     const container = chatScrollContainer.value
-    const first = firstTailBlockEl()
-    if (!container || !first || tailFilling || tailStart.value <= 0 || performance.now() < tailProbeMuteUntil) return
+    if (!container || tailFilling || hiddenGapKeys.value.length === 0 || performance.now() < tailProbeMuteUntil) return
     if (!TAIL_BOUNDED) {
       // 诊断开关 tailfill 关着（#290，?rm_diag=off 之后才走这里）：#287 之前的探测——第一块的顶边离视口顶边不到 TAIL_PROBE_PX 就立刻补一批，其余什么都不做（空闲补齐自己会一路补下去）
-      if (shouldFillNow(offsetInContainer(container, first))) {
+      const first = firstGapBlockEl(TIMELINE_TAIL_KEY)
+      if (first && shouldFillNow(offsetInContainer(container, first))) {
         if (DIAG) diag.crumb('probe', { need: 'now', legacy: true })
         cancelTailIdle()
-        void fillTailBatch()
+        void fillGapBatch(TIMELINE_TAIL_KEY)
       }
       return
     }
-    const need = tailFillNeed(offsetInContainer(container, first), container.clientHeight, tailStart.value)
-    if (need === 'none') return
+    const picked = pickGapToFill(container)
+    if (!picked) return
     tailChainLeft = TAIL_CHAIN_BATCHES // 用户在够它：再给一份额度
-    if (DIAG) diag.crumb('probe', { need })
-    if (need === 'now') {
+    if (DIAG) diag.crumb('probe', { need: picked.need, gap: picked.key === TIMELINE_TAIL_KEY ? 'tail' : picked.key.slice(0, 24) })
+    if (picked.need === 'now') {
       cancelTailIdle()
-      void fillTailBatch(true)
-    } else scheduleTailFill()
+      void fillGapBatch(picked.key, true)
+    } else scheduleGapFill()
   })
 }
 
@@ -1009,13 +1136,13 @@ function diagScrollCrumb(container: HTMLElement) {
   const now = performance.now()
   if (now - diagScrollAt < 250) return
   diagScrollAt = now
-  diag.crumb('scroll', { st: Math.round(container.scrollTop), sh: container.scrollHeight, ch: container.clientHeight, tail: tailStart.value })
+  diag.crumb('scroll', { st: Math.round(container.scrollTop), sh: container.scrollHeight, ch: container.clientHeight, tail: tailStart.value, gaps: hiddenGapKeys.value.length })
 }
 
 /** 窗口顶部细条上的「展开更多」：补一批，并把细条带到视口顶端（新展开的内容就在它下面）。 */
-function expandTailMore() {
+function expandGapMore(key: string) {
   cancelTailIdle()
-  void fillTailBatch(true, true)
+  void fillGapBatch(key, true, true)
 }
 
 /**
@@ -1023,17 +1150,19 @@ function expandTailMore() {
  * 不滚动、不动「贴底」的标记：补进来的块与第三期里自己补齐时一样按几何保住视口（停在底部走贴底、在看已渲染的块就钉锚点、
  * 在看插入点上面就不动）；用户点它时细条就在眼前，新展开的内容出现在细条下面。
  */
-function expandTailAll() {
-  tailExpandAll.value = true
+function expandGapAll(key: string) {
+  gapExpandAll.add(key)
   cancelTailIdle()
-  void fillTailBatch(true)
+  void fillGapBatch(key, true)
 }
+const expandTailMore = () => expandGapMore(TIMELINE_TAIL_KEY)
+const expandTailAll = () => expandGapAll(TIMELINE_TAIL_KEY)
 
-// 起点首次钉在 0 之后的位置（有块被延后了）：渲染完成后开始空闲补齐。换工作流重置时先取消上一个工作流的补齐。
-watch(tailStart, start => {
-  if (start > 0) scheduleTailFill()
+// 任何一个间隙的起点变了（首次钉在 0 之后的位置：有块被延后了；补了一批）：渲染完成后排下一批的空闲补齐。换工作流重置时先取消上一个工作流的补齐。
+watch(hiddenGapSignature, sig => {
+  if (sig) scheduleGapFill()
 }, { immediate: true, flush: 'post' })
-onMounted(scheduleTailFill)
+onMounted(scheduleGapFill)
 onBeforeUnmount(cancelTailFill)
 // 日期分隔（#120 阶段 E-b）：按「当前显示的顶层条目」的顺序（间隙里的块 → 轮次 → …… → 末尾的块）算出每个日历日的第一个条目，
 // 在它前面画一条「今天 / 昨天 / 日期」小条。轮次里面（提问与回复之间）的块不是顶层条目，不参与；
@@ -1133,7 +1262,7 @@ watch(newDynamics, () => {
 // cv：这个间隙里的进度通知卡允许套离屏跳过渲染（pv-cv-notice，#169）。只有「末尾」那一处传它：
 // 轮次之间的间隙在轮次组（turn-group）里面，更早的轮次已经整组套了 pv-cv，最近 20 轮要精确的几何（贴底 / 向上载入的锚点），
 // 在这里再套一层，e2e/preview-longlist.mjs 实测向上载入后原来的第一轮会漂 197px，所以不套；末尾的通知流不在任何轮次组里，才是 pv-cv 管不到的。
-const [DefineGap, ReuseGap] = createReusableTemplate<{ blocks: TimelineBlock[]; cv?: boolean }>()
+const [DefineGap, ReuseGap] = createReusableTemplate<{ blocks: TimelineBlock[]; cv?: boolean; gapKey: string }>()
 // 进度通知卡的离屏跳过渲染（#169，规则见 lib/noticeCv.ts）：最新 LIVE_TAIL_NOTICES 条保持完整渲染，更早的才套；通知不多时一个都不套。
 const liveNotices = computed(() => liveNoticeKeys(props.notices ?? []))
 // 还要确认的重点通知（#275）：顶部摘要条的数据源。props.notices 是整张工作流表里的通知（已归档的不计），按发布时间从早到晚——
@@ -1158,9 +1287,11 @@ watch(() => confirmStore.focusRef, ref => {
   )
   if (!gapKey) {
     // 在末尾：它所在的块可能还没渲染（渐进渲染，#169 第三期），先让它露出来；卡挂载时自己读取 focusRef 完成滚动与高亮
-    revealTailIndex(tailBlocks.value.findIndex(b => blockHoldsConfirm(b, ref)))
+    revealGapIndex(TIMELINE_TAIL_KEY, tailBlocks.value.findIndex(b => blockHoldsConfirm(b, ref)))
     return
   }
+  // 在轮次之间的间隙里：同样先让它所在的块露出来（间隙窗口，#353），再撑开轮次窗口
+  revealGapIndex(gapKey, gapBlocksOf(gapKey).findIndex(b => blockHoldsConfirm(b, ref)))
   const total = props.conversationRounds.length
   const idx = props.conversationRounds.findIndex(s => s.session_id === gapKey)
   if (idx === -1) return
@@ -1204,6 +1335,7 @@ watch(columnRef, (el, old) => {
 })
 
 onMounted(() => {
+  if (DIAG) diag.crumb('rd-mount', { i: rdInst, wf: String(currentWorkflowId.value ?? '').slice(-12), rounds: props.conversationRounds.length }, true)
   setupTopObserver()
   setupPinObserver()
   // 上翻类按键是键盘事件，落在 body 上而不是滚动容器上（容器不可聚焦），只能挂在 window；输入框里的按键在 onKeyIntent 里排除
@@ -1213,6 +1345,10 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeyIntent)
   cancelFollow()
+  // 离开会话页（去任务清单 / 群聊 / 项目页）也记下读到哪（#402）：回来时列表重新挂载，按它还原，而不是一律贴底或用更早一次切换时记的旧位置。
+  // 此刻 DOM 还在（取消跟随只撤定时器与 rAF，不动滚动）；captureReading 量不到可靠位置（骨架 / 还原没摆好）会自己跳过
+  if (DIAG) diag.crumb('rd-unmount', { i: rdInst, wf: String(currentWorkflowId.value ?? '').slice(-12), rounds: props.conversationRounds.length }, true)
+  if (currentWorkflowId.value) captureReading(currentWorkflowId.value, props.conversationRounds)
   cancelRecountNewBelow()
   if (topObserver) {
     topObserver.disconnect()
@@ -1238,33 +1374,195 @@ function getSessionTurnNumber(session: FeedbackSession): number {
   return index !== -1 ? index + 1 : 1
 }
 
-watch(() => props.conversationRounds, (newRounds) => {
+// ---- 阅读位置记忆（#402）：切走时记下读到哪，切回来时还原 ----
+// 以前切回一个会话一律贴底（点侧栏里「待答复」的会话则平滑滚动到最新待答复卡的开头，那张卡有几万像素高时就是「向上跳了非常多」），
+// 不记得刚才读到哪。现在在切换工作流的 watch 里：切走之前按「视口顶边所在的条目 + 偏移」记一份（锚点而不是 scrollTop：切回来时窗口从头来，
+// 页面高度与离开时完全不同），切回来时按它的策略到位——停在底部的仍贴底，停在中间的还原到同一条内容的同一个位置，
+// 没记忆或出现了没读过的新提问才走老规则。纯逻辑（挑锚点 / 策略 / 记忆表）在 lib/readingMemory.ts。记忆只放在页面内存里，刷新即清。
+
+/** 滚动容器里可作锚点的条目（文档顺序）：轮次（#session-…）与间隙里的块（data-timeline-key）。 */
+const READING_ANCHOR_SELECTOR = '[data-testid="turn-group"] [id^="session-"], [data-timeline-key]'
+// 摞（一串连续卡片叠成的块）的键前缀：键 = stack-<第一张卡的键>，按条目找回时要剥掉
+const STACK_KEY_PREFIX = 'stack-'
+
+/**
+ * 记下此刻这个工作流的阅读位置。必须在切换的 watch 里、任何重置之前调：那时 DOM 还是它的。
+ * 量不到可靠的位置（骨架、空会话、位置还原还没摆好）就不记，也不覆盖更早的那份。
+ */
+function captureReading(wf: string, rounds: ReadonlyArray<FeedbackSession>) {
+  const container = chatScrollContainer.value
+  if (!container || restoreInFlightToken !== null) {
+    if (DIAG) diag.crumb('rd-cap', { i: rdInst, wf: wf.slice(-12), skip: container ? 'restoring' : 'no-container' }, true)
+    return
+  }
+  const byId = new Map(rounds.map(r => [r.session_id, r]))
+  const items: AnchorCandidate[] = []
+  for (const el of container.querySelectorAll<HTMLElement>(READING_ANCHOR_SELECTOR)) {
+    const rect = el.getBoundingClientRect()
+    const blockKey = el.getAttribute('data-timeline-key')
+    if (blockKey) {
+      items.push({ kind: 'block', key: blockKey, ms: Date.parse(el.getAttribute('data-timeline-at') ?? ''), top: rect.top, bottom: rect.bottom })
+      continue
+    }
+    const id = el.id.slice('session-'.length)
+    const round = byId.get(id)
+    if (round) items.push({ kind: 'round', key: id, ms: Date.parse(round.created_at), top: rect.top, bottom: rect.bottom })
+  }
+  if (!items.some(it => it.bottom > it.top)) {
+    // 一个量得到高度的条目都没有：容器被隐藏 / 还是骨架，不是用户读过的样子
+    if (DIAG) diag.crumb('rd-cap', { i: rdInst, wf: wf.slice(-12), skip: 'unmeasurable', n: items.length }, true)
+    return
+  }
+  const atBottom = readingAtBottom(container)
+  const picked = atBottom ? null : pickAnchor(items, container.getBoundingClientRect().top)
+  if (DIAG) diag.crumb('rd-cap', { i: rdInst, wf: wf.slice(-12), bottom: atBottom, key: picked?.anchor.key.slice(-16) ?? '', off: picked ? Math.round(picked.offset) : 0, n: items.length }, true)
+  readingMemory.remember({
+    wf,
+    atBottom,
+    anchor: picked?.anchor ?? null,
+    offset: picked?.offset ?? 0,
+    pendingId: latestPendingId(rounds),
+    awayMs: atBottom ? null : awayCursor.value,
+    savedAt: Date.now(),
+  })
+}
+
+/**
+ * 把一个会话的阅读位置还原回来。异步：锚点在窗口之外时要先取回正文、撑开窗口（与搜索命中 / 右侧轨同一套「摆出来」），
+ * 等待期间用户（或别的调用）又发起了定位、或者换了会话，令牌就变了，这里放弃，不去盖掉它。
+ * 锚点的条目找不到了（被删、摞重新分过）就落到「不晚于它的最近一轮」；什么都找不到就贴底（和没有记忆时一样）。
+ */
+async function restoreReading(snap: ReadingSnap, token: number): Promise<void> {
+  const wf = snap.wf
+  const stale = () => token !== arrivalToken || currentWorkflowId.value !== wf
+  const bottomUnlessStale = () => {
+    if (DIAG) diag.crumb('rd-restore', { i: rdInst, wf: wf.slice(-12), how: stale() ? 'stale' : 'bottom' }, true)
+    if (!stale()) scrollToBottom(false)
+  }
+  restoreInFlightToken = token
+  try {
+    const anchor = snap.anchor
+    if (!anchor) return bottomUnlessStale()
+    beginJump(true) // 让位期 + 作废「贴着底部」的旧标记（先头的内容还停在上一个会话的滚动位置上）
+    let target: { kind: 'round'; id: string } | { kind: 'block'; key: string } | null = null
+    let offset = snap.offset
+    if (anchor.kind === 'block') {
+      const isStack = anchor.key.startsWith(STACK_KEY_PREFIX)
+      const entryKey = isStack ? anchor.key.slice(STACK_KEY_PREFIX.length) : anchor.key
+      // 摞原来是收着的就原样摆回去，不替用户展开
+      const found = await revealEntry(entryKey, { keepArrival: true, expand: !isStack })
+      if (stale()) return
+      if (found) target = { kind: 'block', key: found.block.key }
+    } else if (props.conversationRounds.some(r => r.session_id === anchor.key)) {
+      target = { kind: 'round', id: anchor.key }
+    }
+    if (!target) {
+      // 条目没了：落到时间上最近的上一轮，偏移作废（那是另一个条目的）
+      const id = Number.isFinite(anchor.ms) ? nearestRoundBefore(props.conversationRounds, anchor.ms) : null
+      if (!id) return bottomUnlessStale()
+      target = { kind: 'round', id }
+      offset = 0
+    }
+    const goal = target
+    if (goal.kind === 'round') {
+      const rounds = props.conversationRounds
+      const idx = rounds.findIndex(r => r.session_id === goal.id)
+      const count = windowToShow(rounds.length, idx, visibleRoundsCount.value, 5)
+      if (count > visibleRoundsCount.value) {
+        await growWindowTo(count)
+        if (stale()) return
+      }
+    }
+    const container = chatScrollContainer.value
+    const find = (): HTMLElement | null => {
+      if (!container) return null
+      if (goal.kind === 'round') return document.getElementById(`session-${goal.id}`)
+      return container.querySelector<HTMLElement>(`[data-timeline-key="${attrQuote(goal.key)}"]`)
+    }
+    // 窗口撑开 / 摞展开之后下一帧才有 DOM；再给两帧兜底（与 scrollToEntry 同一个做法）
+    let el: HTMLElement | null = null
+    for (let i = 0; i < 3 && !el; i++) {
+      await nextTick()
+      if (stale()) return
+      el = find()
+      if (!el) await new Promise<void>(resolve => requestAnimationFrame(() => resolve()))
+      if (stale()) return
+    }
+    if (!container || !el) return bottomUnlessStale()
+    // 摆回去：钉的是这一条内容的偏移，不是 scrollTop；之后几帧里占位高度换成真实高度、版面变了，每帧再摆回去，直到安静（用户一动手立刻放手）
+    holdAnchor(container, el, offset)
+    if (DIAG) diag.crumb('rd-restore', { i: rdInst, wf: wf.slice(-12), how: 'placed', off: Math.round(offset), st: Math.round(container.scrollTop) }, true)
+    const scrolledUp = !readingAtBottom(container)
+    isScrolledUp.value = scrolledUp
+    emit('scroll-state-change', scrolledUp)
+    if (scrolledUp && snap.awayMs !== null) {
+      // 接着数「离开底部之后的新动态」：不是现在才开始数（那样离开期间到的消息全算看过了）
+      awayCursor.value = snap.awayMs
+      scheduleRecountNewBelow()
+    }
+  } finally {
+    if (restoreInFlightToken === token) restoreInFlightToken = null
+  }
+}
+
+/**
+ * 点侧栏选中一个会话之后的落点（FeedbackView.handleSelectItem 在会话加载完成之后调，替代它自己的 scrollToSession / scrollToBottom）：
+ *  · 切到了另一个会话（switched）：切换工作流的 watch 已经按阅读记忆安排好了位置——离开时停在中间的还原、停在底部的贴底，这里不再动；
+ *    只有「没有记忆」或「出现了没读过的新提问」（策略 default）才照老规则：有待答复的轮次就去它的卡头（瞬时到位，
+ *    不再平滑飞过几万像素），没有就贴底；
+ *  · 点的还是正在看的会话：老行为不变，有待答复的飞到卡头，没有就贴底。
+ * wf 是调用方点的那个会话：等待期间用户又点了别的（当前已经不是它），就放弃，别把位置拽到上一次点击的去处。
+ */
+function arrive(opts: { wf?: string | null; switched: boolean; pendingSessionId: string | null }) {
+  if (opts.wf && currentWorkflowId.value && opts.wf !== currentWorkflowId.value) return
+  if (opts.switched) {
+    const a = lastArrival
+    if (a && a.wf === currentWorkflowId.value && a.plan !== 'default') return
+  }
+  if (DIAG) diag.crumb('rd-arrive', { i: rdInst, wf: String(opts.wf ?? '').slice(-12), switched: opts.switched, pending: !!opts.pendingSessionId, last: lastArrival?.plan ?? 'none', cur: currentWorkflowId.value?.slice(-12) ?? 'none' }, true)
+  if (opts.pendingSessionId) void scrollToSession(opts.pendingSessionId, { instant: opts.switched })
+  else scrollToBottom(false)
+}
+
+watch(() => props.conversationRounds, (newRounds, oldRounds) => {
   const targetWId = newRounds.length > 0 ? (newRounds[0].workflow_id || newRounds[0].session_id) : null
   // 列表变了（切换工作流 / 整表到了 / 事件补丁）：稍后在空闲时预取下一批轮次的正文（#169 第二期，去抖，没有轻量行时什么也不做）
   schedulePrefetch()
 
   // 1. 如果切换了不同的 Workflow 或首次载入：彻底重置未读计数，并记录已知 session_id 集合
   if (targetWId !== currentWorkflowId.value) {
+    // 切走之前先记下它读到哪（这时 DOM 还是它的，下面的重置还没动任何东西）
+    if (currentWorkflowId.value && oldRounds) captureReading(currentWorkflowId.value, oldRounds)
     currentWorkflowId.value = targetWId
     previewSearch.close() // 搜索面板是按工作流搜的，换了工作流就关掉
     clearAway()
     visibleRoundsCount.value = INITIAL_VISIBLE_ROUNDS
     boundaryRounds.value = new Set()
-    // 末尾渐进渲染也从头来：撤掉上一个工作流还没补完的批次，起点重新钉（见 watch(() => tailBlocks…) 与 lib/tailWindow）
+    // 间隙窗口（末尾与各个间隙）也从头来：撤掉上一个工作流还没补完的批次，钉子清空后按新工作流的块立刻重新钉（见 syncGapPins 与 lib/gapWindow）
     cancelTailFill()
-    tailPinnedKey.value = null
-    tailPinEntryKey.value = ''
-    tailPinIndex.value = 0
-    tailExpandAll.value = false
+    for (const key of Object.keys(gapPins)) delete gapPins[key]
+    gapExpandAll.clear()
+    tailSnap = null
     tailChainLeft = TAIL_CHAIN_BATCHES
     tailProbeMuteUntil = 0
     tailLastScrollTop = -1
+    syncGapPins()
     if (DIAG) diag.crumb('open', { wf: String(targetWId ?? '').slice(0, 24), rounds: newRounds.length, ...diag.mem(true) }, true)
     knownSessionIds.value = new Set(newRounds.map(r => r.session_id))
+    // 到达策略（#402）：记得离开时停在中间的还原，停在底部的贴底，没有记忆 / 出现了没读过的新提问走老规则（贴底；待答复的去卡头由 arrive 接手）
+    const snap = targetWId ? readingMemory.recall(targetWId) : undefined
+    const plan = planArrival(snap, latestPendingId(newRounds))
+    lastArrival = targetWId ? { wf: targetWId, plan } : null
+    const token = ++arrivalToken
+    if (DIAG) diag.crumb('rd-plan', { i: rdInst, wf: String(targetWId ?? '').slice(-12), plan, snap: snap ? (snap.atBottom ? 'bottom' : (snap.anchor?.key.slice(-16) ?? 'no-anchor')) : 'none', rounds: newRounds.length, token }, true)
     nextTick(() => {
-      scrollToBottom(false)
+      // 号变了 = 这之间已经有人（显式的滚到某一轮 / 到底部 / 搜索命中……）定了位置，不再替它们做决定
+      if (token === arrivalToken) {
+        if (plan === 'restore' && snap) void restoreReading(snap, token)
+        else scrollToBottom(false)
+      }
       setupTopObserver()
-      scheduleTailFill() // 新工作流的起点已钉好（pre 时机）；起点数字与上一个工作流恰好相同时 watch(tailStart) 不会响，这里兜底
+      scheduleGapFill() // 新工作流的起点已钉好（pre 时机）；起点签名与上一个工作流恰好相同时 watch(hiddenGapSignature) 不会响，这里兜底
     })
     return
   }
@@ -1304,7 +1602,11 @@ function formatDateTimeCustom(dateStr?: string): string {
   }
 }
 
-async function scrollToSession(sessionId: string) {
+/**
+ * 滚到某一轮的卡片开头（含分页扩窗与高亮）。opts.instant：瞬时到位、不做平滑滚动——
+ * 切到一个新的待答复会话时用（#402）：待答复卡可以有几万像素高，平滑滚动要一秒多、一路飞过去，看上去就是「向上跳了非常多」。
+ */
+async function scrollToSession(sessionId: string, opts: { instant?: boolean } = {}) {
   const targetIdx = props.conversationRounds.findIndex(s => s.session_id === sessionId)
   if (targetIdx === -1) return
   beginJump()
@@ -1330,7 +1632,7 @@ async function scrollToSession(sessionId: string) {
   const attemptScroll = () => {
     const el = document.getElementById(`session-${sessionId}`)
     if (el) {
-      el.scrollIntoView({ behavior: 'smooth', block: 'start' })
+      el.scrollIntoView({ behavior: opts.instant ? 'instant' : 'smooth', block: 'start' })
       settleScroll(chatScrollContainer.value, el, { onSettled: armHighlight })
       armHighlight()
     }
@@ -1349,6 +1651,7 @@ async function scrollToSession(sessionId: string) {
 // 之后的复核只在离底部还有距离、且用户没有在这期间表达「向上看」时才写（#186 C1）。
 // smooth 只决定复核的方式：true（点按钮）250 ms 后一次；false（首次载入 / 刷新 / 切换会话）下两帧各一次（D-142）。
 function scrollToBottom(smooth = true) {
+  arrivalToken++ // 显式到底部：还没做完的位置还原作废（#402）
   lastUpIntentAt = null
   isScrolledUp.value = false
   clearAway()
@@ -1409,15 +1712,18 @@ function flashElement(container: HTMLElement, el: HTMLElement) {
 //   · 确认项 → 先把它「摆出来」（扩窗、展开所在的摞）、等卡挂载，再走 confirmStore.focusRef（与「待答复」徽标 / Q 引用同一条路：滚到卡并亮边框）；
 //   · 其余顶层条目（追加 / 通知 / 任务进展 / 决策汇总）→ 摆出来后滚到那一块并闪一下；
 //   · 认不出卡的（事件、已被收走的条目）→ 落到时间上最近的上一轮。
-const previewSearch = usePreviewSearch()
+// （previewSearch 本身声明在文件前面，见 settingsStore 之后：切换工作流的 watch 在 setup 里就要用它。）
 
-/** 把条目所在的位置「摆出来」：窗口撑到它所在的间隙、它所在的摞展开（只改状态，不滚动）。返回它所在的块；找不到返回 null。 */
-async function revealEntry(entryKey: string) {
+/**
+ * 把条目所在的位置「摆出来」：窗口撑到它所在的间隙、它所在的摞展开（只改状态，不滚动）。返回它所在的块；找不到返回 null。
+ * opts.keepArrival：位置还原自己摆目标用，不作废还没做完的到达定位（见 beginJump）；opts.expand=false：摞不展开（还原时目标本来就是一摞收着的卡，原样摆回去）。
+ */
+async function revealEntry(entryKey: string, opts: { keepArrival?: boolean; expand?: boolean } = {}) {
   let found = findEntryBlock(timelineBlocks.value, entryKey)
   if (!found) return null
-  beginJump()
-  // 在末尾的块可能还没渲染（渐进渲染，#169 第三期）：先让它露出来
-  if (found.gapKey === TIMELINE_TAIL_KEY) revealTailBlock(found.block.key)
+  beginJump(opts.keepArrival)
+  // 间隙窗口里还没渲染的块（末尾 #169 第三期、其它间隙 #353）：先让它露出来
+  revealGapBlock(found.gapKey, found.block.key)
   const roundId = roundIdOfGap(found.gapKey)
   if (roundId) {
     const idx = props.conversationRounds.findIndex(s => s.session_id === roundId)
@@ -1427,9 +1733,10 @@ async function revealEntry(entryKey: string) {
       await growWindowTo(count)
       found = findEntryBlock(timelineBlocks.value, entryKey)
       if (!found) return null
+      revealGapBlock(found.gapKey, found.block.key) // 等待期间块的分摞可能变了：再确认一遍它在窗口里
     }
   }
-  if (found.block.type === 'stack' && !expandedStacks.value.has(found.block.key)) {
+  if (opts.expand !== false && found.block.type === 'stack' && !expandedStacks.value.has(found.block.key)) {
     expandedStacks.value = new Set([...expandedStacks.value, found.block.key])
   }
   return found
@@ -1512,20 +1819,21 @@ function handleScroll() {
   // 停在底部才计「看过了」的时间；离开底部就取消（E-c2）
   previewUnread.touch()
 
-  // 末尾还有没渲染的块：用户向上够到插入点附近就不等空闲、立刻补齐（#169 第三期；补齐完成后 tailStart 为 0，这里一次比较就返回）。
+  // 有间隙还有没渲染的块（末尾 #169 第三期、其它间隙 #353）：用户向上够到插入点附近就不等空闲、立刻补齐（补齐完成后没有隐藏块的间隙，这里一次比较就返回）。
   // 只看向上的滚动（#287）：点「展开更多」之后往下读新展开的内容、或浏览器的滚动锚定在补齐之后补偿位移，都是 scrollTop 变大，
   // 不是在向插入点够——它们不该再引出一批（否则点一次就连环展开，「一次只补一批」的承诺落空）
   // 诊断开关 tailfill 关着（#290，?rm_diag=off 之后才走这里）：#287 之前的做法——每次滚动都探测
   const movedUp = !TAIL_BOUNDED || tailLastScrollTop < 0 || scrollTop < tailLastScrollTop - 0.5
   tailLastScrollTop = scrollTop
   if (DIAG) diagScrollCrumb(chatScrollContainer.value)
-  if (tailStart.value > 0 && movedUp) probeTailFill()
+  if (hiddenGapKeys.value.length > 0 && movedUp) probeGapFill()
 }
 
 defineExpose({
   scrollToBottom,
   scrollByDelta,
-  scrollToSession
+  scrollToSession,
+  arrive
 })
 </script>
 
@@ -1537,9 +1845,20 @@ defineExpose({
       其余各自单独一块——您的话、智能体的话、还没答复的提问 / 授权、恢复胶囊永远摊开。
       在「轮次之间」与「末尾」两处用 <ReuseGap> 渲染，这里只定义一次。
     -->
-    <DefineGap v-slot="{ blocks, cv }">
+    <DefineGap v-slot="{ blocks, cv, gapKey }">
+      <!-- 间隙窗口（#353）：不是末尾的间隙（末尾的细条在它自己的容器里）还有没渲染的块时，顶部画一条细条；向上滚动够到它会自动展开 -->
+      <PreviewGapBar
+        v-if="TAIL_BAR && gapKey !== TIMELINE_TAIL_KEY && gapStartOf(gapKey) > 0"
+        :gap-key="gapKey"
+        :hidden-blocks="gapStartOf(gapKey)"
+        :total-blocks="gapBlocksOf(gapKey).length"
+        :hidden-entries="gapHiddenEntries(gapKey)"
+        :expanding="gapExpandAll.has(gapKey)"
+        @more="expandGapMore(gapKey)"
+        @all="expandGapAll(gapKey)"
+      />
       <!-- 每一块外包一层只带标记的 div（key / 种类 / 提交时间）：e2e 与排障据此核对「整条流是不是按提交时间排的」；摞取第一张卡的时间 -->
-      <!-- 同一个根节点上再挂 data-rail-*（种类 / 状态 / 标题 / 时间）：右侧轨据此量位置、画刻度（#120 阶段 2） -->
+      <!-- 同一个根节点上再挂 data-rail-*（种类 / 状态 / 标题 / 时间）：右侧轨据此量位置、画刻度（#120 阶段 2）；data-gap-key = 所在间隙（补齐时找「已渲染的第一块」用） -->
       <template v-for="block in blocks" :key="block.key">
       <!-- 日期分隔（E-b）：新的一天的第一个条目前面；轮次里面的块不在 dayMarks 里，所以不会出现 -->
       <PreviewDateSeparator v-if="dayMarks[block.key]" :label="dayMarks[block.key]" />
@@ -1547,6 +1866,7 @@ defineExpose({
       <PreviewUnreadDivider v-if="unreadMarkKey === block.key" />
       <div
         :data-timeline-key="block.key"
+        :data-gap-key="gapKey"
         :data-timeline-kind="block.type === 'stack' ? 'stack' : block.entry.kind"
         :data-timeline-at="block.type === 'stack' ? block.entries[0].at : block.entry.at"
         v-bind="railDomAttrs(railMetaOfBlock(block))"
@@ -1568,6 +1888,7 @@ defineExpose({
           v-else-if="block.entry.kind === 'inbox'"
           :q="block.entry.q"
           @revoke="emit('revoke-queued', block.entry.q.id)"
+          @requeue="emit('requeue-queued', block.entry.q.id)"
         />
         <CapsuleMarker
           v-else-if="block.entry.kind === 'capsule'"
@@ -1680,7 +2001,7 @@ defineExpose({
           轮次之间的所有条目（您的追加 / 智能体的进度通知 / 任务进展卡 / 确认与授权卡 / 文档决策汇总 / 恢复胶囊）：
           合并成一条按提交时间排序的流再渲染；连续的卡片叠成一摞（#52 / #105）。
         -->
-        <ReuseGap :blocks="timelineBlocks[session.session_id] || []" />
+        <ReuseGap :blocks="visibleGapBlocks(session.session_id)" :gap-key="session.session_id" />
         <!-- 日期分隔（E-b）：这一轮是新的一天的第一个条目时，画在它（以及它的「期间有新提交」分隔条）前面 -->
         <PreviewDateSeparator v-if="dayMarks[session.session_id]" :label="dayMarks[session.session_id]" />
         <!-- 期间有新提交：相邻两轮都带哈希且不同才出现 -->
@@ -1729,7 +2050,7 @@ defineExpose({
 
           <!-- 提问与回复之间发生的追加 / 通知 / 卡片：按时间夹在中间，不再统一排到整张卡之后（#118） -->
           <div v-if="(timelineBlocks[inRoundKey(session.session_id)] || []).length" class="space-y-3" data-testid="in-round-gap">
-            <ReuseGap :blocks="timelineBlocks[inRoundKey(session.session_id)] || []" />
+            <ReuseGap :blocks="visibleGapBlocks(inRoundKey(session.session_id))" :gap-key="inRoundKey(session.session_id)" />
           </div>
 
           <!--
@@ -1797,7 +2118,7 @@ defineExpose({
             </template>
           </div>
           <!-- cv 要写成 :cv="true"：createReusableTemplate 的 ReuseGap 没有声明属性，裸写 cv 传进去的是空串（假值），通知卡一条都不会套 -->
-          <ReuseGap :blocks="visibleTailBlocks" :cv="true" />
+          <ReuseGap :blocks="visibleTailBlocks" :gap-key="TIMELINE_TAIL_KEY" :cv="true" />
         </div>
 
         <!--

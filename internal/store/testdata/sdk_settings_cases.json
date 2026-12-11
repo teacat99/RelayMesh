@@ -1,0 +1,377 @@
+{
+ "_comment": "SDK 设置校验的共用用例（#384 二期）：Go 的 store.NormalizeSDKMirror / NormalizeSDKHubURL 与前端 lib/terminal/sdkBridge.ts 的 mirrorNameProblem / mirrorPrefixProblem / hubUrlProblem 读同一份。ok 是服务端（Go）的裁决，Go 测试逐条核对；前端是它的子集：ok=true 的前端必须也放行（界面绝不拒绝服务端会接受的写法），ok=false 的前端必须拒绝，除非标了 defer（留给服务端去拒绝）。want 是 Go 规整后的结果（只有 Go 核对）。",
+ "mirror_names": [
+  {
+   "in": "fast",
+   "ok": true
+  },
+  {
+   "in": "ok1",
+   "ok": true
+  },
+  {
+   "in": "A.b_c-1",
+   "ok": true
+  },
+  {
+   "in": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+   "ok": true
+  },
+  {
+   "in": " fast ",
+   "ok": true
+  },
+  {
+   "in": "-x",
+   "ok": false
+  },
+  {
+   "in": ".x",
+   "ok": false
+  },
+  {
+   "in": "_x",
+   "ok": false
+  },
+  {
+   "in": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+   "ok": false
+  },
+  {
+   "in": "",
+   "ok": false
+  },
+  {
+   "in": " ",
+   "ok": false
+  },
+  {
+   "in": "a b",
+   "ok": false
+  },
+  {
+   "in": "github",
+   "ok": false
+  },
+  {
+   "in": "GITHUB",
+   "ok": false
+  },
+  {
+   "in": "auto",
+   "ok": false
+  },
+  {
+   "in": "Auto",
+   "ok": false
+  },
+  {
+   "in": "a=b",
+   "ok": false
+  },
+  {
+   "in": "名字",
+   "ok": false
+  },
+  {
+   "in": "a/b",
+   "ok": false
+  }
+ ],
+ "mirror_prefixes": [
+  {
+   "in": "https://mirror.example.com/",
+   "ok": true,
+   "want": "https://mirror.example.com/"
+  },
+  {
+   "in": "https://mirror.example.com",
+   "ok": true,
+   "want": "https://mirror.example.com/"
+  },
+  {
+   "in": "https://mirror.example.com/gh",
+   "ok": true,
+   "want": "https://mirror.example.com/gh/"
+  },
+  {
+   "in": "https://mirror.example.com/gh/",
+   "ok": true,
+   "want": "https://mirror.example.com/gh/"
+  },
+  {
+   "in": "https://mirror.example.com:8443/x/",
+   "ok": true,
+   "want": "https://mirror.example.com:8443/x/"
+  },
+  {
+   "in": "https://Mirror.Example.COM/",
+   "ok": true,
+   "want": "https://Mirror.Example.COM/"
+  },
+  {
+   "in": "https://mirror.example.com/%25x/",
+   "ok": true,
+   "want": "https://mirror.example.com/%25x/"
+  },
+  {
+   "in": "https://x.example.com./",
+   "ok": true,
+   "want": "https://x.example.com./"
+  },
+  {
+   "in": "  https://mirror.example.com/  ",
+   "ok": true,
+   "want": "https://mirror.example.com/"
+  },
+  {
+   "in": "http://mirror.example.com/",
+   "ok": false
+  },
+  {
+   "in": "ftp://mirror.example.com/",
+   "ok": false
+  },
+  {
+   "in": "https://",
+   "ok": false
+  },
+  {
+   "in": "",
+   "ok": false
+  },
+  {
+   "in": " ",
+   "ok": false
+  },
+  {
+   "in": "mirror.example.com",
+   "ok": false
+  },
+  {
+   "in": "https://127.0.0.1/",
+   "ok": false
+  },
+  {
+   "in": "https://[::1]/",
+   "ok": false
+  },
+  {
+   "in": "https://localhost/",
+   "ok": false
+  },
+  {
+   "in": "https://x.localhost/",
+   "ok": false
+  },
+  {
+   "in": "https://x.local/",
+   "ok": false
+  },
+  {
+   "in": "https://x.internal/",
+   "ok": false
+  },
+  {
+   "in": "https://x.lan/",
+   "ok": false
+  },
+  {
+   "in": "https://x.home.arpa/",
+   "ok": false
+  },
+  {
+   "in": "https://x.localdomain/",
+   "ok": false
+  },
+  {
+   "in": "https://user:pw@mirror.example.com/",
+   "ok": false
+  },
+  {
+   "in": "https://mirror.example.com/?t=1",
+   "ok": false
+  },
+  {
+   "in": "https://mirror.example.com/#f",
+   "ok": false
+  },
+  {
+   "in": "https://mirror.example.com/a b/",
+   "ok": false
+  },
+  {
+   "in": "https://mirror.example.com/a'b/",
+   "ok": false
+  },
+  {
+   "in": "https://mirror.example.com/$(id)/",
+   "ok": false
+  },
+  {
+   "in": "https://mirror.example.com/`id`/",
+   "ok": false
+  },
+  {
+   "in": "https://mirror.example.com/a\\b/",
+   "ok": false
+  },
+  {
+   "in": "https://mirror.example.com/\"x/",
+   "ok": false
+  },
+  {
+   "in": "https://mirror.example.com/a\tb/",
+   "ok": false
+  },
+  {
+   "in": "https://mirror.example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "ok": false
+  }
+ ],
+ "hub_urls": [
+  {
+   "in": "",
+   "ok": true,
+   "want": ""
+  },
+  {
+   "in": "  ",
+   "ok": true,
+   "want": ""
+  },
+  {
+   "in": "https://hub.example.com",
+   "ok": true,
+   "want": "https://hub.example.com"
+  },
+  {
+   "in": "https://hub.example.com/",
+   "ok": true,
+   "want": "https://hub.example.com"
+  },
+  {
+   "in": "http://192.168.1.5:18775",
+   "ok": true,
+   "want": "http://192.168.1.5:18775"
+  },
+  {
+   "in": "http://127.0.0.1:18794/",
+   "ok": true,
+   "want": "http://127.0.0.1:18794"
+  },
+  {
+   "in": "https://hub.example.com/a/b/",
+   "ok": true,
+   "want": "https://hub.example.com/a/b"
+  },
+  {
+   "in": "https://[::1]:8443",
+   "ok": true,
+   "want": "https://[::1]:8443"
+  },
+  {
+   "in": "HTTPS://Hub.Example.com",
+   "ok": true,
+   "want": "https://Hub.Example.com"
+  },
+  {
+   "in": " https://hub.example.com:443/rm  ",
+   "ok": true,
+   "want": "https://hub.example.com:443/rm"
+  },
+  {
+   "in": "https://hub.example.com\n",
+   "ok": true,
+   "want": "https://hub.example.com"
+  },
+  {
+   "in": "hub.example.com",
+   "ok": false
+  },
+  {
+   "in": "//hub.example.com",
+   "ok": false
+  },
+  {
+   "in": "ftp://hub.example.com",
+   "ok": false
+  },
+  {
+   "in": "https://",
+   "ok": false
+  },
+  {
+   "in": "https://u@hub.example.com",
+   "ok": false
+  },
+  {
+   "in": "https://u:p@hub.example.com",
+   "ok": false
+  },
+  {
+   "in": "https://hub.example.com?x=1",
+   "ok": false
+  },
+  {
+   "in": "https://hub.example.com/#f",
+   "ok": false
+  },
+  {
+   "in": "https://hub.example.com/a b",
+   "ok": false
+  },
+  {
+   "in": "https://hub.example.com/a'b",
+   "ok": false
+  },
+  {
+   "in": "https://hub.example.com/$(id)",
+   "ok": false
+  },
+  {
+   "in": "https://hub.example.com/a;b",
+   "ok": false
+  },
+  {
+   "in": "https://hub.example.com:0",
+   "ok": false
+  },
+  {
+   "in": "https://hub.example.com:70000",
+   "ok": false
+  },
+  {
+   "in": "https://hub_example.com",
+   "ok": false
+  },
+  {
+   "in": "https://hub.example.com/%27",
+   "ok": false
+  },
+  {
+   "in": "https://hub.example.com/..;/x",
+   "ok": false
+  },
+  {
+   "in": "mailto:a@b.c",
+   "ok": false
+  },
+  {
+   "in": "https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.com",
+   "ok": false
+  },
+  {
+   "in": "https://hub.example.com/a\nb",
+   "ok": false
+  },
+  {
+   "in": "javascript:alert(1)",
+   "ok": false
+  },
+  {
+   "in": "https://hub.example.com/a\u0000b",
+   "ok": false
+  }
+ ]
+}

@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { terminalApi, toApiError, type LauncherRunPlan, type SessionLaunchersView } from '../api/terminal'
+import { withStopRequest, withoutStopRequest, type StopRequests } from '../lib/terminal/launcherRun'
 import { sessionLaunchersPollDelay } from '../lib/terminal/sessionLaunchers'
 import { useTerminalStore } from './terminal'
 
@@ -13,6 +14,11 @@ export const useSessionLaunchersStore = defineStore('sessionLaunchers', () => {
   /** 工作流 → 正在提交运行的预设编号（提交要先解锁、再等服务端接收，期间不允许再点）。 */
   const submitting = ref<Record<string, string>>({})
   const unsupported = ref(false)
+  /**
+   * 发出过「停止」的运行：运行编号 → 发出的时刻（#408）。放在 store 里，会话页底部的「停止」与启动器清单里的「停止」才共用同一份
+   * 「停止中…」：在一处点了，另一处也立刻写停止中。条目只在按钮判断「停止中」时用，过了上限就没有意义了（下一次发出时顺手清掉）。
+   */
+  const stopRequests = ref<StopRequests>({})
 
   const seq: Record<string, number> = {}
 
@@ -95,5 +101,23 @@ export const useSessionLaunchersStore = defineStore('sessionLaunchers', () => {
     }
   }
 
-  return { views, submitting, unsupported, refresh, startPolling, stopPolling, run }
+  /**
+   * 停止一次进行中的预设运行（#408）：只需要登录，不需要解锁（停止没有扩大任何权限）。
+   * 先登记「停止中」让按钮立刻有反应，再请求；请求没发出去（网络、服务端拒绝）就撤销登记并抛出，按钮回到可点。
+   * 请求成功不等于运行已结束：主机收到后要让智能体收尾，结束要几秒，之后由轮询把视图读新；这里先读一次，
+   * 取消待批准的运行（撤回）是当场结束的，马上就能看到。
+   */
+  async function stop(runId: string, wf?: string): Promise<void> {
+    stopRequests.value = withStopRequest(stopRequests.value, runId, Date.now())
+    try {
+      await useTerminalStore().cancelOtherRun(runId)
+    } catch (e) {
+      stopRequests.value = withoutStopRequest(stopRequests.value, runId)
+      throw e
+    } finally {
+      if (wf) await refresh(wf)
+    }
+  }
+
+  return { views, submitting, unsupported, stopRequests, refresh, startPolling, stopPolling, run, stop }
 })

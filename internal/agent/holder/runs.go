@@ -2,6 +2,7 @@ package holder
 
 import (
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +14,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/teacat99/RelayMesh/v2/internal/agent/runlog"
+	"github.com/teacat99/RelayMesh/v2/internal/procstats"
+	"github.com/teacat99/RelayMesh/v2/internal/recordcrypt"
 	"github.com/teacat99/RelayMesh/v2/internal/termproto"
 )
 
@@ -83,6 +86,11 @@ type ExecOptions struct {
 	Harden func(dir string) error
 	// Resolve 解析 shell；为空时使用平台默认实现（测试里可替换）。
 	Resolve func(name string) (execSpec, error)
+	// StatsSampler / StatsEvery / StatsHeartbeat 只给测试替换（#407）：采样函数（nil = 读 /proc）、采样间隔（0 = 用 run 帧里的 stats_sec）、
+	// 「至少隔多久写一行」（0 = 默认 1 分钟，负数 = 关）。
+	StatsSampler   func(pgid int) (procstats.GroupStats, bool)
+	StatsEvery     time.Duration
+	StatsHeartbeat time.Duration
 }
 
 // runSink 是运行事件的去向：当前接着的控制端。
@@ -113,6 +121,8 @@ type ExecManager struct {
 
 	started     atomic.Bool
 	liveDropped atomic.Int64
+	// encNote 记着上一次应用的加密状态，只在状态变化时写日志（策略会被反复下发）。
+	encNote atomic.Value
 }
 
 // NewExecManager 创建运行管理器。存储目录打不开时记录日志并让运行以 exec_unavailable 失败，而不是让整个守护进程起不来。
@@ -179,6 +189,41 @@ func (m *ExecManager) Info() *termproto.ExecInfo {
 
 // Store 返回输出存储（可能为 nil）。
 func (m *ExecManager) Store() *runlog.Store { return m.store }
+
+// ApplyPolicy 应用服务端策略里与运行输出有关的部分：记录加密接收方（#329 第 2 期）。
+// 与终端记录共用同一把 Hub 公钥：开着加密时，此后开始的运行只以密文落盘（输出文件与元信息里的敏感字段），
+// 主机解不开，只有 Hub 解得开；公钥无效时绝不退回明文落盘（命令照跑，输出只在内存里保留）。
+// 已经开始的运行保持开始时的形态。
+func (m *ExecManager) ApplyPolicy(p termproto.Policy) {
+	if m == nil || m.store == nil {
+		return
+	}
+	var r *recordcrypt.Recipient
+	var encErr, note string
+	if p.RecEnc != nil {
+		rec, err := recipientFromPolicy(p.RecEnc)
+		if err != nil {
+			encErr = err.Error()
+			note = "invalid:" + encErr
+		} else {
+			r = &rec
+			note = "on:" + recordcrypt.KIDHex(rec.KID)
+		}
+	}
+	m.store.SetEnc(r, encErr)
+	prev, _ := m.encNote.Swap(note).(string)
+	if prev == note {
+		return
+	}
+	switch {
+	case encErr != "":
+		m.logf("服务端下发的加密公钥无效，之后开始的模型运行只在内存里保留输出（不会退回写明文）: %s", termproto.SanitizeText(encErr, 120))
+	case r != nil:
+		m.logf("模型运行输出加密已启用：此后开始的运行只有 Hub 解得开（密钥指纹 %s）", recordcrypt.KIDHex(r.KID))
+	case prev != "":
+		m.logf("模型运行输出加密已关闭（服务端不再要求）：此后开始的运行为明文")
+	}
+}
 
 // SetSink 设置运行事件的去向；nil 表示当前没有控制端。
 func (m *ExecManager) SetSink(s runSink) {
@@ -334,7 +379,7 @@ func (m *ExecManager) StartRun(req termproto.Run) *termproto.RunFailed {
 		return m.failed(req.ID, termproto.RunFailCwd, "工作目录不存在、不是目录或不是绝对路径")
 	}
 
-	ar := &activeRun{m: m, id: req.ID}
+	ar := &activeRun{m: m, id: req.ID, killGrace: m.runKillGrace(req)}
 	// 初始化期间持有 ar.kmu：同时到来的取消 / 对账 / 刷新会等到进程信息就绪，而不是看到半成品。
 	// 加锁顺序：ar.kmu → m.mu（任何地方都不在持有 m.mu 时去拿 ar.kmu）。
 	ar.kmu.Lock()
@@ -381,7 +426,15 @@ func (m *ExecManager) StartRun(req termproto.Run) *termproto.RunFailed {
 	c := exec.Command(spec.Path, args...)
 	c.Dir = cwd
 	c.Env = spec.Env
-	c.Stdout = &runWriter{ar: ar, stream: termproto.StreamStdout}
+	// 资源采样（#407）：run 帧要求了、本机采得了才把 stdout 包一层（用来在行边界上写 rm_stats 行）；没要求时 stdout 一个字节都不包。
+	var stdout io.Writer = &runWriter{ar: ar, stream: termproto.StreamStdout}
+	var stats *runStats
+	statsEvery := m.statsInterval(req)
+	if statsEvery > 0 {
+		stats = newRunStats(stdout)
+		stdout = stats.out
+	}
+	c.Stdout = stdout
 	c.Stderr = &runWriter{ar: ar, stream: termproto.StreamStderr}
 	c.WaitDelay = runWaitDelay
 	prepareRunCmd(c, spec, cmd)
@@ -391,6 +444,10 @@ func (m *ExecManager) StartRun(req termproto.Run) *termproto.RunFailed {
 		return abort(termproto.RunFailSpawn, termproto.SanitizeText(err.Error(), 200))
 	}
 	ar.cmd, ar.pid, ar.startedMS = c, c.Process.Pid, startedAt.UnixMilli()
+	if stats != nil {
+		ar.stats = stats
+		m.startRunStats(stats, ar.pid, statsEvery, spec.Home)
+	}
 	w.SetStarted(ar.pid, spec.Name, cwd, startedAt)
 	ar.timer = time.AfterFunc(timeout, func() { ar.terminate(killTimeout, "timeout") })
 	pid := ar.pid
@@ -460,6 +517,19 @@ type activeRun struct {
 	reason    string
 	grace     *time.Timer
 	finished  bool
+	// killGrace 是这次运行被取消 / 超时时 SIGTERM 之后的宽限（#408）：Hub 在 run 帧里指定（termproto.Run.KillGraceMS），
+	// 没指定是守护进程的默认。StartRun 在持有 kmu 期间一次写好，之后只读。
+	killGrace time.Duration
+	// stats 是这次运行的资源采样（#407）；没开就是 nil。StartRun 在起 wait 协程之前写好，之后只有 wait 读。
+	stats *runStats
+}
+
+// runKillGrace 决定一次运行的取消宽限：run 帧里指定了就用指定的（封顶 termproto.MaxRunKillGraceMS），否则用守护进程的默认。
+func (m *ExecManager) runKillGrace(req termproto.Run) time.Duration {
+	if req.KillGraceMS <= 0 {
+		return m.o.KillGrace
+	}
+	return time.Duration(min(req.KillGraceMS, termproto.MaxRunKillGraceMS)) * time.Millisecond
 }
 
 // writer 返回输出写入器（运行尚在初始化时会等到它就绪）。
@@ -485,7 +555,13 @@ func (ar *activeRun) terminate(kind, reason string) {
 	}
 	ar.kind, ar.reason = kind, reason
 	pid := ar.pid
-	ar.grace = time.AfterFunc(ar.m.o.KillGrace, func() { terminateTree(pid, true) })
+	// 取消与超时用这次运行自己的宽限（Hub 可能给了更长的，#408）；守护进程自己停（shutdown）仍按默认——
+	// 它在等运行收尾落盘，等不起更久。
+	grace := ar.m.o.KillGrace
+	if kind != killShutdown {
+		grace = ar.killGrace
+	}
+	ar.grace = time.AfterFunc(grace, func() { terminateTree(pid, true) })
 	ar.kmu.Unlock()
 	terminateTree(pid, false)
 }
@@ -493,6 +569,8 @@ func (ar *activeRun) terminate(kind, reason string) {
 func (ar *activeRun) wait() {
 	err := ar.cmd.Wait()
 	ended := ar.m.now()
+	// 运行的输出已经收完：先停采样、关掉注入，再收尾落盘——结束之后不再往输出里添行（#407）。
+	ar.stats.stop()
 
 	ar.kmu.Lock()
 	ar.finished = true
@@ -556,6 +634,8 @@ func endFrame(m runlog.Meta) termproto.RunEnd {
 		T: termproto.TRunEnd, ID: m.ID, State: m.State, Code: m.Code, Signal: m.Signal, DurMS: m.DurMS,
 		OutBytes: m.Out.Total, ErrBytes: m.Err.Total, OutDropped: m.Out.Dropped(), ErrDropped: m.Err.Dropped(),
 		Out: m.InlineOut, Err: m.InlineErr, PrevHead: m.PrevHead, PrevTail: m.PrevTail, Reason: m.Reason,
+		// 加密写盘的运行：盘上的元信息没有明文的内联输出与预览，补报时把加密块原样带给 Hub（首次上报来自内存，没有这一块）。
+		Sealed: m.Enc,
 	}
 }
 
@@ -665,7 +745,20 @@ func (m *ExecManager) ServeRead(s runSink, r termproto.RunRead) {
 				}
 				return
 			}
-			remaining -= len(pg.Data)
+			// 落盘的加密输出只能整帧原样交出：页起点可能早于请求的偏移、终点可能超出剩余额度，由 Hub 解开后裁剪。
+			// 额度按请求方真正要的那部分扣（从请求偏移到页终点），而不是密文字节数。
+			consumed := len(pg.Data)
+			if pg.Sealed != nil {
+				from := off
+				if pg.Off > from {
+					from = pg.Off
+				}
+				consumed = 1
+				if pg.Next > from {
+					consumed = int(pg.Next - from)
+				}
+			}
+			remaining -= consumed
 			var flags byte
 			if pg.EOF {
 				flags |= termproto.RunFlagEOF
@@ -680,8 +773,13 @@ func (m *ExecManager) ServeRead(s runSink, r termproto.RunRead) {
 			if last {
 				flags |= termproto.RunFlagLast
 			}
+			payload := pg.Data
+			if pg.Sealed != nil {
+				flags |= termproto.RunFlagSealed
+				payload = termproto.EncodeSealedRunData(pg.Sealed.Kind, pg.Sealed.FirstIndex, pg.Sealed.Header, pg.Data)
+			}
 			frame := termproto.EncodeRunData(termproto.RunChunk{
-				Req: r.Req, Flags: flags, Stream: stream, Off: pg.Off, Next: pg.Next, Total: pg.Total, Data: pg.Data,
+				Req: r.Req, Flags: flags, Stream: stream, Off: pg.Off, Next: pg.Next, Total: pg.Total, Data: payload,
 			})
 			if s.sendBinary(frame) != nil {
 				return
@@ -700,6 +798,28 @@ func (m *ExecManager) ServeRead(s runSink, r termproto.RunRead) {
 func (m *ExecManager) SetDraining() {
 	m.mu.Lock()
 	m.draining = true
+	m.mu.Unlock()
+}
+
+// DrainIfIdle 仅在没有任何运行中的命令时进入排空，返回是否进入；没进入时 active 是当时运行中的命令数，状态原样。
+// 检查与设置在同一把锁内：Run 受理新命令时也是在这把锁内核对 draining，所以不会出现「清点为 0、随后又混进一条命令」。
+func (m *ExecManager) DrainIfIdle() (ok bool, active int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return false, 0
+	}
+	if n := len(m.active); n > 0 {
+		return false, n
+	}
+	m.draining = true
+	return true, 0
+}
+
+// ClearDraining 撤销排空：重新接受新命令。
+func (m *ExecManager) ClearDraining() {
+	m.mu.Lock()
+	m.draining = false
 	m.mu.Unlock()
 }
 

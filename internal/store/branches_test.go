@@ -201,10 +201,10 @@ func TestBranchLink_ActiveLimitAndHourlyLimit(t *testing.T) {
 	for i := 0; i < MaxActiveBranches; i++ {
 		mustLink(t, st, "wf-main", fmt.Sprintf("wf-m%d", i), model.BranchCreatedByMigrate)
 	}
-	_, err := st.LinkBranch(ctx, LinkBranchInput{ParentWorkflowID: "wf-main", BranchWorkflowID: "wf-m8", CreatedBy: model.BranchCreatedByMigrate})
+	_, err := st.LinkBranch(ctx, LinkBranchInput{ParentWorkflowID: "wf-main", BranchWorkflowID: fmt.Sprintf("wf-m%d", MaxActiveBranches), CreatedBy: model.BranchCreatedByMigrate})
 	wantBranchErr(t, err, ErrConflict, "活动分支")
 
-	// 每小时限制：另一个主会话，人连续建 5 个可以，第 6 个被拒；迁移建的不计入。
+	// 每小时限制：另一个主会话，人连续建满额度都可以；活动上限与每小时额度相同，所以满额时第一道拦的是活动上限。
 	mkWF(t, st, "wf-main2", "主会话二")
 	for i := 0; i < BranchCreatePerHour; i++ {
 		wf := fmt.Sprintf("wf-h%d", i)
@@ -212,6 +212,15 @@ func TestBranchLink_ActiveLimitAndHourlyLimit(t *testing.T) {
 		mustLink(t, st, "wf-main2", wf, model.BranchCreatedByHuman)
 	}
 	mkWF(t, st, "wf-h-extra", "多出来的")
+	_, err = st.LinkBranch(ctx, LinkBranchInput{ParentWorkflowID: "wf-main2", BranchWorkflowID: "wf-h-extra", CreatedBy: model.BranchCreatedByHuman})
+	wantBranchErr(t, err, ErrConflict, "活动分支")
+	// 把它们一个个结束：同时活动数回到 0，但这一小时的新建数仍是满额——下一个被每小时限额拒绝
+	// （新建后立刻结束的照样计入，这条限额拦的就是「开了又关」的循环）；迁移建的不计入。
+	for i := 0; i < BranchCreatePerHour; i++ {
+		if _, err := st.CloseBranch(ctx, fmt.Sprintf("wf-h%d", i), model.BranchCreatedByHuman); err != nil {
+			t.Fatal(err)
+		}
+	}
 	_, err = st.LinkBranch(ctx, LinkBranchInput{ParentWorkflowID: "wf-main2", BranchWorkflowID: "wf-h-extra", CreatedBy: model.BranchCreatedByHuman})
 	wantBranchErr(t, err, ErrConflict, "一小时内")
 	// SkipRateLimit 放行
@@ -229,13 +238,32 @@ func TestBranchLink_HourlyLimitWindowSlides(t *testing.T) {
 		mkWF(t, st, wf, wf)
 		mustLink(t, st, "wf-main", wf, model.BranchCreatedByHuman)
 	}
-	// 把这 5 条都挪到两小时之前：窗口里就没有了，再建应该放行。
+	// 先把它们都结束（否则满额的活动分支会先被活动上限拦下）：结束并不退还这一小时的额度。
+	for i := 0; i < BranchCreatePerHour; i++ {
+		if _, err := st.CloseBranch(ctx, fmt.Sprintf("wf-h%d", i), model.BranchCreatedByHuman); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mkWF(t, st, "wf-new", "新的")
+	_, err := st.LinkBranch(ctx, LinkBranchInput{ParentWorkflowID: "wf-main", BranchWorkflowID: "wf-new", CreatedBy: model.BranchCreatedByHuman})
+	wantBranchErr(t, err, ErrConflict, "一小时内")
+	// 把这些记录都挪到两小时之前：窗口里就没有了，再建应该放行。
 	if err := st.DB().Model(&model.WorkflowBranch{}).Where("1 = 1").Update("created_at", time.Now().Add(-2*time.Hour)).Error; err != nil {
 		t.Fatal(err)
 	}
-	mkWF(t, st, "wf-new", "新的")
 	if _, err := st.LinkBranch(ctx, LinkBranchInput{ParentWorkflowID: "wf-main", BranchWorkflowID: "wf-new", CreatedBy: model.BranchCreatedByHuman}); err != nil {
 		t.Fatalf("两小时前的新建不应再计入限额: %v", err)
+	}
+}
+
+// 分支状态（智能体状态、任务数等）一次最多给 branchStateEvalMax 个活动分支算：同时活动数的上限超过它，
+// 超出的分支就没有状态可看。调高 MaxActiveBranches 时这条会先红，提醒一并看 BranchBriefs 的取数范围。
+func TestBranchLimitsFitStateEvalCap(t *testing.T) {
+	if MaxActiveBranches > branchStateEvalMax {
+		t.Fatalf("MaxActiveBranches=%d 超过了分支状态一次最多计算的个数 branchStateEvalMax=%d", MaxActiveBranches, branchStateEvalMax)
+	}
+	if MaxActiveBranches < 1 || BranchCreatePerHour < 1 {
+		t.Fatalf("上限必须为正数: active=%d perHour=%d", MaxActiveBranches, BranchCreatePerHour)
 	}
 }
 
@@ -547,7 +575,7 @@ func TestBranchInbox_SystemKindSemantics(t *testing.T) {
 	// 创建新一轮会话的事务里取走收件箱：只并入追加，不并入分支消息
 	var merged inboxMerge
 	if err := st.WithTx(ctx, func(tx *gorm.DB) error {
-		m, err := consumeInboxTx(tx, "wf-main", "s-new", now)
+		m, err := consumeInboxTx(tx, "wf-main", "s-new", now, st.InboxRetention())
 		merged = m
 		return err
 	}); err != nil {

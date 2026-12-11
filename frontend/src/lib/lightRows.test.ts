@@ -226,7 +226,8 @@ describe('轻量行的源码级防线（#169 第二期）', () => {
 
   it('store：整表一律请求轻量表，再接回已取过的正文；不再有按视图开关分叉的分支（#166 删掉经典视图）', () => {
     const src = read('stores', 'session.ts')
-    assert.match(src, /const res = await sessionsApi\.getWorkflowSessions\(workflowId, \{ light: true \}\)/)
+    // 整表一律轻量：间隙窗口开着（跟随有界渲染 tailfill，#353）取 light=2（只有最新的若干行 / 若干轮带正文），关着（?rm_diag=off）仍是 light=1
+    assert.match(src, /const res = await sessionsApi\.getWorkflowSessions\(workflowId, \{ light: diag\.on\('tailfill'\) \? 2 : true \}\)/)
     assert.match(src, /const fetched = preserveFullBodies\(local, res\.sessions\)/)
     assert.ok(!/displayRows|cacheUsable|upgradeToFull|usePreviewView|previewView|hasLightRows/.test(src), '轻量行不再因视图开关而分支')
     // 摆给展示层的行直接用整表：整表取回 / 秒开缓存 / 补一份缓存 / 选中会话 / 正文取回，五处
@@ -242,8 +243,8 @@ describe('轻量行的源码级防线（#169 第二期）', () => {
     assert.ok(assigns.some(a => a === 'INITIAL_VISIBLE_ROUNDS'), '换工作流时重置')
     assert.ok(assigns.some(a => a.startsWith('Math.max(visibleRoundsCount.value,')), 'growWindowTo（跳转）')
     assert.ok(assigns.some(a => a.startsWith('Math.min(')), 'loadEarlierRounds（向上载入）')
-    // 所有跳转路径（轨道 / 搜索命中 / 确认项 / 深链）都经过 growWindowTo
-    assert.equal((list.match(/await growWindowTo\(|void growWindowTo\(/g) ?? []).length, 3, 'scrollToSession / revealEntry / focusRef 各调一次')
+    // 所有跳转路径（轨道 / 搜索命中 / 确认项 / 深链 / 切回会话时的阅读位置还原，#402）都经过 growWindowTo
+    assert.equal((list.match(/await growWindowTo\(|void growWindowTo\(/g) ?? []).length, 4, 'scrollToSession / revealEntry / focusRef / restoreReading 各调一次')
     const load = list.slice(list.indexOf('function loadEarlierRounds()'), list.indexOf('function setupTopObserver()'))
     assert.ok(load.indexOf('await ensureWindowBodies(') > 0, '向上载入要先取回这一批的正文')
     assert.ok(load.indexOf('await ensureWindowBodies(') < load.indexOf('const oldScrollHeight'), '锚点与 scrollHeight 要在取回之后量')

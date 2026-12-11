@@ -49,7 +49,7 @@ function res(idList: number[], o: Partial<WorkSearchResult> = {}): WorkSearchRes
     hits: idList.map(id => hit(id)),
     total: idList.length,
     scope_total: 100,
-    facets: { states: { todo: 1, doing: 2, review: 3, done: 4, shelved: 5 } },
+    facets: { states: { todo: 1, user_review: 6, doing: 2, review: 3, done: 4, shelved: 5, abandoned: 0 } },
     terms: ['abc'],
     search: { mode: 'index' },
     next_offset: null,
@@ -101,6 +101,12 @@ describe('sync：开始与结束搜索', () => {
     assert.equal(s.loadingMore.value, false)
   })
 
+  test('旧服务端的分面里没有「评审」（#325）：缺的状态补 0，芯片上的数字不会是 undefined', async () => {
+    const legacy = { todo: 1, doing: 2, review: 3, done: 4, shelved: 5 } as WorkSearchResult['facets']['states']
+    const { s } = await started({ facets: { states: legacy } })
+    assert.deepEqual(s.facets.value, { todo: 1, user_review: 0, doing: 2, review: 3, done: 4, shelved: 5, abandoned: 0 })
+  })
+
   test('第一页回来：命中、总数、分面、检索词、检索方式、下一页都存下来', async () => {
     const { fetcher, calls } = makeFetcher()
     const s = createWorkSearchState(fetcher)
@@ -109,7 +115,7 @@ describe('sync：开始与结束搜索', () => {
       res([3, 2, 1], {
         total: 120,
         scope_total: 520,
-        facets: { states: { todo: 10, doing: 20, review: 30, done: 40, shelved: 50 } },
+        facets: { states: { todo: 10, user_review: 60, doing: 20, review: 30, done: 40, shelved: 50, abandoned: 0 } },
         terms: ['迁移', 'abc'],
         search: { mode: 'legacy', reason: 'building' },
         next_offset: 50,
@@ -119,7 +125,7 @@ describe('sync：开始与结束搜索', () => {
     assert.deepEqual(hitIds(s), [3, 2, 1])
     assert.equal(s.total.value, 120)
     assert.equal(s.scopeTotal.value, 520)
-    assert.deepEqual(s.facets.value, { todo: 10, doing: 20, review: 30, done: 40, shelved: 50 })
+    assert.deepEqual(s.facets.value, { todo: 10, user_review: 60, doing: 20, review: 30, done: 40, shelved: 50, abandoned: 0 })
     assert.deepEqual(s.terms.value, ['迁移', 'abc'])
     assert.deepEqual(s.info.value, { mode: 'legacy', reason: 'building' })
     assert.equal(s.nextOffset.value, 50)
@@ -173,7 +179,7 @@ describe('sync：开始与结束搜索', () => {
   test('检索词清空：取消在途请求、清掉结果与状态选择，回到普通清单', async () => {
     const { s, calls } = await started({ next_offset: 50 })
     s.toggleState('done')
-    calls[1].resolve(res([4], { next_offset: 50, search: { mode: 'legacy', reason: 'building' }, facets: { states: { todo: 1, doing: 1, review: 1, done: 1, shelved: 1 } } }))
+    calls[1].resolve(res([4], { next_offset: 50, search: { mode: 'legacy', reason: 'building' }, facets: { states: { todo: 1, user_review: 1, doing: 1, review: 1, done: 1, shelved: 1, abandoned: 0 } } }))
     await flush()
     assert.deepEqual(s.states.value, ['done'])
     assert.equal(s.hasMore.value, true)
@@ -184,7 +190,7 @@ describe('sync：开始与结束搜索', () => {
     assert.deepEqual(hitIds(s), [])
     assert.equal(s.total.value, 0)
     assert.equal(s.scopeTotal.value, 0)
-    assert.deepEqual(s.facets.value, { todo: 0, doing: 0, review: 0, done: 0, shelved: 0 })
+    assert.deepEqual(s.facets.value, { todo: 0, user_review: 0, doing: 0, review: 0, done: 0, shelved: 0, abandoned: 0 })
     assert.deepEqual(s.terms.value, [])
     assert.equal(s.hasMore.value, false)
     assert.equal(s.searched.value, false)
@@ -339,10 +345,10 @@ describe('状态按钮', () => {
     assert.deepEqual(calls[1].req.state, ['done'])
     assert.equal(calls[1].req.offset, 0)
     assert.equal(calls[1].req.q, 'abc')
-    calls[1].resolve(res([4, 5], { total: 2, facets: { states: { todo: 1, doing: 2, review: 3, done: 4, shelved: 5 } } }))
+    calls[1].resolve(res([4, 5], { total: 2, facets: { states: { todo: 1, user_review: 6, doing: 2, review: 3, done: 4, shelved: 5, abandoned: 0 } } }))
     await flush()
     assert.deepEqual(hitIds(s), [4, 5])
-    assert.deepEqual(s.facets.value, { todo: 1, doing: 2, review: 3, done: 4, shelved: 5 })
+    assert.deepEqual(s.facets.value, { todo: 1, user_review: 6, doing: 2, review: 3, done: 4, shelved: 5, abandoned: 0 })
     assert.equal(s.hasMore.value, false)
   })
 
@@ -618,10 +624,10 @@ describe('静默刷新 refresh', () => {
     assert.deepEqual(calls[1].req, { workflow_id: 'wf-a', q: 'abc', state: [], kind: [], limit: 50, offset: 0 })
     assert.equal(s.loading.value, false)
     assert.equal(s.loadingMore.value, false)
-    calls[1].resolve(res([3, 1, 9], { total: 3, facets: { states: { todo: 0, doing: 0, review: 0, done: 3, shelved: 0 } } }))
+    calls[1].resolve(res([3, 1, 9], { total: 3, facets: { states: { todo: 0, user_review: 0, doing: 0, review: 0, done: 3, shelved: 0, abandoned: 0 } } }))
     await p
     assert.deepEqual(hitIds(s), [3, 1, 9])
-    assert.deepEqual(s.facets.value, { todo: 0, doing: 0, review: 0, done: 3, shelved: 0 })
+    assert.deepEqual(s.facets.value, { todo: 0, user_review: 0, doing: 0, review: 0, done: 3, shelved: 0, abandoned: 0 })
     assert.equal(s.resultsVersion.value, before)
     assert.equal(s.error.value, '')
   })

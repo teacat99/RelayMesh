@@ -65,6 +65,7 @@ func OptionsFingerprint(opts []model.ConfirmOption) string {
 
 // FromDecisionCard 把文档决策卡转成确认项字段：选项、默认选项、是否多选、是否允许备注、风险等级。
 // 决策卡没写 default 时，用带推荐标记的第一个选项兜底，这样「采用推荐」与默认值不会各说各话。
+// 备注默认允许（#342）：围栏里不写 note 就是允许，显式写 "note": false 才关。
 func FromDecisionCard(card docs.DecisionCard) ([]model.ConfirmOption, string, bool, bool, string) {
 	opts := make([]model.ConfirmOption, len(card.Options))
 	for i, o := range card.Options {
@@ -83,7 +84,7 @@ func FromDecisionCard(card docs.DecisionCard) ([]model.ConfirmOption, string, bo
 			}
 		}
 	}
-	return opts, def, card.Multi, card.Note, risk
+	return opts, def, card.Multi, card.AllowsNote(), risk
 }
 
 // RecommendedOptionIDs 返回带推荐标记的选项 id：单选取第一个，多选取全部；没有推荐时返回 nil。

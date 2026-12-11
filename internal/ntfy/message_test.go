@@ -12,12 +12,12 @@ import (
 func TestBuildRequestMessage_DefaultIsTitleOnly(t *testing.T) {
 	cfg := Config{Priority: 5, ClickURL: "https://rm.example.com/"}.Normalize()
 	in := RequestInfo{
-		SessionID: "s1", Title: "第十批：方案确认", Summary: "这里是机密的长摘要，不应该出现在推送里",
+		SessionID: "s1", WorkflowID: "wf-1", Title: "第十批：方案确认", Summary: "这里是机密的长摘要，不应该出现在推送里",
 		ProjectDirectory: "/home/user/RelayMesh", HostName: "host-1",
 	}
 	m := BuildRequestMessage(cfg, in, 0)
 
-	if m.Title != "智能体在等你回复" || m.Priority != 5 || m.Click != "https://rm.example.com/" {
+	if m.Title != "智能体在等你回复" || m.Priority != 5 || m.Click != "https://rm.example.com/?wf=wf-1&s=s1" {
 		t.Errorf("标题 / 优先级 / 点击地址不对：%+v", m)
 	}
 	if len(m.Tags) != 1 || m.Tags[0] != "speech_balloon" {
@@ -105,5 +105,38 @@ func TestInfoFromSession_Snapshot(t *testing.T) {
 	}
 	if got := InfoFromSession(nil); got != (RequestInfo{}) {
 		t.Errorf("nil 应得到空快照：%+v", got)
+	}
+}
+
+// 「新反馈请求」推送的点击地址要落在这条请求所在的工作流与会话上（#332）：
+// 只给控制台地址的话，落点是首页默认选中的「全库最新待答复」，几个工作流同时有请求时点哪条都可能落到别的工作流。
+func TestBuildRequestMessage_ClickPointsAtTheRequest(t *testing.T) {
+	cases := []struct {
+		name      string
+		click     string
+		wf, sid   string
+		wantClick string
+	}{
+		{"工作流加会话", "https://rm.example.com/", "wf-1", "s1", "https://rm.example.com/?wf=wf-1&s=s1"},
+		{"没有会话编号就只带工作流", "https://rm.example.com/", "wf-1", "", "https://rm.example.com/?wf=wf-1"},
+		{"什么都没有就是对外地址本身", "https://rm.example.com/", "", "", "https://rm.example.com/"},
+		{"对外地址带路径前缀（反代子路径）", "https://rm.example.com/app/", "wf-1", "s1", "https://rm.example.com/app/?wf=wf-1&s=s1"},
+		{"对外地址自带查询串时合并", "https://rm.example.com/?from=ntfy", "wf-1", "s1", "https://rm.example.com/?from=ntfy&wf=wf-1&s=s1"},
+		{"工作流编号带空格与中文", "https://rm.example.com/", "e2e ntfy 链接", "s1", "https://rm.example.com/?wf=e2e+ntfy+%E9%93%BE%E6%8E%A5&s=s1"},
+		{"没配对外地址就没有点击动作", "", "wf-1", "s1", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Config{Priority: 3, ClickURL: tc.click}
+			m := BuildRequestMessage(cfg, RequestInfo{SessionID: tc.sid, WorkflowID: tc.wf, Title: "t"}, 0)
+			if m.Click != tc.wantClick {
+				t.Errorf("点击地址不对：%q，想要 %q", m.Click, tc.wantClick)
+			}
+		})
+	}
+
+	// 测试推送不指向任何会话：它只是验证「通道通了」，点开落在控制台首页。
+	if m := BuildTestMessage(Config{ClickURL: "https://x.test/"}, time.Now()); m.Click != "https://x.test/" {
+		t.Errorf("测试推送的点击地址应是对外地址本身：%q", m.Click)
 	}
 }

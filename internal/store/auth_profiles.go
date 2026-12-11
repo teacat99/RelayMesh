@@ -235,6 +235,16 @@ func (s *Store) UpdateAuthProfile(ctx context.Context, id uint, in AuthProfileIn
 	return &out, nil
 }
 
+// FactoryAuthProfileRules 是出厂的规则文案（默认档位建库时播种的那一段）；界面用它判断「已经是出厂文案」。
+func FactoryAuthProfileRules() string { return defaultAuthProfileRules }
+
+// ResetAuthProfileRules 把某一档的规则恢复成出厂文案、等级恢复成 L1（#388）；名称、排序、是否默认都不动。
+// 出厂文案写的是「可回滚的改动直接做」，对应 L1，所以等级一起恢复，免得 L0 配上 L1 的文字自相矛盾。
+func (s *Store) ResetAuthProfileRules(ctx context.Context, id uint) (*model.AuthProfile, error) {
+	level, rules := model.AuthLevelL1, defaultAuthProfileRules
+	return s.UpdateAuthProfile(ctx, id, AuthProfileInput{Level: &level, Rules: &rules})
+}
+
 // SetDefaultAuthProfile 把某一档设为默认（原来的默认档位随之变成普通档位，可以删除了）。
 func (s *Store) SetDefaultAuthProfile(ctx context.Context, id uint) (*model.AuthProfile, error) {
 	var out model.AuthProfile

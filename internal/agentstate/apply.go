@@ -122,10 +122,66 @@ func statusSource(src Source) bool {
 // tookEffect 报告一次 Apply 的结果是不是真的作用在了状态上（而不是被去重、判成迟到或并入收尾尾巴）。
 func tookEffect(note string) bool {
 	switch note {
-	case "", NoteRevived, NoteStopOther, NoteToolFailed, NoteAbortOverError:
+	case "", NoteRevived, NoteStopOther, NoteToolFailed, NoteAbortOverError, NoteWaitShell, NoteWaitPoll:
 		return true
 	}
 	return false
+}
+
+// isPollEvent 报告事件是不是「等后台命令」轮询的组成部分：AwaitShell 等待期间 Cursor 一阵一阵地读命令的输出文件
+// （阵内约 0.55～0.7 秒一对，阵间最长隔过 5 秒），hook 看到的是 Read 的开始与结束（AwaitShell 自己不发 hook 事件，#327 的实测）。
+// 读的是哪个文件 hook 不报，只能从节奏上推断。
+func isPollEvent(e Event) bool {
+	if e.Name != EvToolStart && e.Name != EvToolEnd {
+		return false
+	}
+	switch strings.ToLower(strings.NewReplacer("_", "", "-", "", " ", "").Replace(strings.TrimSpace(e.Tool))) {
+	case "read", "readfile":
+		return true
+	}
+	return false
+}
+
+// isHookPoll：只折叠 hook 的轮询。非交互运行的输出（SourceRun）是确定的事件流，不需要也不该靠节奏去推断。
+func isHookPoll(e Event) bool {
+	return e.Source == SourceHook && isPollEvent(e)
+}
+
+func resetPoll(s *Snapshot) {
+	s.pollEvents, s.pollFirst, s.pollLast = 0, time.Time{}, time.Time{}
+}
+
+// foldPoll 识别并折叠「等后台命令」的轮询（#327）。返回 true = 事件已处理完，调用方不要再套用普通工具事件的规则。
+//
+// 识别（从严）：一串 Read 事件，相邻间隔不超过 PollGap，中间没有任何别的事件，个数不少于 PollMinEvents 且持续不少于 PollMinSpan。
+// 这样模型一口气并行读一批文件（几百毫秒内读完）、或者读一个文件想一会儿再读下一个（隔了思考心跳或更久），都不会被认成等待。
+// 维持（从宽）：已经是 wait_shell 的，隔不到 PollKeep 的 Read 都算轮询：不写事件表、不改状态、不推送，只刷新最近事件时间（Apply 已经做了）。
+// 「从宽」要宽到盖住轮询的阵间静默（实测最长 5.04 秒；PollKeep 取 8 秒）：取得太紧，等一次几十秒的命令会断好几次，芯片每断一次闪 2～3 秒。
+// 任何别的事件都会让状态机走普通路径（Apply 在入口处已经把这一串清零），wait_shell 随之被思考 / 工具 / 回复取代。
+// prevLast 是这个事件之前的最近事件时间：Hub 重启后内存里的这一串是空的，靠库里的 wait_shell 与最近事件时间接着认。
+func foldPoll(s *Snapshot, e Event, t, prevLast time.Time, c Config, ch *Change) bool {
+	if c.PollMinEvents <= 0 || !isHookPoll(e) || s.State != StateWorking {
+		resetPoll(s)
+		return false
+	}
+	if s.Sub == SubWaitShell && !prevLast.IsZero() && t.Sub(prevLast) <= c.PollKeep {
+		s.pollEvents++
+		s.pollLast = t
+		ch.Record, ch.Note = false, NoteWaitPoll
+		return true
+	}
+	if s.pollEvents == 0 || t.Before(s.pollLast) || t.Sub(s.pollLast) > c.PollGap {
+		s.pollEvents, s.pollFirst = 0, t
+	}
+	s.pollEvents++
+	s.pollLast = t
+	if s.pollEvents < c.PollMinEvents || t.Sub(s.pollFirst) < c.PollMinSpan {
+		return false
+	}
+	setState(s, StateWorking, SubWaitShell, t)
+	s.LastTool, s.ToolStartedAt = ToolAwaitShell, s.pollFirst
+	ch.Note = NoteWaitShell
+	return true
 }
 
 // durableEqual 比较「需要写库」的字段（不含心跳性质的时间戳）。
@@ -176,6 +232,10 @@ func Apply(s Snapshot, e Event, c Config) (Snapshot, Change) {
 	if !(abortOverError && t.Before(s.LastEventAt)) {
 		s.LastEventAt, s.LastRecv = t, recv
 	}
+	// 等后台命令的轮询只认「一串连续的 Read」：中间夹了任何别的事件就从头数。
+	if !isHookPoll(e) {
+		resetPoll(&s)
+	}
 
 	switch e.Name {
 	case EvSessionStart:
@@ -203,7 +263,7 @@ func Apply(s Snapshot, e Event, c Config) (Snapshot, Change) {
 		setState(&s, StateWorking, SubThinking, t)
 
 	case EvThought, EvToolStart, EvToolEnd, EvResponse:
-		applyActivity(&s, e, t, recv, c, &ch)
+		applyActivity(&s, e, t, recv, before.LastEventAt, c, &ch)
 
 	case EvToolFail:
 		switch s.State {
@@ -212,7 +272,7 @@ func Apply(s Snapshot, e Event, c Config) (Snapshot, Change) {
 		case StateAborted, StateError:
 			ch.Note = NoteAbortTail
 		case StateWorking:
-			if strings.HasPrefix(s.Sub, SubToolPrefix) {
+			if strings.HasPrefix(s.Sub, SubToolPrefix) || s.Sub == SubWaitShell {
 				s.Sub = SubThinking
 			}
 			ch.Note = NoteToolFailed
@@ -263,8 +323,8 @@ func Apply(s Snapshot, e Event, c Config) (Snapshot, Change) {
 	return s, ch
 }
 
-// applyActivity 处理「说明 Agent 在干活」的事件：思考、工具开始 / 结束、回复。
-func applyActivity(s *Snapshot, e Event, t, recv time.Time, c Config, ch *Change) {
+// applyActivity 处理「说明 Agent 在干活」的事件：思考、工具开始 / 结束、回复。prevLast 是这个事件之前的最近事件时间。
+func applyActivity(s *Snapshot, e Event, t, recv, prevLast time.Time, c Config, ch *Change) {
 	switch s.State {
 	case StateEnded:
 		// 会话结束之后到达的收尾事件（比如 chat end 那次工具调用自己的 postToolUse）不算重新开始；
@@ -285,6 +345,10 @@ func applyActivity(s *Snapshot, e Event, t, recv time.Time, c Config, ch *Change
 			ch.Note = NoteAbortTail
 			return
 		}
+	}
+
+	if foldPoll(s, e, t, prevLast, c, ch) {
+		return
 	}
 
 	sub := SubThinking

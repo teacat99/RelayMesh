@@ -198,58 +198,73 @@ func TestKind(t *testing.T) {
 	}
 }
 
+// 内置默认（v3，#390）：续聊就是「继续」；新开对话只带身份信息、不带「现状」和整段常驻规则——
+// Cursor 的运行环境会在上下文压缩后把最初的唤醒词重新拉回对话，带着的现状早已过期（用户 #20679）。
 func TestBuiltinTemplates(t *testing.T) {
 	full := Vars{
 		Workflow: "wf-1", Title: "标题", Project: "/srv/app", Host: "h1", Mode: "异步", Auth: "标准授权 L1", Phase: "开发",
-		Resident: "先读收件箱", Inbox: "2", Tasks: "3 个（#1 #2 #3）", Next: "跑回归", Anchor: "abc1234 修复",
+		Resident: "先读收件箱", Inbox: "2", Tasks: "3 个（#1 #2 #3）", Next: "跑回归", Anchor: "abc1234 修复", Limit: "最长 30 分钟",
 	}
-	for _, k := range []Kind{KindResume, KindNew} {
-		tpl := Builtin(k, true)
-		if tpl == "" {
-			t.Fatalf("%s 应有内置模板", k)
-		}
-		if n := utf8.RuneCountInString(tpl); n > TemplateMaxRunes {
-			t.Errorf("%s 的内置模板 %d 字，超过了模板上限 %d（用户也能把它原样复制成自己的模板）", k, n, TemplateMaxRunes)
-		}
-		for _, must := range []string{"RelayMesh", "不自行放宽", "确认卡"} {
-			if !strings.Contains(tpl, must) {
-				t.Errorf("%s 的内置模板缺少「%s」", k, must)
-			}
-		}
-		out := Render(tpl, full)
-		expect := []string{"wf-1", "标题", "先读收件箱", "跑回归", "标准授权 L1"}
-		for _, w := range expect {
-			if !strings.Contains(out, w) {
-				t.Errorf("%s 渲染后缺少 %q：\n%s", k, w, out)
-			}
-		}
-		if strings.Contains(out, "%workflow") || strings.Contains(out, "%resident") || strings.Contains(out, "%inbox") ||
-			strings.Contains(out, "%tasks") || strings.Contains(out, "%next") || strings.Contains(out, "%auth") {
-			t.Errorf("%s 渲染后还留着没替换的变量：\n%s", k, out)
-		}
+	if got := Builtin(KindResume, true); got != "继续" {
+		t.Errorf("续聊的内置默认应当就是「继续」，实际 %q", got)
 	}
 	if Builtin(KindWebStart, true) != "" || Builtin(Kind("x"), true) != "" {
 		t.Fatal("网页启动提示词的默认正文由 store 生成，不认识的类型没有内置模板")
 	}
-}
 
-// 没有工作流时，续聊的默认模板不点名工作流、没有依赖工作流的行；新开对话原样（它必须带工作流）。
-func TestBuiltinWithoutWorkflow(t *testing.T) {
-	for _, k := range []Kind{KindResume} {
-		tpl := Builtin(k, false)
-		if strings.Contains(tpl, "%workflow") || strings.Contains(tpl, "%resident") || strings.Contains(tpl, "%inbox") || strings.Contains(tpl, "%tasks") || strings.Contains(tpl, "%next") {
-			t.Errorf("%s 没有工作流时不该留依赖工作流的变量：\n%s", k, tpl)
-		}
-		out := Render(tpl, Vars{})
-		if strings.Contains(out, "（）") || strings.Contains(out, "工作流 ") && strings.Contains(out, "工作流 里") {
-			t.Errorf("%s 没有工作流时渲染出残句：\n%s", k, out)
-		}
-		if !strings.Contains(out, "RelayMesh") || !strings.Contains(out, "不自行放宽") {
-			t.Errorf("%s 去掉工作流相关内容后仍应保留核心要求：\n%s", k, out)
+	tpl := Builtin(KindNew, true)
+	if n := utf8.RuneCountInString(tpl); n == 0 || n > TemplateMaxRunes {
+		t.Fatalf("新开对话的内置模板 %d 字，应在 1..%d 之内（用户也能把它原样复制成自己的模板）", n, TemplateMaxRunes)
+	}
+	for _, must := range []string{
+		"这是一次无人值守的新对话", "结果必须发到 RelayMesh", // 开头：没有人看终端，结果只能发到 RelayMesh
+		"%title", "%workflow", "%project", "不要另起新的", // 身份信息，全新的对话不认识这个工作流
+		"以实时来源为准", "checkpoint_get", "inbox", "task_board", "git status", "branch list", // 现场靠实时来源，不靠这段话
+		"还没报到的话", "interactive_feedback", "wait:false", // 「报到」写成条件句，被重新拉回时不重复报到
+		"授权与常驻规则以回执为准",           // 规则不进唤醒词
+		`level:"key"`, "说明现状后结束", // 没有可做的事：用重点消息说明现状后结束
+	} {
+		if !strings.Contains(tpl, must) {
+			t.Errorf("新开对话的内置模板缺少 %q：\n%s", must, tpl)
 		}
 	}
-	if Builtin(KindNew, false) != Builtin(KindNew, true) {
-		t.Error("新开对话没有工作流时与有工作流相同（升级前也是原样渲染）")
+	// 不带任何「现状」变量与整段常驻规则：被重新拉回时它们早已过期，会把注意力拉回旧事。
+	for _, v := range []string{"%inbox", "%tasks", "%next", "%anchor", "%phase", "%resident", "%auth", "%mode", "%host", "%limit"} {
+		if strings.Contains(tpl, v) {
+			t.Errorf("新开对话的内置模板不该带 %s（它会过期）：\n%s", v, tpl)
+		}
+	}
+	for _, stale := range []string{"现状（", "上一个会话已中断", "不推送"} {
+		if strings.Contains(tpl, stale) {
+			t.Errorf("新开对话的内置模板不该带会过期的断言 %q：\n%s", stale, tpl)
+		}
+	}
+	// 渲染：身份信息进去，现状变量的值一个也不出现，也没有残留的变量。
+	out := Render(tpl, full)
+	for _, w := range []string{"wf-1", "标题", "/srv/app"} {
+		if !strings.Contains(out, w) {
+			t.Errorf("渲染后缺少 %q：\n%s", w, out)
+		}
+	}
+	for _, leaked := range []string{"先读收件箱", "跑回归", "标准授权 L1", "3 个（", "abc1234", "最长 30 分钟"} {
+		if strings.Contains(out, leaked) {
+			t.Errorf("渲染后不该出现现状里的 %q：\n%s", leaked, out)
+		}
+	}
+	if strings.Contains(out, "%workflow") || strings.Contains(out, "%title") || strings.Contains(out, "%project") {
+		t.Errorf("渲染后还留着没替换的变量：\n%s", out)
+	}
+}
+
+// 内置默认与有没有工作流无关（v2 的续聊默认要去掉点名工作流的整行，v3 起续聊就是「继续」、新开对话必须带编号）。
+func TestBuiltinIgnoresHasWorkflow(t *testing.T) {
+	for _, k := range []Kind{KindResume, KindNew, KindWebStart} {
+		if Builtin(k, false) != Builtin(k, true) {
+			t.Errorf("%s 的内置默认不该随「有没有工作流」变化", k)
+		}
+	}
+	if strings.Contains(Builtin(KindResume, false), "%") {
+		t.Errorf("续聊的内置默认不该带任何变量：%q", Builtin(KindResume, false))
 	}
 }
 

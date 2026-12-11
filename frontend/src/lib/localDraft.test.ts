@@ -5,6 +5,7 @@ import {
   DRAFT_PREFIX,
   DRAFT_TTL_MS,
   DraftController,
+  UNEVICTABLE_SCOPE_PREFIX,
   clearDraft,
   clearLocalDraft,
   draftScopes,
@@ -174,6 +175,37 @@ describe('listDrafts / pruneDrafts', () => {
     const one = listDrafts(s)[0].size
     pruneDrafts(s, 4000, { maxTotalChars: one * 2 + 10 })
     assert.deepEqual(listDrafts(s).map(i => i.scope).sort(), ['b', 'c'])
+  })
+
+  test('发送队列的条目（outbox:）不被条数 / 总量淘汰，也不挤占别的草稿的额度；过期与损坏照常清（#345）', () => {
+    const s = new MemStorage()
+    const outbox = `${UNEVICTABLE_SCOPE_PREFIX}x1`
+    writeDraft(s, outbox, { text: 'o'.repeat(5000) }, 3000, 100_000)
+    writeDraft(s, 'a', { text: 'a'.repeat(100) }, 1000)
+    writeDraft(s, 'b', { text: 'b'.repeat(100) }, 2000)
+    const one = listDrafts(s).find(i => i.scope === 'a')!.size
+    // 总量上限只够两条普通草稿：outbox 那条虽然最新、又很大，既不被淘汰，也不把 a / b 挤掉
+    pruneDrafts(s, 4000, { maxTotalChars: one * 2 + 10, maxEntries: 2 })
+    assert.deepEqual(listDrafts(s).map(i => i.scope).sort(), ['a', 'b', outbox])
+    // 条数上限同理
+    pruneDrafts(s, 4000, { maxEntries: 1 })
+    assert.deepEqual(listDrafts(s).map(i => i.scope).sort(), ['b', outbox])
+    // 过期的照常清
+    pruneDrafts(s, 3000 + DRAFT_TTL_MS + 1)
+    assert.deepEqual(listDrafts(s).map(i => i.scope), [])
+  })
+
+  test('配额写满后的兜底清理（writeDraft 的重试）也不会清掉发送队列里的条目（#345）', () => {
+    const s = new MemStorage()
+    const outbox = `${UNEVICTABLE_SCOPE_PREFIX}x1`
+    // 比兜底清理的总量上限（20 万字符）还大：没有保护时它自己就会被当成「超限」清掉
+    writeDraft(s, outbox, { text: 'o'.repeat(250_000) }, 3000, 400_000)
+    for (let i = 0; i < 5; i++) writeDraft(s, `d${i}`, { text: 'd'.repeat(100) }, 1000 + i)
+    const size = listDrafts(s).reduce((n, i) => n + i.size, 0)
+    s.quota = size + 50 // 再写一条新的就放不下，触发 writeDraft 里「淘汰一批再重试」
+    const r = writeDraft(s, 'new', { text: 'n'.repeat(400) }, 4000)
+    assert.ok(r === 'saved' || r === 'failed')
+    assert.ok(listDrafts(s).some(i => i.scope === outbox), '兜底清理不能把发送队列里还没确认的内容当成旧草稿清掉')
   })
 })
 

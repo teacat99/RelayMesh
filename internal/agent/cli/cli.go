@@ -10,6 +10,8 @@ import (
 	"io"
 	"os"
 	"strings"
+
+	"github.com/teacat99/RelayMesh/v2/internal/agent"
 )
 
 // Env 是命令行的运行环境。
@@ -29,6 +31,10 @@ type Env struct {
 	Stderr io.Writer
 	// Getenv 读取环境变量；为 nil 时使用 os.Getenv（测试注入）。
 	Getenv func(string) string
+
+	// OnAgentEvent 在 Agent 的连接状态变化时被同步调用（connecting / pending / online / retrying），必须快速返回；为 nil 时不通知。
+	// 供把 Agent 嵌进别的进程的外壳（Android App，#355）显示状态；命令行不使用它。
+	OnAgentEvent func(agent.Event)
 }
 
 func (e *Env) normalize() {
@@ -80,14 +86,20 @@ func Run(ctx context.Context, args []string, env Env) int {
 		return cmdUpgrade(ctx, rest, env)
 	case "web-upgrade":
 		return cmdWebUpgrade(ctx, rest, env)
+	case "updater":
+		return cmdUpdater(ctx, rest, env)
 	case "auto-upgrade":
 		return cmdAutoUpgrade(ctx, rest, env)
 	case "gui-wake":
 		return cmdGuiWake(ctx, rest, env)
 	case "status":
 		return cmdStatus(ctx, rest, env)
+	case "selfcheck":
+		return cmdSelfcheck(ctx, rest, env)
 	case "holder":
 		return cmdHolder(ctx, rest, env)
+	case "supervise":
+		return cmdSupervise(ctx, rest, env)
 	case "id":
 		return cmdID(rest, env)
 	case "reset-id":
@@ -116,15 +128,18 @@ func usage(env Env) {
 
 命令:
   run         前台运行（按 Ctrl+C 退出；没有会话守护进程时终端会话随 Agent 进程结束）
-  install     安装为常驻服务（Linux systemd / OpenWrt procd / macOS launchd / Windows 计划任务），开机或登录后自启；
+  install     安装为常驻服务（Linux systemd / OpenWrt procd / 没有 systemd 的 Linux 用内置看护 / macOS launchd / Windows 计划任务），开机或登录后自启；
               默认同时安装「会话守护进程」，让终端会话挺过 Agent 的升级 / 重启 / 崩溃（OpenWrt 路由器上默认不装，要装加 --holder external）
-  upgrade     用当前这个（新）程序替换已安装的常驻服务并只重启 Agent：服务配置不改，会话守护进程里的会话不受影响，机器码与启用状态不变（只认 --user）
+  upgrade     用当前这个（新）程序替换已安装的常驻服务并只重启 Agent：服务配置不改，会话守护进程里的会话不受影响，机器码与启用状态不变（认 --user；想顺便开启自动升级时再加 --auto-upgrade / --auto-window，不加就保持现状）
   web-upgrade 决定是否允许管理员在 Web 上一键升级这台主机的 Agent：on / off / status（默认不允许；只有这台主机的所有者能打开，服务端改不了；仅 Linux 的 systemd 常驻服务）
-  auto-upgrade 决定这台主机的 Agent 要不要自己留意新版本：enable --mode notify|silent [--window HH:MM-HH:MM] [--trust-key rmpub1:…] / disable / status / keys（列出这个程序编进去的可信发布公钥）（默认关闭；只有这台主机的所有者能开，服务端改不了；静默模式要验发布签名；仅 Linux 的 systemd 常驻服务）
-  gui-wake    决定是否允许管理员 / 模型经 Hub 唤醒这台主机上的 Cursor 客户端（它须用 --remote-debugging-port 启动）：enable --allow probe,resume,new [--endpoint http://127.0.0.1:9222] / disable / status / probe（本机只读探测，不发送任何内容）（默认关闭；只有这台主机的所有者能开，服务端改不了；每次动作写本机审计日志）
+  updater     专用升级器（内部命令，不需要手动运行）：Agent 在 Web 升级时交接给任务计划程序启动，替换程序、等新版本连上服务端、等不到就还原；选项：run --data-dir <目录> [--log-file <文件>]
+  auto-upgrade 决定这台主机的 Agent 要不要自己留意新版本：enable --mode notify|silent [--window HH:MM-HH:MM] [--idle on|off] [--idle-minutes N] [--max-defer-days N] [--trust-key rmpub1:…] / disable / status / keys（列出这个程序编进去的可信发布公钥）（默认关闭；只有这台主机的所有者能开，服务端改不了；静默模式要验发布签名，并且默认只在主机空闲时开始；仅 Linux 的 systemd 常驻服务）
+  gui-wake    决定是否允许管理员 / 模型经 Hub 唤醒这台主机上的 Cursor 客户端（它须用 --remote-debugging-port 启动）：enable --allow probe,resume,new [--endpoint http://127.0.0.1:9222] [--maintain observe] / disable / status / probe（本机只读探测，不发送任何内容）/ check --repo repo:github.com/owner/name（新建会话的就绪度检查，逐项红绿灯，只读）/ survey --repo repo:github.com/owner/name [--yes] [--expand none]（真实窗口的只读勘察：点一次 New Agent 记下新输入框周围的结构、只展开不选择、再恢复原样；不输入、不发送、不碰数据目录；要人在场）（默认关闭；只有这台主机的所有者能开，服务端改不了；每次动作写本机审计日志）
   uninstall   卸载常驻服务（默认保留机器码，--purge 一并删除）
   status      显示本机机器码与服务状态
+  selfcheck   升级前自检（Web 升级前由 Agent 对新程序自动运行，也可手动运行）：核对本程序的版本，并对服务端做一次探测握手——服务端不登记它、不顶掉现有连接；只读，不改动任何本机文件。选项：--server <地址> [--pin sha256:…] [--insecure] [--data-dir <目录>] [--expect-version <版本>] [--no-probe]
   holder      管理会话守护进程（status / restart / stop / run），详见 %[1]s holder --help
+  supervise   没有 systemd 的 Linux 上的内置看护（status / restart / stop / up），详见 %[1]s supervise --help
   id          只打印本机机器码
   reset-id    重新生成机器码（旧机器码需要在 Web 上另行清理）
   version     显示版本
@@ -133,7 +148,7 @@ func usage(env Env) {
   --server <地址>       RelayMesh 服务端，例如 https://relay.example.com（也可用环境变量 %[3]s）
   --pin sha256:<指纹>   固定服务端证书指纹（自签名证书时使用，可重复；Web「接入主机」面板会给出完整命令）
   --insecure            允许明文 ws://（仅限你完全控制的内网）
-  --temp                使用临时身份（不落盘，每次运行机器码都不同；仅 run）
+  --temp                使用临时身份（不落盘，每次运行机器码都不同；仅 run）；模型执行的输出放在系统临时目录下的私有目录，退出即删
   --persist             显式使用持久身份（run 的默认行为；与 --temp 互斥）
   --no-elevate          Windows：临时运行时不请求管理员权限（默认在交互式终端里请求 UAC，也可用环境变量 %[5]s）
   --data-dir <目录>     身份文件目录（默认按用户 / 系统区分）
@@ -147,9 +162,10 @@ func usage(env Env) {
   --ssh-allow <目标>    SSH 网关只允许连接这些目标：CIDR（10.0.0.0/8）、IP 或主机名（可含 * 通配，可重复；也可用环境变量 %[9]s）。这是网关能连到哪里的唯一边界
   --user                仅为当前用户安装服务（install / uninstall / status；Windows 上不需要管理员）
   --no-linger           Linux：--user 安装时不要自动执行 loginctl enable-linger（默认会开启，让服务在退出登录后继续运行；卸载时只关闭由安装器开启的）
-  --auto-upgrade <模式> install：装好后同时开启自动升级——notify（只提示新版本）/ silent（在允许的时间段内自己下载、验签、升级）；仅 Linux 的 systemd 常驻服务，之后可用 auto-upgrade 命令修改或收回
+  --auto-upgrade <模式> install / upgrade：装好（升级好）后同时开启自动升级——notify（只提示新版本）/ silent（在允许的时间段内自己下载、验签、升级）；仅 Linux 的 systemd 常驻服务，之后可用 auto-upgrade 命令修改或收回；upgrade 不给它就保持现状
   --auto-window HH:MM-HH:MM  配合 --auto-upgrade silent：允许开始升级的时间段（主机本地时间，可跨午夜；默认不限）
   --highest             Windows：与 --user 合用，当前用户身份 + 最高权限（登录时自动带管理员令牌，无 UAC 弹窗；创建 / 修改 / 卸载任务需要管理员 PowerShell）
+  --yes                 upgrade：升级前核对出这台主机上有不止一个 Agent 身份（升级后在线的机器码可能换掉）时，核对过了也继续升级（没有终端时必须给；只对没有 systemd 的 Linux 主机有意义）
   --log-file <文件>     日志写入文件而不是终端（自动轮转；Windows 常驻任务默认启用，也可用环境变量 %[4]s）
 
 示例:
@@ -158,6 +174,7 @@ func usage(env Env) {
   %[1]s install --user --server https://relay.example.com                  （仅当前用户，不需要 root / 管理员；Linux 上会自动开启 linger）
   %[1]s install --user --highest --server https://relay.example.com        （Windows：当前用户 + 最高权限，管理员 PowerShell）
   sudo %[1]s install --server https://relay.example.com --auto-upgrade silent --auto-window 03:00-05:00   （Linux：装好后同时开启静默自动升级）
+  sudo %[1]s upgrade --auto-upgrade silent --auto-window 03:00-05:00                                       （Linux：已安装的 Agent 升级后同时开启静默自动升级）
   %[1]s id
 
 Windows 双击 exe（不带任何参数）会进入向导：问清服务端地址后以临时身份运行，关闭窗口即退出。

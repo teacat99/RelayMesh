@@ -7,11 +7,16 @@ import {
   setUnlockToken,
   terminalApi,
   toApiError,
+  type AgentRunLimitsPatch,
   type AuditLog,
+  type AutoUpgradeMode,
+  type AutoUpgradeSetResult,
   type DiscoveryView,
   type HistoryEntry,
   type HostDefault,
   type HostGrantResult,
+  type HostLogSource,
+  type HostLogView,
   type HostView,
   type LauncherOtherRun,
   type LauncherRunPlan,
@@ -20,6 +25,8 @@ import {
   type GuiWakeResult,
   type LauncherRunView,
   type PendingView,
+  type PrunePreview,
+  type RetentionSaveResult,
   type SessionEnableRequest,
   type SessionEnableResult,
   type SessionInfo,
@@ -32,7 +39,7 @@ import {
   type UninstallOutcome,
   type UpgradeJobView,
 } from '../api/terminal'
-import { withFreshUnlock, withUnlockOnDemand } from '../lib/terminal/unlockRetry'
+import { recentlyVerified, withFreshUnlock, withUnlockOnDemand } from '../lib/terminal/unlockRetry'
 import { hostTitle } from '../lib/terminal/format'
 import { runPollDelay, runsJustEnded } from '../lib/terminal/launcherRun'
 import { finishedUpgrades } from '../lib/terminal/upgrade'
@@ -133,6 +140,8 @@ export const useTerminalStore = defineStore('terminal', () => {
   const unlockToken = ref('')
   const unlockedUntil = ref(0)
   let absoluteUntil = 0
+  /** 最近一次用密码换到解锁令牌的时刻（毫秒；0 = 本页没换过，令牌是沿用的）。服务端要求「刚刚」输入过密码的操作据此判断要不要先弹密码框。 */
+  let verifiedAt = 0
   const idleSeconds = ref(900)
   const now = ref(Date.now())
   let clockTimer: ReturnType<typeof setInterval> | null = null
@@ -156,6 +165,7 @@ export const useTerminalStore = defineStore('terminal', () => {
     unlockToken.value = ''
     unlockedUntil.value = 0
     absoluteUntil = 0
+    verifiedAt = 0
     setUnlockToken('')
     stopClock()
   }
@@ -192,6 +202,7 @@ export const useTerminalStore = defineStore('terminal', () => {
     idleSeconds.value = res.idle_seconds > 0 ? res.idle_seconds : 900
     absoluteUntil = res.expires_at ? Date.parse(res.expires_at) || 0 : 0
     unlockToken.value = res.token
+    verifiedAt = Date.now()
     setUnlockToken(res.token)
     touchUnlock()
     now.value = Date.now()
@@ -260,6 +271,15 @@ export const useTerminalStore = defineStore('terminal', () => {
     }, opts)
   }
 
+  /**
+   * Cursor SDK 桥与 Key 的写操作（安装 / 回退 / 装垫片 / 保存设置 / 设置或清除 Key，#384 二期）：服务端要求解锁令牌是刚刚才用密码换来的。
+   * 本页最近没输入过密码（令牌是沿用的、或已经过了窗口）就先弹出密码框再发请求，不白挨一次 403 与一条「令牌不够新」的拒绝审计；
+   * 刚输入过就直接发，服务端仍说不新（窗口估错、令牌被撤销……）再补一次。用户取消时抛 UnlockCancelled，调用方静默处理（什么都没有发生）。
+   */
+  function sdkWrite<T>(fn: () => Promise<T>, reason: string): Promise<T> {
+    return freshUnlock(fn, reason, { force: !recentlyVerified(verifiedAt, Date.now()) })
+  }
+
   // ---------- 终端偏好 ----------
   function applyPrefs(p: TerminalPrefsView) {
     if (status.value) status.value = { ...status.value, prefs: p }
@@ -276,10 +296,59 @@ export const useTerminalStore = defineStore('terminal', () => {
     applyPrefs(r.prefs)
   }
 
+  /**
+   * 保留天数 / 加密开关保存后：偏好、生效的保留策略与存储概况一次换新（服务端把它们一起带回来），界面不必再等下一次状态轮询。
+   * 状态还没加载时什么也不做（等第一次 loadStatus）。
+   */
+  function applyRetentionResult(r: RetentionSaveResult) {
+    if (status.value) status.value = { ...status.value, prefs: r.prefs, retention: r.retention, run_storage: r.run_storage }
+  }
+
+  /**
+   * 修改终端记录 / 模型运行记录的保留天数（#363）。需要解锁；用户取消时抛 UnlockCancelled。
+   * 改短运行记录保留期、且会让现有记录进入清理范围时抛 code=prune_confirm_required 的 TerminalApiError（data 里有条数），
+   * 调用方把确认过的条数放进 confirm_prune 再调一次。
+   */
+  async function saveRetentionDays(body: { record_days?: number | null; run_days?: number | null; confirm_prune?: number }): Promise<RetentionSaveResult> {
+    const r = await withUnlock(() => terminalApi.setRetentionDays(body), '修改保留天数会让较早的记录被永久删除，需要再次验证密码')
+    applyRetentionResult(r)
+    return r
+  }
+
+  /** 记录加密开关（#363）：true 开启、false 关闭、null 恢复为环境变量的默认。需要解锁；用户取消时抛 UnlockCancelled。 */
+  async function saveRecordEncrypt(enabled: boolean | null): Promise<RetentionSaveResult> {
+    const r = await withUnlock(() => terminalApi.setRecordEncrypt(enabled), '修改记录加密开关需要再次验证密码')
+    applyRetentionResult(r)
+    return r
+  }
+
+  /** 预览清理 N 天前已结束的模型运行记录会删掉什么（只读）。需要解锁；用户取消时抛 UnlockCancelled。 */
+  function previewRunPrune(days: number): Promise<PrunePreview> {
+    return withUnlock(() => terminalApi.previewRunPrune(days), '清理模型运行记录前需要再次验证密码')
+  }
+
+  /** 带着预览的截止时间与条数确认清理，返回实际删除的条数，并刷新存储概况。条数对不上抛 code=prune_changed（一条都不删）。 */
+  async function confirmRunPrune(cutoff: string, expectCount: number): Promise<number> {
+    const r = await withUnlock(() => terminalApi.pruneRuns(cutoff, expectCount), '清理模型运行记录会永久删除数据，需要再次验证密码')
+    if (status.value) status.value = { ...status.value, run_storage: r.run_storage }
+    return r.deleted
+  }
+
   /** Agent 自动升级总闸。需要解锁（它决定主机上的 Agent 能不能向服务端问新版本）；用户取消解锁时抛 UnlockCancelled。 */
   async function saveAgentAutoUpgrade(enabled: boolean): Promise<void> {
     const r = await withUnlock(() => terminalApi.setAutoUpgradePrefs(enabled), '修改 Agent 自动升级总闸需要再次验证密码')
     applyPrefs(r.prefs)
+  }
+
+  /**
+   * 修改「运行频率限额」小节的六项（#385）：每项数字、null（恢复内置默认）或不写（不改）。需要解锁（这几道刹车决定管理 Agent 能多频繁地唤醒子会话、
+   * GUI 唤醒与失败任务的自动续跑能重来几次）；用户取消解锁时抛 UnlockCancelled；服务端校验不过抛带可读原因的 TerminalApiError，调用方就地显示。
+   * 保存后对下一次调用（GUI 唤醒 / 自动续跑是下一次唤醒 / 下一次续跑的判断）立刻生效。
+   */
+  async function saveAgentRunLimits(patch: AgentRunLimitsPatch): Promise<TerminalPrefsView> {
+    const r = await withUnlock(() => terminalApi.setAgentRunLimits(patch), '修改运行频率限额需要再次验证密码（它们是防止智能体互相唤醒形成循环、失败的任务无休止重来的刹车）')
+    applyPrefs(r.prefs)
+    return r.prefs
   }
 
   /**
@@ -444,7 +513,7 @@ export const useTerminalStore = defineStore('terminal', () => {
   }
 
   /**
-   * 发送一次 GUI 唤醒（续聊，#300）：需要刚刚解锁；用户取消解锁时抛 UnlockCancelled，什么都没发生。
+   * 发送一次 GUI 唤醒（续聊 #300 / 新开会话 #326，由 body.action 决定）：需要刚刚解锁；用户取消解锁时抛 UnlockCancelled，什么都没发生。
    * beforeSend 在「解锁完成、真正发请求之前」执行（每次尝试都执行，解锁后的重试也一样）：它抛错就不发送——
    * 用来在人输完密码之后、点发送之前最后一次核对预览有没有变（会话、文字、主机）。
    */
@@ -666,6 +735,12 @@ export const useTerminalStore = defineStore('terminal', () => {
     return r.grant
   }
 
+  /** 授权 / 收回一把令牌使用一台临时主机（只放 Hub 内存，需要解锁）。 */
+  async function setTempModelToken(code: string, credentialId: number, granted: boolean) {
+    await withUnlock(() => terminalApi.setTempModelToken(code, credentialId, granted), granted ? '授权令牌使用临时主机需要再次验证密码' : '收回令牌对临时主机的授权需要再次验证密码')
+    await refreshHosts()
+  }
+
   async function ignoreHost(code: string) {
     await withUnlock(() => terminalApi.ignore(code), '忽略主机需要再次验证密码')
     await refreshHosts()
@@ -770,6 +845,28 @@ export const useTerminalStore = defineStore('terminal', () => {
     const r = await withUnlock(() => terminalApi.webUpgrade(code, confirmSessions), '一键升级需要再次验证密码')
     await refreshHosts()
     return r.upgrade_job
+  }
+
+  /**
+   * 请这台主机的 Agent 把自动升级模式设为 off / notify / silent（#362）。服务端等 Agent 的回执，成功才返回；
+   * Agent 拒绝（409 refused，带原因代码）、没有回执（504 timeout，结果未知）等失败照常抛出，由调用方按错误代码说明。
+   * 不论成败都刷新主机清单：超时的结果可能已经生效，卡片上的模式以 Agent 重新握手后声明的为准。
+   */
+  async function setHostAutoUpgrade(code: string, mode: AutoUpgradeMode): Promise<AutoUpgradeSetResult> {
+    try {
+      const r = await withUnlock(() => terminalApi.setAutoUpgrade(code, mode), '修改主机的自动升级模式需要再次验证密码')
+      return r.auto_upgrade
+    } finally {
+      await refreshHosts().catch(() => undefined)
+    }
+  }
+
+  /**
+   * 读取一台主机上设备端日志最近的若干行（#427）。内容只在这次请求期间经过 Hub 的内存；是否允许由设备所有者在手机上的开关决定
+   * （没开时服务端回 403 log_read_off，调用方按错误代码说明）。需要解锁，并受同一台主机 5 秒一次的限频（429 rate_limited，带 retry_after）。
+   */
+  function readHostLog(code: string, src: HostLogSource): Promise<HostLogView> {
+    return withUnlock(() => terminalApi.hostLogs(code, src), '读取主机的设备日志需要再次验证密码')
   }
 
   // ---------- 会话操作 ----------
@@ -999,6 +1096,11 @@ export const useTerminalStore = defineStore('terminal', () => {
     saveFixedCols,
     saveRecordMaxLines,
     saveAgentAutoUpgrade,
+    saveAgentRunLimits,
+    saveRetentionDays,
+    saveRecordEncrypt,
+    previewRunPrune,
+    confirmRunPrune,
     launchers,
     saveLauncher,
     deleteLauncher,
@@ -1035,6 +1137,7 @@ export const useTerminalStore = defineStore('terminal', () => {
     withUnlock,
     unlockOnDemand,
     freshUnlock,
+    sdkWrite,
     noteActivity,
     // 加载
     loadStatus,
@@ -1048,6 +1151,7 @@ export const useTerminalStore = defineStore('terminal', () => {
     enableHost,
     previewGrantModels,
     grantModelsToExisting,
+    setTempModelToken,
     ignoreHost,
     unignoreHost,
     disableHost,
@@ -1063,6 +1167,8 @@ export const useTerminalStore = defineStore('terminal', () => {
     openUpgradeWindow,
     closeUpgradeWindow,
     webUpgrade,
+    setHostAutoUpgrade,
+    readHostLog,
     createSession,
     openSshTerminal,
     setHostLifecycle,

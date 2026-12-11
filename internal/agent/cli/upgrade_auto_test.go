@@ -156,6 +156,35 @@ func TestAutoUpgradeRollsBackWhenTheNewVersionNeverComesOnline(t *testing.T) {
 	}
 }
 
+// 还原之后重启前清失败状态，只是为了不让重启被启动频率限制拒绝：这一条命令自己失败（例如状态本来就是干净的）
+// 不该拦住重启。
+func TestAutoUpgradeRollbackRestartCarriesOnWhenClearingTheFailedStateFails(t *testing.T) {
+	a := newAutoUpgrade(t)
+	a.opts.timeout = 3 * time.Second
+	a.h.runErr["systemctl reset-failed"] = errors.New("exit status 1")
+	a.onRestart(func(n int) {
+		if n == 2 {
+			a.markOnline(t, a.env.Version)
+		}
+	})
+
+	_, err := a.run()
+	if err == nil || !strings.Contains(err.Error(), "已还原为旧版本并确认它重新连上了服务端") || strings.Contains(err.Error(), "重启服务失败") {
+		t.Fatalf("清失败状态失败应被忽略，还原后的重启照常进行并确认旧版本上线: %v", err)
+	}
+	if got := a.h.read(t, sysAgentBin); got != oldAgentBody {
+		t.Fatalf("应还原为旧程序: %q", got)
+	}
+	want := strings.Join([]string{
+		"systemctl restart relaymesh-agent.service",
+		"systemctl reset-failed relaymesh-agent.service",
+		"systemctl restart relaymesh-agent.service",
+	}, "\n")
+	if got := strings.Join(a.h.cmds, "\n"); got != want {
+		t.Fatalf("命令序列不对:\n%s", got)
+	}
+}
+
 func TestAutoUpgradeDoesNotMistakeAStaleMarkerForTheNewVersion(t *testing.T) {
 	a := newAutoUpgrade(t)
 	a.opts.timeout = 2 * time.Second
@@ -323,7 +352,8 @@ func TestUpgradeOptionsValidation(t *testing.T) {
 		{"expect-version 不与 auto-rollback 合用", "linux", upgradeOptions{expect: "1.8.0"}, "--expect-version 只与 --auto-rollback 合用"},
 		{"auto-rollback 缺少版本号", "linux", upgradeOptions{autoRollback: true, dataDir: dataDir}, "--expect-version"},
 		{"auto-rollback 的版本号夹带路径", "linux", upgradeOptions{autoRollback: true, expect: "../x", dataDir: dataDir}, "--expect-version"},
-		{"auto-rollback 只支持 Linux", "darwin", upgradeOptions{autoRollback: true, expect: "1.8.0", dataDir: dataDir}, "只支持 Linux"},
+		{"auto-rollback 不支持 Windows（它有自己的升级器）", "windows", upgradeOptions{autoRollback: true, expect: "1.8.0", dataDir: dataDir}, "只支持 Linux"},
+		{"auto-rollback 也支持 macOS", "darwin", upgradeOptions{from: staged, autoRollback: true, expect: "1.8.0", dataDir: dataDir, removeSource: true}, ""},
 		{"remove-source 需要 from", "linux", upgradeOptions{removeSource: true, dataDir: dataDir}, "--remove-source 需要同时给出 --from"},
 		{"remove-source 只能删暂存目录里的文件", "linux", upgradeOptions{from: filepath.Join(t.TempDir(), "agent"), removeSource: true, dataDir: dataDir}, "只能删除数据目录的暂存目录"},
 		{"remove-source 不能指向暂存目录的上一级", "linux", upgradeOptions{from: filepath.Join(dataDir, "agent"), removeSource: true, dataDir: dataDir}, "只能删除数据目录的暂存目录"},
@@ -352,6 +382,7 @@ func TestUpgradeOptionsValidation(t *testing.T) {
 }
 
 func TestUpgradeCommandRejectsBadFlagCombinationsBeforeTouchingAnything(t *testing.T) {
+	blockRealSys(t) // 万一漏过校验，也不能真的去升级这台机器上的服务
 	for _, args := range [][]string{
 		{"--expect-version", "1.8.0"},
 		{"--auto-rollback"},

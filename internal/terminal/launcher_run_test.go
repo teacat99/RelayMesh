@@ -59,17 +59,13 @@ func TestRenderLauncherPrompt(t *testing.T) {
 	render := func(custom, wf string) string {
 		return renderLauncherWake(ctx, st, launcherWake{Kind: sessionprompt.KindResume, Custom: custom, WorkflowID: wf}).Text
 	}
-	def := render("", "wf-1")
-	for _, need := range []string{"wf-1", "没有人在终端里看你的输出", "interactive_feedback", "结束前都要向 RelayMesh 发一条消息", "结束本次运行", "确认卡"} {
-		if !strings.Contains(def, need) {
-			t.Errorf("默认提示词应含 %q：%s", need, def)
-		}
+	// 续聊的内置默认就是「继续」（#390）：被续聊的对话自己带着 RelayMesh 的接入与汇报约定，
+	// 默认文字里没有占位符、没有「现状」，也不点名工作流——有没有工作流编号结果都一样。
+	if def := render("", "wf-1"); def != "继续" {
+		t.Errorf("续聊的默认提示词应就是「继续」：%q", def)
 	}
-	if strings.Contains(def, "%") || strings.ContainsAny(def, "\r\n") {
-		t.Errorf("默认提示词不该留占位符或换行: %q", def)
-	}
-	if noWf := render("", ""); !strings.Contains(noWf, "读取我离线期间的追加指令") || strings.Contains(noWf, "%") || strings.Contains(noWf, "工作流 （") {
-		t.Errorf("没有工作流编号时默认提示词不点名：%s", noWf)
+	if noWf := render("", ""); noWf != "继续" {
+		t.Errorf("没有工作流编号时默认提示词也是「继续」：%q", noWf)
 	}
 	if got := render("  看看 %workflow 的收件箱  ", "wf-2"); got != "看看 wf-2 的收件箱" {
 		t.Errorf("自定义提示词应替换 %%workflow 并去掉首尾空白: %q", got)
@@ -81,25 +77,30 @@ func TestRenderLauncherPrompt(t *testing.T) {
 	}
 }
 
-// 表单里展示的三个默认正文（「以默认为底稿」填进去就要能存）：一行、不超过预设里正文的字数上限、变量原样保留；
+// 表单里展示的两个默认正文（「以默认为底稿」填进去就要能存）：一行、不超过预设里正文的字数上限；
+// 新开对话的默认正文要保留 %workflow（智能体靠它接入会话；续聊的默认就是「继续」，不带变量，#390）；
 // 字数上限与会话 / 全局模板同一个（TemplateMaxRunes）。
 func TestExposedPromptDefaultsFitPresetLimits(t *testing.T) {
 	if store.MaxHeadlessPromptRunes != sessionprompt.TemplateMaxRunes {
 		t.Fatalf("预设正文上限（%d）应与模板上限 %d 一致", store.MaxHeadlessPromptRunes, sessionprompt.TemplateMaxRunes)
 	}
 	cases := map[string]struct {
-		text string
-		max  int
+		text         string
+		max          int
+		needWorkflow bool
 	}{
-		"续聊":   {sessionprompt.OneLine(sessionprompt.Builtin(sessionprompt.KindResume, true)), store.MaxHeadlessPromptRunes},
-		"新开对话": {sessionprompt.OneLine(sessionprompt.Builtin(sessionprompt.KindNew, true)), store.MaxHeadlessPromptRunes},
+		"续聊":   {sessionprompt.OneLine(sessionprompt.Builtin(sessionprompt.KindResume, true)), store.MaxHeadlessPromptRunes, false},
+		"新开对话": {sessionprompt.OneLine(sessionprompt.Builtin(sessionprompt.KindNew, true)), store.MaxHeadlessPromptRunes, true},
 	}
 	for name, c := range cases {
 		if n := len([]rune(c.text)); n == 0 || n > c.max {
 			t.Errorf("%s 的默认正文 %d 字，应在 1～%d 之间", name, n, c.max)
 		}
-		if strings.ContainsAny(c.text, "\r\n\t") || !strings.Contains(c.text, "%workflow") {
-			t.Errorf("%s 的默认正文应是一行并保留 %%workflow: %q", name, c.text)
+		if strings.ContainsAny(c.text, "\r\n\t") {
+			t.Errorf("%s 的默认正文应是一行: %q", name, c.text)
+		}
+		if c.needWorkflow && !strings.Contains(c.text, "%workflow") {
+			t.Errorf("%s 的默认正文应保留 %%workflow: %q", name, c.text)
 		}
 	}
 }
@@ -112,6 +113,9 @@ func TestExtractRunReply(t *testing.T) {
 		{"被截断的半行事件不当作回复", "…text\",\"session_id\":\"c\"}\n", ""},
 		{"空输出", "", ""},
 		{"结果为空：退回纯文本行", "{\"type\":\"result\",\"result\":\"  \"}\nwarn: x\n", "warn: x"},
+		// 开了「记录资源占用」的 CLI 预设（#407）：主机守护进程会在 result 之后补写一行 system/rm_stats（收尾行），它不是回复，也不能把回复挤掉。
+		{"收尾的资源行在结果事件之后：回复仍取结果事件", "{\"type\":\"result\",\"is_error\":false,\"result\":\"做完了\"}\n{\"type\":\"system\",\"subtype\":\"rm_stats\",\"rss_mb\":5,\"procs\":2}\n", "做完了"},
+		{"没有结果事件、末尾是资源行：退回资源行之前的纯文本行", "{\"type\":\"system\"}\nError: chat not found\n{\"type\":\"system\",\"subtype\":\"rm_stats\",\"rss_mb\":5,\"procs\":2}\n", "Error: chat not found"},
 	}
 	for _, c := range cases {
 		if got := extractRunReply(c.in); got != c.want {
@@ -204,9 +208,12 @@ func TestLauncherRunSubmitsExactCommandAndLeavesChatLines(t *testing.T) {
 	if run.Cwd != "/work/app" {
 		t.Fatalf("应在预设目录里运行: %q", run.Cwd)
 	}
-	// 预设没设最长运行时间：默认平台上限 7 天，下发给主机的超时与默认提示词里的提醒一致。
-	if plan.MaxRunSeconds != headlessTimeoutSec || run.TimeoutSec != headlessTimeoutSec || !strings.Contains(run.Cmd, "本次运行最长 7 天") {
+	// 预设没设最长运行时间：默认平台上限 7 天，下发给主机的超时就是它；但那不是用户的选择，默认提示词里不补「本次运行最长 7 天」（#393 C）。
+	if plan.MaxRunSeconds != headlessTimeoutSec || run.TimeoutSec != headlessTimeoutSec {
 		t.Fatalf("没设最长运行时间时应是 7 天：plan=%d host=%d", plan.MaxRunSeconds, run.TimeoutSec)
+	}
+	if strings.Contains(run.Cmd, "本次运行最长") {
+		t.Fatalf("没设最长运行时间时默认提示词不该补时限提醒：%s", run.Cmd)
 	}
 
 	rec := f.waitRunFinal(t, plan.RunID)

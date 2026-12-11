@@ -293,6 +293,7 @@ func TestRealModelExecLargeOutputStaysOnHost(t *testing.T) {
 	marker := fmt.Sprintf("MIDDLE_%d", a*b)
 
 	script := fmt.Sprintf("yes abcdefghij | head -c 1000000; echo MIDDLE_$((%d*%d)); yes klmnopqrst | head -c 1000000; echo END_OF_OUTPUT", a, b)
+	dbBefore := hubDBBytes(l)
 	res := m.exec(l.code, script, map[string]any{"max_output_bytes": 65536})
 	out := res.obj("stdout")
 	if res.str("state") != "succeeded" || out["truncated"] != true || out.num("bytes") < 2000000 || len(out.str("text")) != 65536 {
@@ -332,16 +333,23 @@ func TestRealModelExecLargeOutputStaysOnHost(t *testing.T) {
 	if where, found := l.dbContains(marker); found {
 		t.Fatalf("完整输出不应进入 Hub 的 %s", where)
 	}
-	var dbBytes int64
+	// 看的是这次运行前后的增量，不是绝对大小：全新的库本身就有一两个 MB（表与索引，#351 补了读索引之后超过了 1 MiB），
+	// 绝对上限会随结构增长而误报（HEAD 上就是这样失败的）。输出若被存进库，增量至少是 2 MB。
+	if grew := hubDBBytes(l) - dbBefore; grew > 256<<10 {
+		t.Fatalf("2 MB 的输出不应让 Hub 的数据库文件膨胀（运行前 %d 字节，增长了 %d 字节）", dbBefore, grew)
+	}
+}
+
+// hubDBBytes 是 Hub 数据库文件（含日志文件）当前的总字节数。
+func hubDBBytes(l *execLab) int64 {
+	var n int64
 	files, _ := filepath.Glob(filepath.Join(l.h.dir, "relaymesh.db*"))
 	for _, f := range files {
 		if fi, err := os.Stat(f); err == nil {
-			dbBytes += fi.Size()
+			n += fi.Size()
 		}
 	}
-	if dbBytes > 1<<20 {
-		t.Fatalf("2 MB 的输出不应让 Hub 的数据库文件膨胀（现在 %d 字节）", dbBytes)
-	}
+	return n
 }
 
 // AC-P6：取消——进程组被结束；全局暂停会取消进行中的运行并拒绝新的运行。

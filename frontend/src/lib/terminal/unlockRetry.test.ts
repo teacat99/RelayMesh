@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert'
 import { test } from 'node:test'
-import { carriesUnlock, withFreshUnlock, withUnlockOnDemand, type FreshUnlockDeps, type UnlockOnDemandDeps } from './unlockRetry'
+import { FRESH_GUESS_MS, carriesUnlock, recentlyVerified, withFreshUnlock, withUnlockOnDemand, type FreshUnlockDeps, type UnlockOnDemandDeps } from './unlockRetry'
 
 class Needs extends Error {}
 class Cancelled extends Error {}
@@ -217,4 +217,18 @@ test('分支的两个放宽入口按「方法 + 精确路径」带解锁令牌�
   // 原有前缀不受 method 影响
   assert.equal(carriesUnlock('/terminal/hosts', 'get'), true)
   assert.equal(carriesUnlock('/credentials/12', 'delete'), true)
+})
+
+test('「刚刚输入过密码」的本地估计：窗口内算新，没换过 / 过了窗口 / 时钟倒退都按不新处理', () => {
+  const t0 = 1_700_000_000_000
+  assert.ok(FRESH_GUESS_MS < 2 * 60_000, '估计窗口必须比服务端的 2 分钟短，估长了会白挨 403 与拒绝审计')
+  assert.equal(recentlyVerified(t0, t0), true, '刚换到')
+  assert.equal(recentlyVerified(t0, t0 + FRESH_GUESS_MS - 1), true, '窗口的最后一毫秒')
+  assert.equal(recentlyVerified(t0, t0 + FRESH_GUESS_MS), false, '到点就不算了')
+  assert.equal(recentlyVerified(0, t0), false, '没换过（本页只是沿用之前的令牌）')
+  assert.equal(recentlyVerified(-5, t0), false)
+  assert.equal(recentlyVerified(Number.NaN, t0), false)
+  assert.equal(recentlyVerified(t0, t0 - 1), false, '系统时钟被往回调过：宁可多问一次')
+  assert.equal(recentlyVerified(t0, t0 + 30_000, 20_000), false, '窗口可以自定义')
+  assert.equal(recentlyVerified(t0, t0 + 10_000, 20_000), true)
 })

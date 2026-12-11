@@ -60,7 +60,8 @@ describe('会话流排版', () => {
     assert.ok(start > 0 && end > start, '轮次组与末尾组的顺序不对')
     const body = list.slice(start, end)
     // 间隙里的条目（您的追加 / 进度通知 / 任务进展卡 / 确认卡 / 恢复胶囊……）合并成一条流，只经由同一个可复用模板渲染
-    assert.match(body, /<ReuseGap\s[^>]*?timelineBlocks\[session\.session_id\]/s)
+    // （#353：每个间隙有自己的窗口，传进去的是窗口起点之后的块 visibleGapBlocks(key)；起点为 0 时就是 timelineBlocks[key] 本身）
+    assert.match(body, /<ReuseGap\s[^>]*?visibleGapBlocks\(session\.session_id\)/s)
     assert.match(body, /data-testid="anchor-divider"/)
     assert.match(body, /:id="`session-\$\{session\.session_id\}`"/)
     // 恢复胶囊在间隙模板里渲染

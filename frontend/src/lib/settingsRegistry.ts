@@ -12,7 +12,7 @@ export type SettingsOwner = 'common' | AppMode
 
 export type SettingsCategoryId =
   | 'appearance' | 'security' | 'oauth' | 'backup' | 'diagnostics' | 'about'
-  | 'waiting' | 'prompts' | 'speech' | 'presets' | 'authProfiles' | 'sessionPrompts' | 'search' | 'sessionData'
+  | 'waiting' | 'prompts' | 'speech' | 'presets' | 'sessionRules' | 'search' | 'sessionData'
   | 'termPrefs' | 'modelAccess' | 'retention'
 
 export interface SettingsCategory {
@@ -25,16 +25,15 @@ export interface SettingsCategory {
 
 export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
   // ---- RelayMesh ----
-  { id: 'waiting', label: '等待策略', owner: 'relay', hint: '智能体等待你反馈时的超时与轮询节奏、追加指令的提醒方式，以及分支会话请示的定夺与转交' },
-  { id: 'prompts', label: '提示词流转', owner: 'relay', hint: '发给智能体的服务指引与各场景的回执提示词' },
+  { id: 'waiting', label: '等待策略', owner: 'relay', hint: '追加指令的提醒方式、恢复胶囊提醒（久没更新时提醒智能体 / 网页 / 手机）、分支会话请示的定夺与转交、异步对话下汇报默认不阻塞；折叠着的「同步 1:1」里是智能体阻塞等你回复时的超时与轮询节奏' },
+  { id: 'prompts', label: '提示词流转', owner: 'relay', hint: '两种对话模式共用的用户记忆、服务指引与规范库，异步对话里智能体实际收到的回执（只读预览），以及折叠着的同步 1:1 等待 / 超时提示词' },
   { id: 'speech', label: '语音 ASR', owner: 'relay', hint: '语音输入的识别服务与语言' },
-  { id: 'presets', label: '快捷标签预设', owner: 'relay', hint: '反馈输入框上方的快捷语，以及工作流阶段模板' },
-  { id: 'authProfiles', label: '授权档位', owner: 'relay', hint: '异步对话模式下，智能体不必先问就能直接处理哪些事' },
-  { id: 'sessionPrompts', label: '会话提示词', owner: 'relay', hint: '常驻规则的内置模板（主线 / 分支）：会话输入区的「常驻」里一点套用，新建会话时也能选' },
+  { id: 'presets', label: '快捷标签预设', owner: 'relay', hint: '反馈输入框上方的快捷回复预设，以及折叠着的同步 1:1 工作流阶段模板' },
+  { id: 'sessionRules', label: '会话规范', owner: 'relay', hint: '写给会话里智能体看的三类规则的「默认版本」：授权档位（异步对话里智能体不必先问就能做哪些事）、常驻规则模板（主线 / 分支）、唤醒词。每个会话可以在输入区工具条的「会话规范」里改成自己的版本，没写就用这里的' },
   { id: 'search', label: '搜索', owner: 'relay', hint: '全文索引的状态与开关，以及可选的语义检索：在线嵌入服务的地址、API Key（加密保存、只写不读）、测试连接与用量' },
   { id: 'sessionData', label: '会话数据与图片', owner: 'relay', hint: '本地草稿缓存与图片下载限速' },
   // ---- ExecMesh ----
-  { id: 'termPrefs', label: '终端偏好', owner: 'exec', hint: '终端字号、多行粘贴确认与同时保持连接的会话数' },
+  { id: 'termPrefs', label: '终端偏好', owner: 'exec', hint: '终端字号、多行粘贴确认、同时保持连接的会话数，以及运行频率限额（智能体发起的运行、GUI 唤醒、自动续跑）' },
   { id: 'modelAccess', label: '模型执行与权限', owner: 'exec', hint: '哪些模型可以使用哪些主机，以及新主机、新模型的默认授权' },
   { id: 'retention', label: '记录与保留', owner: 'exec', hint: '终端记录与模型运行记录的保留策略' },
   // ---- 通用 ----
@@ -47,6 +46,29 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
 ]
 
 const BY_ID: Readonly<Record<string, SettingsCategory>> = Object.fromEntries(SETTINGS_CATEGORIES.map(c => [c.id, c]))
+
+/** 「会话规范」设置页里的三个页签：与会话里「会话规范」弹窗的三个页签一一对应（授权 / 常驻规则 / 唤醒词）。 */
+export type SessionRulesTab = 'auth' | 'resident' | 'wake'
+
+export const SESSION_RULES_TABS: readonly { id: SessionRulesTab; label: string }[] = [
+  { id: 'auth', label: '授权档位' },
+  { id: 'resident', label: '常驻规则' },
+  { id: 'wake', label: '唤醒词' },
+]
+
+/**
+ * 合并之前的旧分类 id（#422 改进：「授权档位」「会话提示词」并成「会话规范」）。
+ * 旧的跳转、保存下来的位置与别处写死的 id 仍然有效：落到「会话规范」并带上原来那一页对应的页签。
+ */
+const LEGACY_CATEGORIES: Readonly<Record<string, { id: SettingsCategoryId; tab: SessionRulesTab }>> = {
+  authProfiles: { id: 'sessionRules', tab: 'auth' },
+  sessionPrompts: { id: 'sessionRules', tab: 'resident' },
+}
+
+/** 旧分类 id 对应的新位置；不是旧 id（含原型属性名）返回 undefined。 */
+export function legacyCategory(wanted: string | null | undefined): { id: SettingsCategoryId; tab: SessionRulesTab } | undefined {
+  return wanted && Object.prototype.hasOwnProperty.call(LEGACY_CATEGORIES, wanted) ? LEGACY_CATEGORIES[wanted] : undefined
+}
 
 export function categoryById(id: string): SettingsCategory | undefined {
   return Object.prototype.hasOwnProperty.call(BY_ID, id) ? BY_ID[id] : undefined
@@ -71,7 +93,7 @@ export function firstCategory(module: AppMode): SettingsCategoryId {
  * 通用分类与本模块的分类原样返回；另一个模块的分类、未知 id 或空值回到本模块的第一个分类。
  */
 export function resolveCategory(module: AppMode, wanted: string | null | undefined): SettingsCategoryId {
-  const c = wanted ? categoryById(wanted) : undefined
+  const c = wanted ? categoryById(legacyCategory(wanted)?.id ?? wanted) : undefined
   if (c && (c.owner === 'common' || c.owner === module)) return c.id
   return firstCategory(module)
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/teacat99/RelayMesh/v2/internal/config"
 	"github.com/teacat99/RelayMesh/v2/internal/cursorhook"
+	"github.com/teacat99/RelayMesh/v2/internal/model"
 	"github.com/teacat99/RelayMesh/v2/internal/store"
 )
 
@@ -234,9 +236,12 @@ func TestInboxAPI_RevokeBeforeAndAfterTheAgentReadIt(t *testing.T) {
 	if !sawRevoke {
 		t.Fatal("读后撤回应广播 queued_feedback_revoked 且带 delivered")
 	}
-	// 重复撤回是冲突，不是成功
-	if code, _, _ = ntfyCall(t, srv, http.MethodPost, "/api/v1/feedbacks/queued/"+idString(read["id"])+"/revoke", nil); code < 400 {
-		t.Fatalf("重复撤回应报错，得到 %d", code)
+	// 重复撤回是幂等重放（#382）：网页上一次撤回的响应丢了，重发要拿回同一份内容，而不是被拒绝（以前报冲突，文字就丢了）；
+	// 重放带 already_revoked，不再广播。详见 TestInboxAPI_RevokeIsIdempotentAndReplayDoesNotBroadcast。
+	code, out, raw = ntfyCall(t, srv, http.MethodPost, "/api/v1/feedbacks/queued/"+idString(read["id"])+"/revoke", nil)
+	replay, _ := out["revoked"].(map[string]any)
+	if code != http.StatusOK || replay["already_revoked"] != true || replay["response_text"] != "读了之后撤回" {
+		t.Fatalf("重复撤回应是幂等重放（200、already_revoked、同一份内容），得到 %d %s", code, raw)
 	}
 }
 
@@ -274,6 +279,74 @@ func TestInboxAPI_RevokeAfterReminderCarriesAgentNotified(t *testing.T) {
 	revoked = out["revoked"].(map[string]any)
 	if code != http.StatusOK || revoked["agent_notified"] == true || revoked["delivered"] == true {
 		t.Fatalf("谁都没提醒过的撤回不应 agent_notified: %d %s", code, raw)
+	}
+}
+
+// #382：撤回幂等。网页上撤回的响应丢了（页面重连、超时），重发同一个请求：拿回同一份内容，带 already_revoked，
+// 第一次广播过了、重放不再广播（别的页面不会被重复刷新）；已被智能体确认的、不存在的仍是报错。
+func TestInboxAPI_RevokeIsIdempotentAndReplayDoesNotBroadcast(t *testing.T) {
+	srv, st := newNtfyTestServer(t, nil)
+	ctx := context.Background()
+	wf := "wf-api-revoke-idem"
+	ch := listenSSE(t, srv)
+
+	code, out, raw := ntfyCall(t, srv, http.MethodPost, "/api/v1/workflows/"+wf+"/append", map[string]any{
+		"response_text": "撤回响应丢了也要找回的正文",
+		"user_messages": []string{"快捷一"},
+	})
+	if code != http.StatusOK || out["type"] != "queued" {
+		t.Fatalf("追加应排队: %d %s", code, raw)
+	}
+	id := idString(out["queued"].(map[string]any)["id"])
+	url := "/api/v1/feedbacks/queued/" + id + "/revoke"
+	drainSSE(ch)
+
+	broadcasts := func() int {
+		n := 0
+		for _, m := range drainSSE(ch) {
+			if strings.Contains(m, "event: queued_feedback_revoked") {
+				n++
+			}
+		}
+		return n
+	}
+
+	code, out, raw = ntfyCall(t, srv, http.MethodPost, url, nil)
+	first, _ := out["revoked"].(map[string]any)
+	if code != http.StatusOK || first["response_text"] != "撤回响应丢了也要找回的正文" || first["already_revoked"] == true {
+		t.Fatalf("第一次撤回: %d %s", code, raw)
+	}
+	if n := broadcasts(); n != 1 {
+		t.Fatalf("第一次撤回应广播 1 次，得到 %d", n)
+	}
+
+	for i := 0; i < 2; i++ {
+		code, out, raw = ntfyCall(t, srv, http.MethodPost, url, nil)
+		replay, _ := out["revoked"].(map[string]any)
+		if code != http.StatusOK || out["status"] != "ok" || replay["already_revoked"] != true {
+			t.Fatalf("第 %d 次重放应 200 且带 already_revoked: %d %s", i+2, code, raw)
+		}
+		if replay["response_text"] != first["response_text"] || !reflect.DeepEqual(replay["user_messages"], first["user_messages"]) || replay["queued_id"] != first["queued_id"] {
+			t.Fatalf("重放要拿回同一份内容: first=%v replay=%v", first, replay)
+		}
+		if n := broadcasts(); n != 0 {
+			t.Fatalf("重放不该再广播，得到 %d 次", n)
+		}
+	}
+
+	// 被智能体确认过的追加：仍不能撤回，也不会被当成重放
+	acked := appendText(t, srv, wf, "已经确认的")
+	if _, err := st.InboxRead(ctx, wf, store.InboxReadOptions{}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.InboxAck(ctx, wf, []uint{uint(acked["id"].(float64))}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, raw = ntfyCall(t, srv, http.MethodPost, "/api/v1/feedbacks/queued/"+idString(acked["id"])+"/revoke", nil); code < 400 {
+		t.Fatalf("已确认的不能撤回: %d %s", code, raw)
+	}
+	if code, _, raw = ntfyCall(t, srv, http.MethodPost, "/api/v1/feedbacks/queued/987654/revoke", nil); code < 400 {
+		t.Fatalf("不存在的编号应报错: %d %s", code, raw)
 	}
 }
 
@@ -379,20 +452,29 @@ func TestInboxAPI_ImagesAreServedByInboxSessionID(t *testing.T) {
 		srv.Engine().ServeHTTP(w, req)
 		return w
 	}
-	w := get("/api/v1/sessions/inbox-" + id + "/images/0")
+	// #366：图片哈希是访问凭据，追加里的图片链接同样带 ?hash=（缺哈希、哈希不对一律 404）
+	w := get("/api/v1/sessions/inbox-" + id + "/images/0?hash=" + model.ImageContentHash(inboxAPITestPNG))
 	want, _ := base64.StdEncoding.DecodeString(inboxAPITestPNG)
 	if w.Code != http.StatusOK || w.Header().Get("Content-Type") != "image/png" || w.Body.String() != string(want) {
 		t.Fatalf("应能按 inbox-%s 取到图片: %d %q", id, w.Code, w.Header().Get("Content-Type"))
 	}
-	if w := get("/api/v1/sessions/inbox-" + id + "/images/5"); w.Code != http.StatusNotFound {
+	hashQ := "?hash=" + model.ImageContentHash(inboxAPITestPNG)
+	if w := get("/api/v1/sessions/inbox-" + id + "/images/5" + hashQ); w.Code != http.StatusNotFound {
 		t.Fatalf("越界应 404，得到 %d", w.Code)
 	}
-	if w := get("/api/v1/sessions/inbox-999999/images/0"); w.Code != http.StatusNotFound {
+	if w := get("/api/v1/sessions/inbox-999999/images/0" + hashQ); w.Code != http.StatusNotFound {
 		t.Fatalf("不存在的追加应 404，得到 %d", w.Code)
 	}
 	// 普通会话编号的行为不变
-	if w := get("/api/v1/sessions/sess-nope/images/0"); w.Code != http.StatusNotFound {
+	if w := get("/api/v1/sessions/sess-nope/images/0" + hashQ); w.Code != http.StatusNotFound {
 		t.Fatalf("不存在的会话应 404，得到 %d", w.Code)
+	}
+	// 缺哈希 / 哈希不对：顺序编号的追加不能再被匿名枚举
+	if w := get("/api/v1/sessions/inbox-" + id + "/images/0"); w.Code != http.StatusNotFound {
+		t.Fatalf("缺哈希应 404，得到 %d", w.Code)
+	}
+	if w := get("/api/v1/sessions/inbox-" + id + "/images/0?hash=0000000000000000"); w.Code != http.StatusNotFound {
+		t.Fatalf("哈希不对应 404，得到 %d", w.Code)
 	}
 }
 

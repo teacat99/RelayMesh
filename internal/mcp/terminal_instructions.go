@@ -55,7 +55,7 @@ const DefaultTerminalInstructions = `【RelayMesh · ExecMesh 终端执行指引
 // terminalInstructionsSection 追加在混合令牌（既有治理工具又有终端工具）的指引末尾。
 const terminalInstructionsSection = `
 
-9. 终端执行（terminal_targets / terminal_exec / terminal_run）：
+9a. 终端执行（terminal_targets / terminal_exec / terminal_run）：
    - terminal_exec 必须带 workflow_id（继承本会话的工作流标识）与 description（一句话说明意图），否则会被归入「未归属」；
    - 先 terminal_targets 确认主机与执行模式；长任务用较小的 wait_seconds，再用 terminal_run 轮询或分页读取输出；
    - 执行模式为「需批准」时命令会停在 awaiting_approval，等用户在 Web 批准；删除数据、强制推送、生产变更等不可逆操作仍须按第 5 条取得用户的二次确认（异步对话里发 L2 确认卡，批准前不执行）；
@@ -122,7 +122,7 @@ const DefaultTerminalCompatInstructions = `【RelayMesh · ExecMesh 终端执行
 // terminalCompatInstructionsSection 追加在开启兼容命名的混合令牌指引末尾。
 const terminalCompatInstructionsSection = `
 
-9. 终端执行（targets_list / target_info / exec / exec_start / job_status / job_output / job_cancel）：
+9a. 终端执行（targets_list / target_info / exec / exec_start / job_status / job_output / job_cancel）：
    - exec / exec_start 必须带 workflow_id（继承本会话的工作流标识）与 description（一句话说明意图），否则会被归入「未归属」；
    - 先 targets_list 确认主机与执行模式；长任务用 exec_start，再用 job_status 轮询或用 job_output 分页读取输出；
    - 执行模式为「需批准」时命令会停在 awaiting_approval，等用户在 Web 批准；删除数据、强制推送、生产变更等不可逆操作仍须按第 5 条取得用户的二次确认（异步对话里发 L2 确认卡，批准前不执行）；
@@ -158,6 +158,8 @@ const taskBoardInstructionsSection = `
 
 10. 任务清单（task_board；单个任务也可用 workflow_context 的 task_*）：
    - 何时用：多步（约 3 步以上）或跨会话 / 跨上下文重置的工作，先建任务清单再动手；用户在 Web 会话顶部的「任务」按钮里能实时看到同一份清单；少于 3 步的小事不建；
+   - 新事项先分流：要多步完成的大需求，立刻建任务放进待办队列，并在答复里告诉用户任务号与排位；问一句、查个现状这类小需求，马上答复信息，不建任务、不打断手头的工作；
+   - 队列顺序由用户定：用户说先做哪个就照办（先后用 due_at / not_before / blocked_by 表达，并在进展里写明原因）；没有指示时按依赖、紧迫度与风险排并写明依据，同时进行的任务别开太多；拿不准要不要调整顺序，就发确认卡问，不要擅自插队或跳过；
    - 每次开工、上下文被重置后，先调用 task_board（默认 action=overview）：清单为空时它直接告诉你下一步，已有清单时给出模块规划树、各状态数量、正在做与验证中的任务、维护守则（maintain）与需要整理的地方（warnings）；
    - 首次规划（清单还是空的）：先看一眼项目自身的结构（目录、README、设计文档），再用 action=plan 一次定义 3–8 个模块（可带功能）。模块 = 项目里稳定的功能域 / 子系统，外加 2–3 条横切的工作线（如 发布与运维、质量与测试、文档与待办）；功能 = 模块里的具体能力（如 终端/历史日志）。不要按「第 N 轮 / 第 N 批」、日期、会话、负责人或阶段（评估、开发、测试）划分，也不要建「其他 / 杂项」——这些几周后就会失效，清单会变成流水账；
    - 后续使用（清单已有结构）：新任务先在已有路径里找归属，module 写完整路径，不要自造名字；确实没有合适的功能，才用 plan 追加一个功能（新增顶层模块应当很少见），不要因为一次对话就新建模块；用户一次提的多件事各归各的功能域，不要按「这一轮」打包成一个父任务（parent_task_id 只用于真正分成多块的同一件交付）；同一件事的评估 → 方案 → 开发是同一个任务在推进（state / stage），不要拆成几个任务；「未归类」要尽快清零；
@@ -166,6 +168,8 @@ const taskBoardInstructionsSection = `
    - 在汇报、提问、任务描述里提到任务时写成 #N（如 #12）：Web 里会自动变成可点的链接，直达这个任务的详情，用户不必再去清单里翻（确认项、文档、会话的写法见第 12 条）；
    - 用户的回复以「改进需求 #N「标题」：……」开头，表示他在这个任务上发起了改进（发现了问题，或想改成别的样子）：任务已被他置回进行中（阶段「改进」），不要另建新任务；先用 workflow_context 的 task_get 读这个任务的描述与时间线，按需求改完、验证通过后照常置为 done，并更新 progress / conclusion；
    - 状态绑定你自己的开发流程：todo → doing（开发中）→ review（验证中：跑回归、相关 e2e、热更后的冒烟）→ done。验证全部通过后由你直接置 done，并在同一次调用里写 1–3 行 conclusion（做了什么、怎么验证的：测试 / e2e / 版本号 / 回滚点）——服务端不收没有 conclusion 的 done，也不能把新任务直接建成 done；用户不再逐条确认任务，发现问题会直接在会话里说，或在任务上发起「改进需求」；
+   - 评审（user_review，网页上叫「评审」，也可以理解为「等你」）：任务正处在评估 / 评审环节，球在用户手里——方案待批、结果待验收、要用户在场才能做的操作，或评估还没有结论。它和进行中一样是活跃任务（计入未结束数与模块进度，网页排在进行中前面，概览与回执一直点名、3 天没人动会警告），不会像暂缓那样悄悄没人理；但它不挡收尾（严格收尾门开着时，只有等的那张确认卡已被答复、你却没接着做，才会挡收尾，直到你处理）。要等用户拍板的先发确认卡（async_ask）再置评审，进展里写 Q<N> 或在等什么；答复来了就接着做并置回 doing。你自己正在评估、还在动手的用 doing 并把阶段（stage）标成 assess，不要置评审；暂缓（shelved）只留给有回来的路的任务：决定先不做的，或有明确外部等待条件（时间 / 外部事件）的——置暂缓必须写明怎么回来（resume_when 一句话、blocked_by、not_before 至少一项，没写服务端会拒绝），概览会盘点可恢复与该复评的暂缓任务；决定不做了、不会再回来的置「已废弃」（abandoned，必须写结论），它不进完成度分母、默认折叠；
+   - 有未完成任务不提前收尾：还有待办、进行中、验证中的任务时，不要提前结束会话：先做完并置 done；确需等用户拍板的，先发确认卡再置「评审」；决定不做的置「已废弃」（写结论），先不做但有回来的路的置「暂缓」（写恢复条件）；不要拿评审 / 暂缓来凑收尾；
    - progress 是覆盖式的「现在做到哪、下一步」，不是流水账；percent 只在能给出可信数字时才填；
    - 回执头里的 tasks 行是当前清单的概况（有未归类任务时会提醒），没有清单时它会提醒你建立。`
 

@@ -75,7 +75,7 @@ func TestPlanAutoResumeSchedulesWithBackoffByUsage(t *testing.T) {
 	b := []time.Duration{5 * time.Minute, 20 * time.Minute, time.Hour}
 
 	ps := &store.GuardPresetState{}
-	r, created := planAutoResume(ps, failedRec("run-1", time.Hour), retriableExit, now, b, autoResumeOKDefault)
+	r, created := planAutoResume(ps, failedRec("run-1", time.Hour), retriableExit, now, b, autoResumeOKDefault, autoResumeMax)
 	if !created || r.State != store.AutoResumePending || r.Attempt != 1 || !r.Due.Equal(now.Add(5*time.Minute)) || r.FromRun != "run-1" || r.Code != "resource_exhausted" {
 		t.Fatalf("第一次出事：%+v", r)
 	}
@@ -84,7 +84,7 @@ func TestPlanAutoResumeSchedulesWithBackoffByUsage(t *testing.T) {
 	}
 
 	// 同一次运行不重复登记。
-	if _, again := planAutoResume(ps, failedRec("run-1", time.Hour), retriableExit, now, b, autoResumeOKDefault); again || len(ps.AutoResumes) != 1 {
+	if _, again := planAutoResume(ps, failedRec("run-1", time.Hour), retriableExit, now, b, autoResumeOKDefault, autoResumeMax); again || len(ps.AutoResumes) != 1 {
 		t.Fatalf("同一次运行不该重复登记: %+v", ps.AutoResumes)
 	}
 
@@ -92,7 +92,7 @@ func TestPlanAutoResumeSchedulesWithBackoffByUsage(t *testing.T) {
 	ps = &store.GuardPresetState{AutoResumes: []store.AutoResumeRecord{
 		{FromRun: "run-0", RunID: "run-1", State: store.AutoResumeStarted, StartedAt: now.Add(-3 * time.Hour)},
 	}}
-	r, _ = planAutoResume(ps, failedRec("run-9", 3*time.Hour), retriableExit, now, b, autoResumeOKDefault)
+	r, _ = planAutoResume(ps, failedRec("run-9", 3*time.Hour), retriableExit, now, b, autoResumeOKDefault, autoResumeMax)
 	if r.State != store.AutoResumePending || r.Attempt != 2 || !r.Due.Equal(now.Add(20*time.Minute)) {
 		t.Fatalf("已续跑一次之后：%+v", r)
 	}
@@ -107,23 +107,23 @@ func TestPlanAutoResumeBreaksAfterTwoQuickFailuresInARow(t *testing.T) {
 	ps := &store.GuardPresetState{}
 
 	// 手动运行 run-1 出事 → 排期；续跑出 run-2。
-	planAutoResume(ps, failedRec("run-1", time.Hour), retriableExit, now, b, autoResumeOKDefault)
+	planAutoResume(ps, failedRec("run-1", time.Hour), retriableExit, now, b, autoResumeOKDefault, autoResumeMax)
 	ps.AutoResumes[0].State, ps.AutoResumes[0].RunID, ps.AutoResumes[0].StartedAt = store.AutoResumeStarted, "run-2", now
 
 	// run-2 一分钟就又失败了：标上没有进展，但只有一次，还可以再续跑一次。
-	r, _ := planAutoResume(ps, failedRec("run-2", time.Minute), retriableExit, now, b, autoResumeOKDefault)
+	r, _ := planAutoResume(ps, failedRec("run-2", time.Minute), retriableExit, now, b, autoResumeOKDefault, autoResumeMax)
 	if !ps.AutoResumes[0].Quick || r.State != store.AutoResumePending || r.Attempt != 2 || !r.Due.Equal(now.Add(20*time.Minute)) {
 		t.Fatalf("第一次没有进展不该熔断：%+v / %+v", r, ps.AutoResumes[0])
 	}
 	ps.AutoResumes[1].State, ps.AutoResumes[1].RunID, ps.AutoResumes[1].StartedAt = store.AutoResumeStarted, "run-3", now
 
 	// run-3 也很快失败：连续两次没有进展，熔断。
-	r, _ = planAutoResume(ps, failedRec("run-3", 2*time.Minute), retriableExit, now, b, autoResumeOKDefault)
+	r, _ = planAutoResume(ps, failedRec("run-3", 2*time.Minute), retriableExit, now, b, autoResumeOKDefault, autoResumeMax)
 	if r.State != store.AutoResumeGaveUp || !strings.Contains(r.Why, "连续 2 次") || !r.Due.IsZero() {
 		t.Fatalf("应熔断: %+v", r)
 	}
 	// 熔断之后的新一串（比如你手动运行又出事）从头算：登记的末尾不再是「续跑出来的没进展」。
-	r, _ = planAutoResume(ps, failedRec("run-9", time.Hour), retriableExit, now, b, autoResumeOKDefault)
+	r, _ = planAutoResume(ps, failedRec("run-9", time.Hour), retriableExit, now, b, autoResumeOKDefault, autoResumeMax)
 	if r.State != store.AutoResumePending {
 		t.Fatalf("熔断之后你手动运行又出事，应重新排期（预算另算）: %+v", r)
 	}
@@ -137,7 +137,7 @@ func TestPlanAutoResumeProgressBetweenFailuresKeepsTheChainAlive(t *testing.T) {
 		{FromRun: "run-2", RunID: "run-3", State: store.AutoResumeStarted, StartedAt: now.Add(-3 * time.Hour)},
 	}}
 	// run-3 跑了 40 分钟才失败：有进展，链上最近一次不是 Quick，不熔断。
-	r, _ := planAutoResume(ps, failedRec("run-3", 40*time.Minute), retriableExit, now, b, autoResumeOKDefault)
+	r, _ := planAutoResume(ps, failedRec("run-3", 40*time.Minute), retriableExit, now, b, autoResumeOKDefault, autoResumeMax)
 	if r.State != store.AutoResumePending || ps.AutoResumes[1].Quick {
 		t.Fatalf("有进展就不该熔断: %+v / %+v", r, ps.AutoResumes)
 	}
@@ -152,7 +152,7 @@ func TestPlanAutoResumeStopsAtTheDailyBudget(t *testing.T) {
 	ps := &store.GuardPresetState{AutoResumes: []store.AutoResumeRecord{
 		started("a", "b", 20*time.Hour), started("b", "c", 10*time.Hour), started("c", "d", time.Hour),
 	}}
-	r, _ := planAutoResume(ps, failedRec("manual-1", 3*time.Hour), retriableExit, now, nil, autoResumeOKDefault)
+	r, _ := planAutoResume(ps, failedRec("manual-1", 3*time.Hour), retriableExit, now, nil, autoResumeOKDefault, autoResumeMax)
 	if r.State != store.AutoResumeGaveUp || !strings.Contains(r.Why, "24 小时内已经自动续跑 3 次") || !strings.Contains(r.Why, "连续跑满 10 分钟，就算成功") {
 		t.Fatalf("预算用完应放弃，并说明怎样才算成功: %+v", r)
 	}
@@ -160,7 +160,7 @@ func TestPlanAutoResumeStopsAtTheDailyBudget(t *testing.T) {
 	ps = &store.GuardPresetState{AutoResumes: []store.AutoResumeRecord{
 		started("a", "b", 25*time.Hour), started("b", "c", 10*time.Hour), started("c", "d", time.Hour),
 	}}
-	if r, _ := planAutoResume(ps, failedRec("manual-1", 3*time.Hour), retriableExit, now, nil, autoResumeOKDefault); r.State != store.AutoResumePending || r.Attempt != 3 {
+	if r, _ := planAutoResume(ps, failedRec("manual-1", 3*time.Hour), retriableExit, now, nil, autoResumeOKDefault, autoResumeMax); r.State != store.AutoResumePending || r.Attempt != 3 {
 		t.Fatalf("窗口滑过之后应有名额，这是 24 小时内第 3 次: %+v", r)
 	}
 }
@@ -180,7 +180,7 @@ func TestPlanAutoResumeSuccessfulResumeClearsTheBudget(t *testing.T) {
 
 	// 第 3 次续跑出来的 d 跑了 3 小时才又失败：这次续跑成功，名额清零——重新排期，是「第 1 次」，退避回到第一档 5 分钟。
 	ps := chain()
-	r, _ := planAutoResume(ps, failedRec("d", 3*time.Hour), retriableExit, now, b, autoResumeOKDefault)
+	r, _ := planAutoResume(ps, failedRec("d", 3*time.Hour), retriableExit, now, b, autoResumeOKDefault, autoResumeMax)
 	if r.State != store.AutoResumePending || r.Attempt != 1 || !r.Due.Equal(now.Add(5*time.Minute)) {
 		t.Fatalf("跑了 3 小时的续跑算成功，次数清零，退避回到 5 分钟: %+v", r)
 	}
@@ -193,33 +193,33 @@ func TestPlanAutoResumeSuccessfulResumeClearsTheBudget(t *testing.T) {
 
 	// 恰好跑满判定时长也算成功；差一毫秒就是「没有进展」，不清零（预算照旧用完）。
 	ps = chain()
-	if r, _ := planAutoResume(ps, failedRec("d", autoResumeOKDefault), retriableExit, now, b, autoResumeOKDefault); r.State != store.AutoResumePending || r.Attempt != 1 {
+	if r, _ := planAutoResume(ps, failedRec("d", autoResumeOKDefault), retriableExit, now, b, autoResumeOKDefault, autoResumeMax); r.State != store.AutoResumePending || r.Attempt != 1 {
 		t.Fatalf("恰好 10 分钟算成功: %+v", r)
 	}
 	ps = chain()
-	r, _ = planAutoResume(ps, failedRec("d", autoResumeOKDefault-time.Millisecond), retriableExit, now, b, autoResumeOKDefault)
+	r, _ = planAutoResume(ps, failedRec("d", autoResumeOKDefault-time.Millisecond), retriableExit, now, b, autoResumeOKDefault, autoResumeMax)
 	if r.State != store.AutoResumeGaveUp || !ps.AutoResumes[2].Quick || ps.AutoResumes[2].Settled {
 		t.Fatalf("差一点就是没有进展，不清零: %+v / %+v", r, ps.AutoResumes[2])
 	}
 
 	// 判定时长可以自定义：设成 30 分钟，跑了 20 分钟还不算成功，跑了 45 分钟才算。
 	ps = chain()
-	if r, _ := planAutoResume(ps, failedRec("d", 20*time.Minute), retriableExit, now, b, 30*time.Minute); r.State != store.AutoResumeGaveUp {
+	if r, _ := planAutoResume(ps, failedRec("d", 20*time.Minute), retriableExit, now, b, 30*time.Minute, autoResumeMax); r.State != store.AutoResumeGaveUp {
 		t.Fatalf("30 分钟的标准下 20 分钟没有进展: %+v", r)
 	}
 	ps = chain()
-	if r, _ := planAutoResume(ps, failedRec("d", 45*time.Minute), retriableExit, now, b, 30*time.Minute); r.State != store.AutoResumePending || r.Attempt != 1 {
+	if r, _ := planAutoResume(ps, failedRec("d", 45*time.Minute), retriableExit, now, b, 30*time.Minute, autoResumeMax); r.State != store.AutoResumePending || r.Attempt != 1 {
 		t.Fatalf("30 分钟的标准下 45 分钟算成功: %+v", r)
 	}
 
 	// 清零是从成功的那次往后重新算：成功之后又续跑了 3 次（这回都没进展），预算照样会用完。
 	ps = chain()
-	planAutoResume(ps, failedRec("d", 3*time.Hour), retriableExit, now, b, autoResumeOKDefault)
+	planAutoResume(ps, failedRec("d", 3*time.Hour), retriableExit, now, b, autoResumeOKDefault, autoResumeMax)
 	ps.AutoResumes = append(ps.AutoResumes,
 		started("e1", "e2", 50*time.Minute), started("e2", "e3", 40*time.Minute), started("e3", "e4", 30*time.Minute),
 	)
 	// e4 是个新的出事运行（不是任何一次续跑出来的），之前这一串里 3 次都已经占了名额。
-	if r, _ := planAutoResume(ps, failedRec("manual-9", time.Hour), retriableExit, now, b, autoResumeOKDefault); r.State != store.AutoResumeGaveUp {
+	if r, _ := planAutoResume(ps, failedRec("manual-9", time.Hour), retriableExit, now, b, autoResumeOKDefault, autoResumeMax); r.State != store.AutoResumeGaveUp {
 		t.Fatalf("成功之后重新累计满 3 次，应放弃: %+v", r)
 	}
 }
@@ -311,46 +311,46 @@ func TestAutoResumeViewOf(t *testing.T) {
 	off := store.TerminalLauncher{Run: &store.HeadlessRun{}}
 	plain := model.TerminalRun{RunID: "r1", Description: "预设「续聊」的非交互续聊"}
 
-	if v := autoResumeViewOf(off, nil, plain, autoResumeOKDefault); v != nil {
+	if v := autoResumeViewOf(off, nil, plain, autoResumeOKDefault, autoResumeMax); v != nil {
 		t.Fatalf("没开、也与自动续跑无关：不该有 Auto: %+v", v)
 	}
-	if v := autoResumeViewOf(on, nil, plain, autoResumeOKDefault); v == nil || !v.Enabled || v.Max != autoResumeMax || v.State != "" || v.Attempt != 0 || v.OKMinutes != 10 || v.Settled {
+	if v := autoResumeViewOf(on, nil, plain, autoResumeOKDefault, autoResumeMax); v == nil || !v.Enabled || v.Max != autoResumeMax || v.State != "" || v.Attempt != 0 || v.OKMinutes != 10 || v.Settled {
 		t.Fatalf("开着但还没有安排（成功判定默认 10 分钟）: %+v", v)
 	}
 	// 判定时长按分钟给界面：不满 1 分钟（实验用的秒级覆盖）按 1 计，不会写成 0。
-	if v := autoResumeViewOf(on, nil, plain, 30*time.Second); v.OKMinutes != 1 {
+	if v := autoResumeViewOf(on, nil, plain, 30*time.Second, autoResumeMax); v.OKMinutes != 1 {
 		t.Fatalf("不满 1 分钟按 1 计: %+v", v)
 	}
-	if v := autoResumeViewOf(on, nil, plain, 45*time.Minute); v.OKMinutes != 45 {
+	if v := autoResumeViewOf(on, nil, plain, 45*time.Minute, autoResumeMax); v.OKMinutes != 45 {
 		t.Fatalf("自定义 45 分钟: %+v", v)
 	}
 	auto := model.TerminalRun{RunID: "r2", Description: "预设「续聊」的非交互续聊" + autoResumeSuffix(2, 3)}
-	if v := autoResumeViewOf(off, nil, auto, autoResumeOKDefault); v == nil || v.Enabled || v.Attempt != 2 {
+	if v := autoResumeViewOf(off, nil, auto, autoResumeOKDefault, autoResumeMax); v == nil || v.Enabled || v.Attempt != 2 {
 		t.Fatalf("关掉之后，之前自动续跑出来的运行仍要标出次数: %+v", v)
 	}
 	ps := &store.GuardPresetState{AutoResumes: []store.AutoResumeRecord{
 		{FromRun: "r1", State: store.AutoResumePending, Attempt: 2, Due: now.Add(time.Minute)},
 	}}
-	if v := autoResumeViewOf(on, ps, plain, autoResumeOKDefault); v.State != store.AutoResumePending || v.NextAttempt != 2 || v.Due == nil || !v.Due.Equal(now.Add(time.Minute)) {
+	if v := autoResumeViewOf(on, ps, plain, autoResumeOKDefault, autoResumeMax); v.State != store.AutoResumePending || v.NextAttempt != 2 || v.Due == nil || !v.Due.Equal(now.Add(time.Minute)) {
 		t.Fatalf("待开跑: %+v", v)
 	}
 	ps.AutoResumes[0].State, ps.AutoResumes[0].RunID, ps.AutoResumes[0].Why = store.AutoResumeStarted, "r7", ""
-	if v := autoResumeViewOf(on, ps, plain, autoResumeOKDefault); v.State != store.AutoResumeStarted || v.NextRunID != "r7" || v.Due != nil {
+	if v := autoResumeViewOf(on, ps, plain, autoResumeOKDefault, autoResumeMax); v.State != store.AutoResumeStarted || v.NextRunID != "r7" || v.Due != nil {
 		t.Fatalf("已开跑: %+v", v)
 	}
 	ps.AutoResumes[0].State, ps.AutoResumes[0].Why = store.AutoResumeGaveUp, "达到上限"
-	if v := autoResumeViewOf(on, ps, plain, autoResumeOKDefault); v.State != store.AutoResumeGaveUp || v.Why != "达到上限" {
+	if v := autoResumeViewOf(on, ps, plain, autoResumeOKDefault, autoResumeMax); v.State != store.AutoResumeGaveUp || v.Why != "达到上限" {
 		t.Fatalf("放弃: %+v", v)
 	}
 
 	// 这次运行本身是自动续跑出来的，并且已经认定成功：界面据此写「次数已清零」。
 	resumed := model.TerminalRun{RunID: "r7", Description: "预设「续聊」的非交互续聊" + autoResumeSuffix(1, 3)}
 	ps = &store.GuardPresetState{AutoResumes: []store.AutoResumeRecord{{FromRun: "r1", RunID: "r7", State: store.AutoResumeStarted}}}
-	if v := autoResumeViewOf(on, ps, resumed, autoResumeOKDefault); v.Settled || v.Attempt != 1 {
+	if v := autoResumeViewOf(on, ps, resumed, autoResumeOKDefault, autoResumeMax); v.Settled || v.Attempt != 1 {
 		t.Fatalf("还没跑满判定时长: %+v", v)
 	}
 	ps.SettleAutoResume("r7")
-	if v := autoResumeViewOf(on, ps, resumed, autoResumeOKDefault); !v.Settled || v.Attempt != 1 {
+	if v := autoResumeViewOf(on, ps, resumed, autoResumeOKDefault, autoResumeMax); !v.Settled || v.Attempt != 1 {
 		t.Fatalf("已经认定成功: %+v", v)
 	}
 }
@@ -553,7 +553,7 @@ func TestAutoResumePlansARetriableFailureAndRunsItOnce(t *testing.T) {
 	}
 	launchers, _ := f.env.store.ListTerminalLaunchers(ctx)
 	firstRec := f.dbRun(t, first.RunID)
-	if v := autoResumeViewOf(launchers[0], f.autoPreset(t, id), *firstRec, autoResumeOKDefault); v.State != store.AutoResumeStarted || v.NextRunID != second.RunID {
+	if v := autoResumeViewOf(launchers[0], f.autoPreset(t, id), *firstRec, autoResumeOKDefault, autoResumeMax); v.State != store.AutoResumeStarted || v.NextRunID != second.RunID {
 		t.Fatalf("出事的那次运行应指向续跑出来的运行: %+v", v)
 	}
 	fv := g.runViewOf(ctx, *firstRec, clock.Now())

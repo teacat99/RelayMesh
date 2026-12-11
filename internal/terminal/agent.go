@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -24,6 +25,17 @@ const (
 	defaultAttachTimeout = 10 * time.Second
 
 	maxPendingOpens = 4
+
+	// defaultMobileOpenAllowance 是手机上的 Agent（termproto.EnvAndroid）在常规 open 期限之外多给的时间（Options.MobileOpenAllowance）。
+	// 手机的网络常有几十秒的卡顿（Wi-Fi / 移动网络切换、VPN 或代理重连、省电策略），#426 里一次新建会话的请求
+	// 就是过了约 29 秒才被设备处理：Hub 只等 10 秒的话，用户看到的是失败，设备上却悄悄多出一个没人认领的会话。
+	// 多等一会儿，卡顿不长时用户看到的是「慢一点但成功」。
+	defaultMobileOpenAllowance = 20 * time.Second
+
+	// abandonedOpenTTL 是「Hub 已经放弃的 open 请求」的记忆时长：这段时间里设备才回的 opened 会被当作迟到的应答，
+	// 把它建出来的会话关掉（见 onOpened）。要比 PongTimeout 长：连接真断了的话，迟到的应答也到不了。
+	abandonedOpenTTL  = 2 * time.Minute
+	maxAbandonedOpens = 16
 )
 
 var (
@@ -49,6 +61,43 @@ type AgentOpenError struct {
 }
 
 func (e *AgentOpenError) Error() string { return "agent refused to open session: " + e.Reason }
+
+// linkState 是一条 Agent 连接此刻的活性快照（见 agentConn.aliveAt / pingSince）。
+type linkState struct {
+	Quiet    time.Duration // 距最近一次读到这条连接上的任何数据（帧或心跳应答）已经过去多久
+	PingWait time.Duration // 有一次心跳发出后还没等到应答时，它已经等了多久；0 = 没有未应答的心跳
+}
+
+// linkState 取这条连接此刻的活性。
+func (a *agentConn) linkState() linkState {
+	now := a.hub.now()
+	st := linkState{Quiet: now.Sub(time.Unix(0, a.aliveAt.Load()))}
+	if st.Quiet < 0 {
+		st.Quiet = 0
+	}
+	if p := a.pingSince.Load(); p != 0 {
+		if st.PingWait = now.Sub(time.Unix(0, p)); st.PingWait < 0 {
+			st.PingWait = 0
+		}
+	}
+	return st
+}
+
+// looksDead 报告这条连接是否已经「哑」了：心跳每 pingEvery 一次，健康的连接最近一次听到它不会超过一个间隔加几秒余量。
+func (s linkState) looksDead(pingEvery time.Duration) bool {
+	return s.Quiet > pingEvery+5*time.Second
+}
+
+// openTimeoutError 是 errOpenTimeout 带现场的版本（errors.Is(err, errOpenTimeout) 成立）：等了多久、超时那一刻
+// 连接的活性如何、连接是不是已经哑了。REST 据此给用户一个说得清的原因，Hub 日志里也留一行（#426）。
+type openTimeoutError struct {
+	Waited time.Duration
+	Link   linkState
+	Dead   bool
+}
+
+func (e *openTimeoutError) Error() string { return errOpenTimeout.Error() }
+func (e *openTimeoutError) Unwrap() error { return errOpenTimeout }
 
 // 网关一次性操作（ssh_op）的并发与等待上限：等待期限须长于守护进程自己的操作超时（20 秒 / exec 代理 23 秒），这样超时总是由守护进程给出明确的失败码。
 // 管理类操作（探测 / 登记 / 测试 / 凭据同步）很少，上限小；exec 代理承载模型执行的启动与轮询（每台主机最多 8 路并发运行、
@@ -98,6 +147,9 @@ type agentConn struct {
 	chans    map[uint32]*attachment
 	nextCh   uint32
 	opens    map[string]chan openResult
+	// abandoned 记着 Hub 已经放弃（超时或请求方取消）的 open 请求：req → 放弃的时刻。设备迟到的 opened 凭它认出，
+	// 把那个没人认领的会话关掉，而不是留下一个用户以为「失败了」、实际在设备上跑着的 shell（#426）。
+	abandoned map[string]time.Time
 
 	recWaits map[uint32]*recordWaiter // 在途的记录读取请求
 	nextRec  uint32
@@ -112,6 +164,10 @@ type agentConn struct {
 	guiWaits   map[uint32]*guiWaiter // 在途的 GUI 唤醒请求（#295）
 	nextGuiReq uint32
 
+	logWaits   map[uint32]*logWaiter // 在途的设备日志读取请求（#427）
+	nextLogReq uint32
+	logReadAt  time.Time // 最近一次被受理的读取时刻，用来限制读取频率
+
 	sshWaits       map[string]chan sshWaitResult // 在途的网关一次性操作（ssh_op）
 	sshExecPending int                           // 其中 exec 代理的数量（sshWaits 里其余的是管理类操作）
 	credSynced     bool                          // 本连接的网关凭据是否已与 Hub 对账过（守护进程就绪后做一次）
@@ -120,26 +176,38 @@ type agentConn struct {
 	autoCheckAt   time.Time      // 最近一次被受理的检查时刻，用来限制检查频率
 	autoRequestAt time.Time      // 最近一次被受理的静默升级请求时刻，用来限制请求频率
 	autoGrant     *AutoGrantView // 最近一次静默升级请求的裁决；nil 表示本连接还没请求过
+	autoSet       *autoSetWaiter // 在途的「远程设置自动升级模式」请求（#362）；同一时刻最多一个
+
+	seenStamp time.Time // 最近一次把「最后在线」写进库的时刻（见 stampSeen；mu 保护）
+
+	// 连接活性（#426）：aliveAt 是最近一次从这条连接读到任何数据（任何帧，或一次心跳应答）的时刻（UnixNano）；
+	// pingSince 非零表示有一次心跳已发出、还没等到应答，值是它发出的时刻。新建会话等不到应答时，据此区分
+	// 「连接已经哑了」（手机网络静默失效）与「连接还活着、只是对端很慢」。
+	aliveAt   atomic.Int64
+	pingSince atomic.Int64
 }
 
 func newAgentConn(h *Hub, ws *websocket.Conn, code string, pub ed25519.PublicKey, meta termproto.Meta, ip string) *agentConn {
 	ctx, cancel := context.WithCancel(h.ctx)
-	return &agentConn{
-		hub:      h,
-		ws:       ws,
-		code:     code,
-		pub:      pub,
-		meta:     meta,
-		ip:       ip,
-		temp:     meta.Kind == termproto.KindTemporary,
-		ctx:      ctx,
-		cancel:   cancel,
-		chans:    make(map[uint32]*attachment),
-		opens:    make(map[string]chan openResult),
-		recWaits: make(map[uint32]*recordWaiter),
-		sshWaits: make(map[string]chan sshWaitResult),
-		nextCh:   1,
+	a := &agentConn{
+		hub:       h,
+		ws:        ws,
+		code:      code,
+		pub:       pub,
+		meta:      meta,
+		ip:        ip,
+		temp:      meta.Kind == termproto.KindTemporary,
+		ctx:       ctx,
+		cancel:    cancel,
+		chans:     make(map[uint32]*attachment),
+		opens:     make(map[string]chan openResult),
+		abandoned: make(map[string]time.Time),
+		recWaits:  make(map[uint32]*recordWaiter),
+		sshWaits:  make(map[string]chan sshWaitResult),
+		nextCh:    1,
 	}
+	a.aliveAt.Store(h.now().UnixNano()) // 握手刚刚完成：此刻就是「最近一次听到它」
+	return a
 }
 
 // write 发送一帧；失败（含超时）即关闭连接——卡死的对端不值得等待。
@@ -187,6 +255,35 @@ func (a *agentConn) isEnabled() bool {
 	return a.enabled && !a.closed
 }
 
+// seenRefreshEvery 是在线期间把「最后在线」写进库的最小间隔（#357）：握手与启用时写一次、掉线时写一次，
+// 中间每隔这么久再写一次——Hub 异常退出（被杀、断电）来不及走掉线收尾时，「最后在线」最多比真实情况早这么久。
+// 每台在线主机每小时 6 次小更新，对库的压力可以忽略。
+const seenRefreshEvery = 10 * time.Minute
+
+// stampSeen 把持久主机的「最后在线」推进到此刻。force 为真（连接结束）无条件写；否则按 seenRefreshEvery 节流。
+//
+// 只对已启用的持久主机生效：待启用的连接没有库记录，临时身份的在线时间另有内存登记（registry）。
+// 这里故意不看 closed：连接结束时 cleanup 已经把它置为 true，而那一笔恰恰就是「最后在线」。
+func (a *agentConn) stampSeen(force bool) {
+	now := a.hub.now()
+	a.mu.Lock()
+	persistent := a.enabled && !a.temp
+	due := force || a.seenStamp.IsZero() || now.Sub(a.seenStamp) >= seenRefreshEvery
+	if persistent && due {
+		a.seenStamp = now
+	}
+	a.mu.Unlock()
+	if !persistent || !due {
+		return
+	}
+	// 连接结束时 Hub 的上下文可能已经取消（正在关闭），所以用独立的短超时上下文：关闭瞬间的这一笔也要写下来。
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := a.hub.store.TouchTerminalHostSeenAt(ctx, a.code, now); err != nil && !errors.Is(err, store.ErrTerminalHostNotFound) {
+		log.Printf("[terminal] 刷新主机最后在线时间失败 (%s): %v", a.code, err)
+	}
+}
+
 // promote 把待启用连接提升为已启用（管理员启用了该主机）。连接已关闭时返回 false。
 func (a *agentConn) promote() bool {
 	a.mu.Lock()
@@ -195,6 +292,7 @@ func (a *agentConn) promote() bool {
 		return false
 	}
 	a.enabled = true
+	a.seenStamp = a.hub.now() // 启用时库记录刚写入「最后在线」（enableHost），下一次节流刷新从这里算起
 	a.mu.Unlock()
 	a.ws.SetReadLimit(termproto.MaxControlFrame)
 	return true
@@ -209,12 +307,13 @@ func (a *agentConn) serve(onClose func()) {
 		if err != nil {
 			return
 		}
+		a.aliveAt.Store(a.hub.now().UnixNano())
 		a.handleFrame(typ, data)
 	}
 }
 
 func (a *agentConn) pingLoop() {
-	ticker := time.NewTicker(termproto.PingInterval)
+	ticker := time.NewTicker(a.hub.opts.PingInterval)
 	defer ticker.Stop()
 	for {
 		select {
@@ -222,12 +321,16 @@ func (a *agentConn) pingLoop() {
 			return
 		case <-ticker.C:
 			ctx, cancel := context.WithTimeout(a.ctx, termproto.PongTimeout)
+			a.pingSince.Store(a.hub.now().UnixNano())
 			err := a.ws.Ping(ctx)
 			cancel()
 			if err != nil {
 				a.closeWith(websocket.StatusGoingAway, "ping timeout")
 				return
 			}
+			a.pingSince.Store(0)
+			a.aliveAt.Store(a.hub.now().UnixNano())
+			a.stampSeen(false) // 对端应了心跳：确实还连着，按间隔把「最后在线」刷新进库
 		}
 	}
 }
@@ -267,6 +370,10 @@ func (a *agentConn) cleanup(onClose func()) {
 	if a.hub.onlineAgent(a.code) == nil {
 		a.hub.screens.observe(a, nil)
 	}
+	// 持久主机掉线：把「最后在线」写成此刻。Web 上「离线，最后在线 X 前」读的就是它；只在握手时写的话，
+	// 连了很久才掉线的主机会被写成很早以前（#357）。Hub 自己关闭时各连接也走到这里，写下的就是「Hub 停下时它还连着」。
+	// 放在最后：这一笔只是记账，库卡住（Hub 只有一条库连接，最多等 3 秒）时不能拖住上面的注销与状态清理。
+	a.stampSeen(true)
 }
 
 // handleFrame 分发一帧。协议违例（不该出现的帧类型）直接断开，未知文本类型则忽略以便向前兼容。
@@ -388,7 +495,7 @@ func (a *agentConn) handleFrame(typ websocket.MessageType, data []byte) {
 	case termproto.TRunEnd:
 		if m, ok := decodeJSON[termproto.RunEnd](data); ok {
 			if m, ok = m.Sanitized(); ok {
-				a.hub.exec.onRunEnd(a, m)
+				a.hub.exec.onRunEnd(a, a.hub.unsealRunEnd(m)) // 补报时带加密块：先解开还原预览（#329 第 2 期）
 			}
 		}
 	case termproto.TRuns:
@@ -407,6 +514,14 @@ func (a *agentConn) handleFrame(typ websocket.MessageType, data []byte) {
 		if m, ok := decodeJSON[termproto.GuiRes](data); ok {
 			a.onGuiRes(m.Sanitized())
 		}
+	case termproto.TLogData:
+		if m, ok := decodeJSON[termproto.LogData](data); ok {
+			a.onLogData(m.Sanitized())
+		}
+	case termproto.TLogDenied:
+		if m, ok := decodeJSON[termproto.LogDenied](data); ok {
+			a.onLogDenied(m.Sanitized())
+		}
 	case termproto.TSSHResult:
 		if m, ok := decodeJSON[termproto.SSHResult](data); ok {
 			a.onSSHResult(m.Sanitized())
@@ -424,6 +539,12 @@ func (a *agentConn) handleFrame(typ websocket.MessageType, data []byte) {
 	case termproto.TAutoUpgradeRequest:
 		if m, ok := decodeJSON[termproto.AutoUpgradeRequest](data); ok {
 			a.hub.onAutoUpgradeRequest(a, m)
+		}
+	case termproto.TAutoUpgradeSetResult:
+		if m, ok := decodeJSON[termproto.AutoUpgradeSetResult](data); ok {
+			if m, ok = m.Sanitized(); ok {
+				a.onAutoUpgradeSetResult(m)
+			}
 		}
 	case termproto.TBye:
 		a.closeWith(websocket.StatusNormalClosure, "bye")
@@ -662,10 +783,26 @@ func (a *agentConn) openSession(ctx context.Context, spec openSpec) (termproto.S
 	a.opens[req] = result
 	a.mu.Unlock()
 
+	// 请求已经发出、而 Hub 在拿到应答之前就放弃了（超时或请求方取消）：设备之后才建好的会话没有人认领，
+	// 记下这个 req，迟到的 opened 一到就把那个会话关掉（见 onOpened）。
+	abandon := false
 	defer func() {
 		a.mu.Lock()
 		delete(a.opens, req)
+		if abandon {
+			a.rememberAbandonedLocked(req)
+		}
 		a.mu.Unlock()
+		if abandon {
+			// 放弃与迟到的应答恰好交错：应答已经被放进通道，却没有人再取——这里补上，别让那个会话漏网。
+			select {
+			case r := <-result:
+				if r.reason == "" {
+					a.killLateSession(req, r.info)
+				}
+			default:
+			}
+		}
 	}()
 
 	rows, cols := termproto.ClampSize(spec.Rows, spec.Cols)
@@ -688,15 +825,20 @@ func (a *agentConn) openSession(ctx context.Context, spec openSpec) (termproto.S
 	if err := a.writeJSON(open); err != nil {
 		return termproto.SessionInfo{}, err
 	}
+	abandon = true
 
 	wait := a.hub.opts.OpenTimeout
 	if spec.SSH != nil {
 		wait += sshOpenAllowance
 	}
+	if a.meta.Env == termproto.EnvAndroid && spec.SSH == nil {
+		wait += a.hub.opts.MobileOpenAllowance
+	}
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	select {
 	case r := <-result:
+		abandon = false
 		if r.reason != "" {
 			code := ""
 			if r.code != "" {
@@ -706,10 +848,57 @@ func (a *agentConn) openSession(ctx context.Context, spec openSpec) (termproto.S
 		}
 		return r.info, nil
 	case <-timer.C:
-		return termproto.SessionInfo{}, errOpenTimeout
+		link := a.linkState()
+		te := &openTimeoutError{Waited: wait, Link: link, Dead: link.looksDead(a.hub.opts.PingInterval)}
+		verdict := "连接还在应答心跳，是对端处理得慢"
+		if te.Dead {
+			verdict = "连接已经哑了（网络静默失效的典型表现）"
+		}
+		log.Printf("[terminal] 新建会话等了 %s 没有应答 (%s)：%d 秒没收到它的任何数据，心跳已等待 %d 秒——%s",
+			wait.Round(time.Second), a.code, int(link.Quiet/time.Second), int(link.PingWait/time.Second), verdict)
+		return termproto.SessionInfo{}, te
 	case <-ctx.Done():
 		return termproto.SessionInfo{}, ctx.Err()
 	}
+}
+
+// rememberAbandonedLocked 记下一个被放弃的 open 请求（调用方持 mu）。过期的顺手清掉；超出上限时丢掉最早的。
+func (a *agentConn) rememberAbandonedLocked(req string) {
+	now := a.hub.now()
+	for r, at := range a.abandoned {
+		if now.Sub(at) > abandonedOpenTTL {
+			delete(a.abandoned, r)
+		}
+	}
+	for len(a.abandoned) >= maxAbandonedOpens {
+		oldest, oldestAt := "", time.Time{}
+		for r, at := range a.abandoned {
+			if oldest == "" || at.Before(oldestAt) {
+				oldest, oldestAt = r, at
+			}
+		}
+		delete(a.abandoned, oldest)
+	}
+	a.abandoned[req] = now
+}
+
+// killLateSession 处理「Hub 放弃之后才建好」的会话：请求方早已拿到失败，没有人会去用它，留着就是设备上一个无人知晓的
+// shell（在 root 主机上尤其不该留）。只认 Hub 自己放弃过的请求，且在记忆期内；其余未知的 opened 一律忽略。
+func (a *agentConn) killLateSession(req string, raw termproto.SessionInfo) {
+	a.mu.Lock()
+	at, ok := a.abandoned[req]
+	delete(a.abandoned, req)
+	a.mu.Unlock()
+	if !ok || a.hub.now().Sub(at) > abandonedOpenTTL {
+		return
+	}
+	info, valid := raw.Sanitized()
+	if !valid || !termproto.ValidSessionID(info.SID) {
+		return
+	}
+	log.Printf("[terminal] 迟到的新建会话应答 (%s)：请求在 %s 前已被放弃，关闭这个无人认领的会话 %s",
+		a.code, a.hub.now().Sub(at).Round(time.Second), info.SID[:min(8, len(info.SID))])
+	_ = a.writeJSON(termproto.Kill{T: termproto.TKill, SID: info.SID})
 }
 
 func (a *agentConn) onOpened(m termproto.Opened) {
@@ -718,7 +907,9 @@ func (a *agentConn) onOpened(m termproto.Opened) {
 	ch := a.opens[m.Req]
 	a.mu.Unlock()
 	if ch == nil {
-		return // 已超时或未知请求：忽略（Agent 侧会话仍会出现在下一次 sessions 全量更新里）
+		// 已超时或未知请求。是 Hub 自己放弃的请求就把迟到建好的会话关掉；否则忽略（会话仍会出现在下一次 sessions 全量更新里）。
+		a.killLateSession(m.Req, m.Session)
+		return
 	}
 	if !ok {
 		select {

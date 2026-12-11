@@ -47,6 +47,10 @@ type Server struct {
 	lastKeepalivePrunedAt time.Time // 上次清理过期空回执记录的时刻
 	onUpdate              func(eventType string, data any)
 
+	// waitUnit 是「一秒等待」折成真实时长的单位；零值就是 1 秒，生产代码从不设置它（见 waitSecond）。
+	// 只有测试把它调小，让「阻塞到超时」的用例不必真睡；等待秒数的语义（数字、回执文案、倒计时）一概不变。
+	waitUnit time.Duration
+
 	usageMu       sync.Mutex
 	usageLastSeen map[uint]time.Time // 凭据 ID -> 上次写入「最近使用」的时间
 

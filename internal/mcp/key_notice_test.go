@@ -11,7 +11,8 @@ import (
 )
 
 // 「重点」级进度通知（#275）在 MCP 层的行为：level 的宽松解析、发布成重点或降级、没发成通知时的回执说明、
-// 给网页的待确认总数事件。确认本身是网页侧的事，MCP 工具既不能确认也读不到确认（见 internal/api 的测试）。
+// 给网页的待确认总数事件。确认本身是网页侧的事，MCP 工具不能替用户确认（见 internal/api 的测试）；
+// 用户确认之后智能体怎样被静默告知一次（ack: 行），见 key_ack_test.go（#377）。
 
 func TestParseNoticeLevel(t *testing.T) {
 	long := strings.Repeat("很", 40)
@@ -133,8 +134,10 @@ func TestKeyLevelNoticeIsPublishedAndTellsTheWebTheCount(t *testing.T) {
 		t.Fatalf("应是不阻塞的发布确认：\n%s", text)
 	}
 	line := headerLine(text, "level: key")
-	if line == "" || !strings.Contains(line, "不会通知你") || !strings.Contains(line, "不进收件箱") || !strings.Contains(line, "不必等它") {
-		t.Fatalf("回执头应有 level: key 一行，并讲清确认不反向通知、不进收件箱、不必等：\n%s", text)
+	// #377 起确认不再「完全不通知」：它是静默回执——不进收件箱、不计未读、不必等，但下一条回执里会有一行 ack:（只告知一次、不等于批准）。
+	if line == "" || !strings.Contains(line, "静默回执") || !strings.Contains(line, "不进收件箱") || !strings.Contains(line, "不必等它") ||
+		!strings.Contains(line, "ack:") || !strings.Contains(line, "不等于批准") || strings.Contains(line, "不会通知你") {
+		t.Fatalf("回执头应有 level: key 一行，并讲清确认是静默回执（不进收件箱、不必等，下一条回执有 ack: 行、不等于批准），不能还写「不会通知你」：\n%s", text)
 	}
 	if strings.Index(text, "level: key") > strings.Index(text, "=== 已发布（不阻塞）===") {
 		t.Fatalf("level 行应在回执头里（发布说明之前）：\n%s", text)
@@ -232,16 +235,18 @@ func TestKeyLevelIgnoredWhenTheCallIsNotANotice(t *testing.T) {
 	srv := setupTestMCPServer(t)
 	cred := asyncCred()
 
-	t.Run("异步生效但没传 wait:false", func(t *testing.T) {
+	// #369 / E1：异步生效时「没写 wait」就是通知（重点级也算数，见 async_default_test.go）；
+	// 想让重点级被忽略，只剩显式 wait:true 这一种（它明确要阻塞等回复）。
+	t.Run("异步生效但显式 wait:true", func(t *testing.T) {
 		const wf = "wf-key-block"
 		seedRound(t, srv, wf)
 		enableAsync(t, srv, wf)
 		text := resultText(inboxCall(t, srv, cred, "interactive_feedback", map[string]any{
-			"workflow_id": wf, "summary": "我想强调但忘了 wait:false", "project_directory": asyncTestProject, "level": "key",
+			"workflow_id": wf, "summary": "我想强调但写了 wait:true", "project_directory": asyncTestProject, "level": "key", "wait": true,
 		}))
 		line := headerLine(text, "level_ignored:")
 		if line == "" || !strings.Contains(line, "wait:false") {
-			t.Fatalf("应说明 level:key 只对 wait:false 的通知有意义，本次已忽略：\n%s", text)
+			t.Fatalf("应说明 level:key 只对不阻塞的通知有意义（不写 wait 或 wait:false），本次已忽略：\n%s", text)
 		}
 		for _, s := range noticesOf(t, srv, wf) {
 			if s.NoticeLevel != "" {
@@ -328,10 +333,13 @@ func TestInteractiveFeedbackSchemaDocumentsLevel(t *testing.T) {
 	if lv.Type != "string" || len(lv.Enum) != 2 || lv.Enum[0] != "normal" || lv.Enum[1] != "key" {
 		t.Fatalf("level 应是 normal / key 的枚举: %+v", lv)
 	}
-	for _, must := range []string{"wait:false", "NOT notified", "inbox", "never wait", "at most 3", "level_downgraded"} {
+	for _, must := range []string{"wait:false", "silent read receipt", "inbox", "never wait", "ack:", "never approval", "at most 3", "level_downgraded"} {
 		if !strings.Contains(lv.Description, must) {
 			t.Fatalf("level 的说明里应写明 %q：%s", must, lv.Description)
 		}
+	}
+	if strings.Contains(lv.Description, "NOT notified") {
+		t.Fatalf("确认现在是静默回执（下一条回执有 ack: 行），level 的说明不能还写「你不会被通知」：%s", lv.Description)
 	}
 	for _, r := range schema.Required {
 		if r == "level" {

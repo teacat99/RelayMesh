@@ -3,6 +3,8 @@ package api
 import (
 	"time"
 
+	"github.com/gin-gonic/gin"
+
 	"github.com/teacat99/RelayMesh/v2/internal/model"
 )
 
@@ -30,6 +32,10 @@ func sessionEventPayload(live sessionLiveSource, session *model.FeedbackSession)
 		out.Images = make(model.SessionImages, len(session.Images))
 		copy(out.Images, session.Images)
 	}
+
+	// 「这次创建腾走了旧会话」（#322）只在创建结果里作为单独的 released 字段给，会话载荷里不带：
+	// 它不是会话自己的属性，带进事件会让页面把它缓存在会话对象上，永远清不掉。
+	out.Released = nil
 
 	// 实时字段只认内存中的真实状态，绝不沿用入参上可能残留的值。
 	out.IsMCPActive = false
@@ -65,4 +71,14 @@ func (h *APIHandler) sessionPayload(session *model.FeedbackSession) *model.Feedb
 // broadcastSession 统一广播携带完整会话的 SSE 事件，保证所有会话事件载荷语义一致。
 func (h *APIHandler) broadcastSession(event string, session *model.FeedbackSession) {
 	h.broker.Broadcast(event, h.sessionPayload(session))
+}
+
+// broadcastWorkflowIDsChanged 告诉其它页面「这几个工作流编号名下的会话整体换了编号」（#322：编号被腾给新会话、取消归档时改回原编号）。
+// 页面收到后丢掉这些编号的本地缓存并整表重取——只补丁一条会话会把旧编号下的几轮留在缓存里。
+// reason 只用于排查，页面不看它。
+func (h *APIHandler) broadcastWorkflowIDsChanged(reason string, workflowIDs ...string) {
+	if h.broker == nil {
+		return
+	}
+	h.broker.Broadcast("workflow_ids_changed", gin.H{"workflow_ids": workflowIDs, "reason": reason})
 }

@@ -158,7 +158,7 @@ func isReadAction(action string) bool {
 	switch a {
 	case "":
 		return false
-	case "inbox", "overview", "export", "history", "search", "index", "list", "get", "read":
+	case "inbox", "overview", "export", "history", "search", "index", "list", "get", "read", "digest":
 		return true
 	}
 	return strings.HasPrefix(a, "get_") || strings.HasPrefix(a, "list_") || strings.HasPrefix(a, "read_") ||

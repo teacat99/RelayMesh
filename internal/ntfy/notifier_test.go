@@ -98,7 +98,7 @@ func TestNotifier_SendsNewRequest(t *testing.T) {
 	if got.Body.Topic != "topic-1" || got.Body.Title != "智能体在等你回复" || !strings.Contains(got.Body.Message, "第十批方案") {
 		t.Errorf("推送内容不对：%+v", got.Body)
 	}
-	if got.Body.Click != "https://rm.example.com/" || got.Header.Get("Authorization") != "Bearer tk_abc" {
+	if got.Body.Click != "https://rm.example.com/?wf=wf&s=s1" || got.Header.Get("Authorization") != "Bearer tk_abc" {
 		t.Errorf("点击地址 / 认证不对：%+v %v", got.Body, got.Header)
 	}
 	waitFor(t, "状态更新", func() bool { return h.n.Status().Sent == 1 })

@@ -12,6 +12,7 @@ import {
   endReasonText,
   factText,
   groupByWorkflow,
+  isWaitingShell,
   pickSession,
   screenFacts,
   sessionSpanText,
@@ -22,6 +23,9 @@ import {
   stateView,
   subText,
   RUN_ENDED_TEXT,
+  SUB_WAIT_SHELL,
+  WAIT_SHELL_NOTE,
+  WAIT_SHELL_RECHECK_MS,
   textToneClass,
   tokensText,
   turnSpanText,
@@ -123,6 +127,11 @@ describe('subText / endReasonText', () => {
     assert.equal(subText(''), '')
     assert.equal(subText(undefined), '')
   })
+  it('等后台命令（#327）：wait_shell → 等待后台命令；不认识的子状态原样显示', () => {
+    assert.equal(subText(SUB_WAIT_SHELL), '等待后台命令')
+    assert.equal(subText(' wait_shell '), '等待后台命令')
+    assert.equal(subText('some_future_sub'), 'some_future_sub')
+  })
   it('超长工具名被截断', () => {
     const t = subText(`tool:${'x'.repeat(60)}`)
     assert.ok(t.endsWith('…'))
@@ -158,6 +167,32 @@ describe('stateView', () => {
     assert.ok(v.title.includes('已持续 2 分钟'))
   })
 
+  it('等后台命令（#327）：照常是工作中、脉动，悬停写明是推断出来的；不会被提示成「可能在等批准」', () => {
+    const v = stateView(mk({ sub: 'wait_shell', last_tool: 'AwaitShell', last_event_at: ago(1_000), quiet_seconds: 1 }), NOW)
+    assert.equal(v.key, 'working')
+    assert.equal(v.text, '工作中')
+    assert.equal(v.detail, '等待后台命令')
+    assert.equal(v.tone, 'active')
+    assert.equal(v.pulse, true)
+    assert.equal(v.flag, '')
+    assert.ok(v.title.includes('等待后台命令'))
+    assert.ok(v.title.includes(WAIT_SHELL_NOTE))
+    // 别的子状态的悬停不带这句话
+    assert.ok(!stateView(mk({ sub: 'thinking' }), NOW).title.includes(WAIT_SHELL_NOTE))
+  })
+
+  it('isWaitingShell：只有 working + wait_shell 才算（决定要不要定时重取）', () => {
+    assert.equal(isWaitingShell(mk({ sub: 'wait_shell' })), true)
+    assert.equal(isWaitingShell(mk({ sub: ' wait_shell ' })), true)
+    assert.equal(isWaitingShell(mk({ sub: 'thinking' })), false)
+    assert.equal(isWaitingShell(mk({ sub: 'tool:Read' })), false)
+    assert.equal(isWaitingShell(mk({ state: 'idle', sub: 'wait_shell' })), false)
+    assert.equal(isWaitingShell(mk({ state: 'offline', sub: 'wait_shell' })), false)
+    assert.equal(isWaitingShell(mk({ sub: undefined })), false)
+    assert.equal(isWaitingShell(null), false)
+    assert.equal(isWaitingShell(undefined), false)
+  })
+
   it('软标记：可能卡住，颜色变黄但仍是工作中', () => {
     const v = stateView(mk({ sub: 'thinking', stalled_soft: true, reason: 'quiet_soft' }), NOW)
     assert.equal(v.key, 'working')
@@ -191,6 +226,23 @@ describe('stateView', () => {
     assert.equal(v.key, 'stalled')
     assert.ok(v.detail.includes('Shell'))
     assert.ok(v.detail.includes('1 小时 10 分'))
+  })
+
+  it('非交互运行里的长工具（tool_long，#409）：仍是工作中，写明工具名与运行时长，不报卡住', () => {
+    const v = stateView(
+      mk({ sub: 'tool:Shell', state_source: 'run', reason: 'tool_long', last_tool: 'Shell', tool_started_at: ago(143 * MIN) }),
+      NOW,
+    )
+    assert.equal(v.key, 'working')
+    assert.equal(v.text, '工作中')
+    assert.equal(v.tone, 'active')
+    assert.equal(v.flag, '')
+    assert.ok(v.detail.includes('Shell'))
+    assert.ok(v.detail.includes('2 小时 23 分'))
+    assert.ok(v.title.includes('不算卡住'))
+    assert.ok(v.title.includes('停止'))
+    // 没有 tool_long 的普通工作中不带这句说明。
+    assert.ok(!stateView(mk({ sub: 'tool:Shell', state_source: 'run' }), NOW).title.includes('不算卡住'))
   })
 
   it('空闲', () => {
@@ -382,6 +434,16 @@ describe('applyStateEvent', () => {
     const out = applyStateEvent(list, { workflow_id: 'wf-a', identity_id: 1, session_id: 9999, state: 'idle' }, NOW_ISO)
     assert.equal(out.found, false)
     assert.deepEqual(out.list.map(s => s.id), list.map(s => s.id))
+  })
+
+  it('等后台命令（#327）：事件带 wait_shell 就地显示成「等待后台命令」，重取间隔落在合理范围', () => {
+    const s = mk({ sub: 'tool:Read' })
+    const out = applyStateEvent([s], { workflow_id: 'wf-a', identity_id: 1, session_id: s.id, state: 'working', sub: 'wait_shell', since: ago(1000) }, NOW_ISO)
+    assert.equal(out.list[0].sub, 'wait_shell')
+    assert.equal(stateView(out.list[0], NOW).detail, '等待后台命令')
+    assert.equal(isWaitingShell(out.list[0]), true)
+    // 比事件之后的 1.5 秒合并重取慢，比 Hub 的「轮询停了就退回思考」（8 秒）快，免得挂着错的状态太久
+    assert.ok(WAIT_SHELL_RECHECK_MS >= 1500 && WAIT_SHELL_RECHECK_MS <= 5000, `recheck = ${WAIT_SHELL_RECHECK_MS}`)
   })
 
   it('就地更新状态、子状态、起始时间，并清掉旧的卡住标志', () => {

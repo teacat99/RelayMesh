@@ -27,24 +27,69 @@ type webUpgradeResult struct {
 	Note     *termproto.UpgradeNote
 }
 
+var (
+	// errWebUpgradeUnsupportedOS：没有任何升级器实现的系统（FreeBSD 之类）。
+	errWebUpgradeUnsupportedOS = errors.New("这个系统暂不支持从 Web 一键升级（支持 Linux 上由 systemd 或 OpenWrt 的 procd 管理的常驻服务，以及 Windows 的计划任务）；" +
+		"仍可以用 Web 上的「升级窗口」拿到命令，在主机上手动升级")
+	// errWindowsNoWebUpgrade：Windows 的升级器闸门（windowsSelfUpgradeStage）没打开的构建。
+	errWindowsNoWebUpgrade = errors.New("这个版本的 Windows Agent 还没有开放 Web 一键升级（升级器的能力闸门是关着的）；" +
+		"请继续手动升级，或在 Web 上用「升级窗口」拿到命令")
+	errNotInstalledResident = errors.New("没有检测到已安装的 RelayMesh Agent 常驻服务：只有装成常驻服务（install）的 Agent 才能从 Web 一键升级，前台运行的不行")
+)
+
+// webUpgradeHostError 判断这台主机能否从 Web 一键升级（不看开关）：先看平台的升级器闸门有没有打开，再看有没有装成常驻服务；
+// 能则返回 nil。「这个平台的闸门是否打开」才是判断依据——此前这里写死了 goos != "linux"，Windows 与 OpenWrt 的闸门
+// 即使打开了，主机所有者也没法执行 web-upgrade on，而 Hub 的「未获允许」提示偏偏叫他去敲这条命令（#343 F1）。
+func webUpgradeHostError(s sysOps, wantUser bool) error {
+	if s.goos == "windows" {
+		if windowsSelfUpgradeStage != winSelfUpgradeStageOn {
+			return errWindowsNoWebUpgrade
+		}
+		if s.win == nil {
+			return errors.New("无法读取这台 Windows 主机的计划任务信息，不能确认 Agent 是否装成了常驻任务")
+		}
+		w := *s.win
+		sch := func(args ...string) (string, error) { return w.run("schtasks", args...) }
+		// 程序名随安装方式而不同（relaymesh-agent / relaymesh），这里没有 Env：两个都试一遍，任何一个找到就算已安装。
+		for _, name := range []string{"relaymesh-agent", "relaymesh"} {
+			_, err := w.installedScope(wantUser, name, sch)
+			if err == nil {
+				return nil
+			}
+			if !errors.Is(err, errWinNothingToUpgrade) {
+				return err // 比如「系统级安装，需要管理员权限」：这是更有用的说明
+			}
+		}
+		return errNotInstalledResident
+	}
+	mgr := s.manager()
+	if mgr == nil {
+		return errWebUpgradeUnsupportedOS
+	}
+	if err := mgr.selfUpgradeBlocker(); err != nil {
+		return err
+	}
+	scope, err := s.installedScope(wantUser)
+	if err != nil {
+		if errors.Is(err, errNothingToUpgrade) {
+			return errNotInstalledResident
+		}
+		return err
+	}
+	if mgr.kind() == svcUserland {
+		// 用户态看护：升级器由看护拉起，所以看护必须在运行、并且是认得升级请求的新程序（旧看护收到请求会直接退出）。
+		return userlandWebUpgradeReady(s, scope)
+	}
+	return nil
+}
+
 // doWebUpgrade 执行 on / off / status。
 func doWebUpgrade(s sysOps, action, dataDir string, wantUser bool) (webUpgradeResult, error) {
 	res := webUpgradeResult{Action: action, DataDir: dataDir, FlagPath: agent.WebUpgradeFlagPath(dataDir)}
 	switch action {
 	case "on":
-		// 只有装成常驻服务的 Agent 才有升级能力；没装服务就打开开关只会造成「以为开了」的错觉。
-		if s.goos != "linux" {
-			return res, errors.New("这个系统暂不支持从 Web 一键升级（目前只有 Linux 上由 systemd 管理的常驻服务支持）；仍可以用 Web 上的「升级窗口」拿到命令，在主机上手动升级")
-		}
-		if mgr := s.manager(); mgr != nil {
-			if err := mgr.selfUpgradeBlocker(); err != nil {
-				return res, err
-			}
-		}
-		if _, err := s.installedScope(wantUser); err != nil {
-			if errors.Is(err, errNothingToUpgrade) {
-				return res, errors.New("没有检测到已安装的 RelayMesh Agent 常驻服务：只有装成常驻服务（install）的 Agent 才能从 Web 一键升级，前台运行的不行")
-			}
+		// 只有装成常驻服务、且平台的升级器闸门打开的 Agent 才有升级能力；否则打开开关只会造成「以为开了」的错觉。
+		if err := webUpgradeHostError(s, wantUser); err != nil {
 			return res, err
 		}
 		if err := agent.SetWebUpgradeAllowed(dataDir, true); err != nil {
@@ -103,6 +148,7 @@ func cmdWebUpgrade(_ context.Context, args []string, env Env) int {
 		env.errorf("%v\n", err)
 		return 1
 	}
+	attachWebUpgradeWin(&s) // Windows 要问计划任务；其它平台什么都不做
 	res, err := doWebUpgrade(s, action, dataDir, user)
 	if err != nil {
 		env.errorf("%v\n", err)
@@ -130,6 +176,8 @@ func cmdWebUpgrade(_ context.Context, args []string, env Env) int {
 		if n := res.Note; n != nil {
 			env.printf("\n上一次升级: %s\n", describeUpgradeNote(*n))
 		}
+		// 开关文件在本命令用的数据目录里；服务读的是它清单里写明的目录，两者不同时这里显示的就不是服务那边的情况（#370 F2）。
+		reportDataDirMismatch(env, s, dataDir)
 	}
 	return 0
 }

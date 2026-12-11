@@ -245,7 +245,7 @@ describe('接线（源码级）', () => {
     // 归板原因代码：前端的联合类型要覆盖 Go 里的全部常量
     const board = readFileSync(file.replace('branch_status.go', 'board.go'), 'utf8')
     const codes = [...board.matchAll(/BoardWhy\w+\s*=\s*"([a-z_]+)"/g)].map(m => m[1]).sort()
-    assert.deepEqual(codes, ['dir_not_registered', 'inherited', 'no_session_dir', 'pinned_by_modules', 'pinned_by_tasks', 'project_dir'])
+    assert.deepEqual(codes, ['dir_not_registered', 'inherited', 'no_session_dir', 'own_board', 'pinned_by_modules', 'pinned_by_tasks', 'project_dir'])
     const lib = read('lib/workItems.ts')
     const union = /export type BoardWhyCode =([^\n]+)/.exec(lib)
     assert.ok(union, '找不到 BoardWhyCode')

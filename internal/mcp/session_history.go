@@ -231,6 +231,10 @@ func historyNoticeItem(sess *model.FeedbackSession) (map[string]any, int) {
 	if sess.NoticeLevel != "" {
 		item["notice_level"] = sess.NoticeLevel
 	}
+	// 重点消息被用户确认过就带上确认时间（#377）：ack: 行只告知一次，错过了的智能体可以在历史里查到哪些重点消息已被确认。
+	if sess.AckedAt != nil && sess.NoticeLevel == model.FeedbackNoticeLevelKey {
+		item["acked_at"] = *sess.AckedAt
+	}
 	return item, historyRowOverhead/2 + utf8.RuneCountInString(title) + utf8.RuneCountInString(head)
 }
 

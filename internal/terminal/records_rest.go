@@ -2,6 +2,7 @@ package terminal
 
 import (
 	"errors"
+	"log"
 	"net/http"
 	"strconv"
 	"sync"
@@ -88,6 +89,11 @@ func (h *Hub) recordError(c *gin.Context, code, sid string, err error) {
 		c.JSON(http.StatusTooManyRequests, gin.H{"error": "主机正忙，请稍后重试", "code": "busy"})
 	case errors.Is(err, errRecordTimeout):
 		c.JSON(http.StatusGatewayTimeout, gin.H{"error": "主机未在规定时间内响应", "code": "agent_timeout"})
+	case errors.Is(err, errRecordUnreadable):
+		// 记录是加密的（#329 第 2 期），本 Hub 解不开：不是主机的错，也不能用别的方式绕过去。把原因如实告诉界面。
+		reason := unreadableReason(err)
+		log.Printf("[terminal] 加密的终端记录读取失败（主机 %s，会话 %s）：%s", code, shortSID(sid), reason)
+		c.JSON(http.StatusConflict, gin.H{"error": unreadableMessage(reason), "code": "record_unreadable", "reason": reason})
 	case errors.Is(err, errAgentClosed), errors.Is(err, errAgentNotActive):
 		c.JSON(http.StatusConflict, gin.H{"error": "主机当前不在线", "code": "host_offline"})
 	case errors.Is(err, c.Request.Context().Err()):

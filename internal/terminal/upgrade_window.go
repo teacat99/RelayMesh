@@ -202,6 +202,9 @@ func (h *Hub) upgradeTarget(ctx context.Context, code string) (string, *upgradeW
 		return "", &upgradeWindowError{http.StatusNotFound, "host_not_found", "主机不存在或状态不符"}
 	case rec.IsSSH():
 		return "", &upgradeWindowError{http.StatusConflict, "not_agent", "这是 SSH 主机，没有需要升级的 Agent"}
+	case rec.Env == termproto.EnvAndroid:
+		// Android App 里的 Agent 是 APK 的一部分：只有装新版 APK 才能升级（#355），Hub 没有可分发给它的程序，也不能替它装。
+		return "", &upgradeWindowError{http.StatusConflict, "android_app", "这是 Android App 里的 Agent：它由 App 自己更新（在手机上安装新版 App），没有升级窗口，也不能从 Web 升级"}
 	case rec.Status != termproto.HostStatusEnabled:
 		return "", &upgradeWindowError{http.StatusConflict, "host_not_enabled", "只有已启用的主机才能开启升级窗口"}
 	}
@@ -261,7 +264,8 @@ func (h *Hub) sweepUpgradeWindows() {
 // fillUpgrade 给主机视图填上升级提醒与窗口状态（只对装了 Agent 的持久主机）。
 // latest / latestRev 是服务端自带这批 Agent 的版本与代码指纹（后者可为空）；判断规则见 judgeUpgrade。
 func (h *Hub) fillUpgrade(v *HostView, latest, latestRev string, now time.Time) {
-	if v.Kind != model.HostKindAgent || v.Temporary {
+	// Android App 里的 Agent（#355）不参与：它由 App 自己更新，Hub 没有可分发给它的程序，提示「可升级」只会让人白点（界面按 env 换了说明）。
+	if v.Kind != model.HostKindAgent || v.Temporary || v.Env == termproto.EnvAndroid {
 		return
 	}
 	if latest != "" {

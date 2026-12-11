@@ -257,7 +257,8 @@ func TestAPI_DraftImages_SubmitReusesUploadedImage(t *testing.T) {
 		t.Fatalf("提交后只应剩下没被引用的草稿图片: %v", keys)
 	}
 	// 会话里的图片能照常访问（不依赖草稿图片）
-	iw := diReq(t, srv, http.MethodGet, "/api/v1/sessions/"+sess.ID+"/images/0", nil)
+	// 草稿图片带的哈希是客户端自报的（这里只有 4 个字符，形状不合格），取图凭据按正文现算（#366）。
+	iw := diReq(t, srv, http.MethodGet, "/api/v1/sessions/"+sess.ID+"/images/0?hash="+model.ImageContentHash(b64Of("image A")), nil)
 	if iw.Code != http.StatusOK || iw.Body.String() != "image A" {
 		t.Fatalf("会话图片应能直接读取: %d %q", iw.Code, iw.Body.String())
 	}

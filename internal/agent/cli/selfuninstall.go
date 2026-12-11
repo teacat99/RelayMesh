@@ -41,8 +41,9 @@ func linuxSelfUninstaller(ops selfOps, env Env, cfg resolved) func(purge bool) e
 	if ops.getenv("INVOCATION_ID") == "" {
 		return nil
 	}
-	user := ops.geteuid() != 0
-	if !ops.unitInstalled(user) {
+	// 单元装在哪一级由单元文件在哪里决定，不能只看是不是 root（root 也可能装在自己的用户级 systemd 里，#413）
+	user, ok := agentUnitScope(ops)
+	if !ok {
 		return nil
 	}
 	if _, err := ops.lookPath("systemd-run"); err != nil {

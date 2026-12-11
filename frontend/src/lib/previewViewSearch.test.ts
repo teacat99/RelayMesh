@@ -140,7 +140,7 @@ describe('预览视图阶段 E-c1：落点（PreviewMessageList）', () => {
   })
 
   it('其余顶层条目：扩窗到所在间隙、展开所在的摞、滚到那一块并闪一下；认不出的落到时间上最近的上一轮', () => {
-    assert.match(list, /function revealEntry\(entryKey: string\)/)
+    assert.match(list, /function revealEntry\(entryKey: string, opts: \{ keepArrival\?: boolean; expand\?: boolean \} = \{\}\)/)
     assert.match(list, /windowToShow\(props\.conversationRounds\.length, idx, visibleRoundsCount\.value\)/)
     assert.match(list, /expandedStacks\.value = new Set\(\[\.\.\.expandedStacks\.value, found\.block\.key\]\)/)
     // 摆出来要先取回新进窗口的轮次的正文（#169 第二期），所以是异步的：等摆好再去滚

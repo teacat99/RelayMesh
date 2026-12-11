@@ -66,11 +66,16 @@ func compactTask(it *model.WorkItem) map[string]any {
 	if it.ClosedAt != nil {
 		m["closed_at"] = *it.ClosedAt
 	}
+	addScheduleFields(m, it)
 	if it.ParentID != nil && it.ParentSeq > 0 {
 		m["parent_task_id"] = it.ParentSeq
 	}
-	if it.ChildTotal > 0 {
-		m["children"] = map[string]int{"total": it.ChildTotal, "done": it.ChildDone}
+	if it.ChildTotal > 0 || it.ChildAbandoned > 0 {
+		c := map[string]int{"total": it.ChildTotal, "done": it.ChildDone}
+		if it.ChildAbandoned > 0 { // 废弃的子任务不进 total，单独给个数（#424）
+			c["abandoned"] = it.ChildAbandoned
+		}
+		m["children"] = c
 	}
 	if it.SessionNum > 0 {
 		m["session_count"] = it.SessionNum
@@ -86,6 +91,46 @@ func compactTask(it *model.WorkItem) map[string]any {
 		m["assigned_by"] = by
 	}
 	return m
+}
+
+// addScheduleFields 把任务的计划字段与派生状态放进回执（#330 R2）：只在设置了时才带，没设置的任务形状与以前完全一致。
+//   - due_at / not_before：RFC3339（UTC）；blocked_by：前置清单（#12 = 任务，Q23 = 确认项）；
+//   - due_state：overdue（已逾期）/ soon（24 小时内到期）；due_in_sec：距截止的秒数，负数 = 已逾期；
+//   - waiting：还没到「不早于」；blocked_on：还没满足的前置；ready：待办、设了「不早于」或前置、条件都已满足（可以开工）；
+//   - blocked_abandoned（#424）：前置里已被废弃的任务——它永远不会完成，要改前置或一并废弃；resume_when：暂缓任务的恢复条件。
+//
+// 派生字段是读出来时按当前时刻现算的，不是存下来的；已完成 / 已搁置 / 已废弃的任务不带。
+func addScheduleFields(m map[string]any, it *model.WorkItem) {
+	if it.ResumeWhen != "" {
+		m["resume_when"] = it.ResumeWhen
+	}
+	if len(it.BlockedAbandoned) > 0 {
+		m["blocked_abandoned"] = it.BlockedAbandoned
+	}
+	if it.DueAt != nil {
+		m["due_at"] = *it.DueAt
+	}
+	if it.NotBefore != nil {
+		m["not_before"] = *it.NotBefore
+	}
+	if len(it.BlockedBy) > 0 {
+		m["blocked_by"] = it.BlockedBy
+	}
+	if it.DueState != "" {
+		m["due_state"] = it.DueState
+	}
+	if it.DueInSec != nil {
+		m["due_in_sec"] = *it.DueInSec
+	}
+	if it.Waiting {
+		m["waiting"] = true
+	}
+	if len(it.BlockedOn) > 0 {
+		m["blocked_on"] = it.BlockedOn
+	}
+	if it.Ready {
+		m["ready"] = true
+	}
 }
 
 // compactTaskFor 在 compactTask 的基础上补「创建者」：任务不是 viewer（调用方自己的工作流）创建时多一个 workflow，
@@ -214,6 +259,18 @@ func (s *Server) handleTaskCreate(ctx context.Context, args workflowContextArgs)
 	if args.Assignee != nil {
 		in.Assignee = *args.Assignee
 	}
+	if args.DueAt != nil {
+		in.DueAt = *args.DueAt
+	}
+	if args.NotBefore != nil {
+		in.NotBefore = *args.NotBefore
+	}
+	if bp := blockersPtr(args.BlockedBy); bp != nil {
+		in.BlockedBy = *bp
+	}
+	if args.ResumeWhen != nil {
+		in.ResumeWhen = *args.ResumeWhen
+	}
 	pol := s.newWorkPolicy(ctx, args.WorkflowID, args.SessionID)
 	res, err := s.store.CreateWorkItem(ctx, in, pol.actor)
 	pol.note(ctx, "workflow_context", "task_create", 0, res, err)
@@ -246,7 +303,8 @@ func (s *Server) handleTaskUpdate(ctx context.Context, args workflowContextArgs)
 	if err != nil {
 		return nil, workToolError("task_update", err)
 	}
-	patch := store.WorkItemPatch{Note: args.Note, Refs: args.Refs, Labels: args.Labels, Description: args.Description, Progress: args.Progress, Conclusion: args.Conclusion, Percent: looseIntPtr(args.Percent), Stage: args.Stage, Assignee: args.Assignee, Claim: args.Claim}
+	patch := store.WorkItemPatch{Note: args.Note, Refs: args.Refs, Labels: args.Labels, Description: args.Description, Progress: args.Progress, Conclusion: args.Conclusion, Percent: looseIntPtr(args.Percent), Stage: args.Stage, Assignee: args.Assignee, Claim: args.Claim,
+		DueAt: args.DueAt, NotBefore: args.NotBefore, BlockedBy: blockersPtr(args.BlockedBy), ResumeWhen: args.ResumeWhen}
 	if args.Module != nil {
 		var mid uint // "" = 取消归类
 		if strings.TrimSpace(*args.Module) != "" {
@@ -316,9 +374,9 @@ func (s *Server) handleTaskGet(ctx context.Context, args workflowContextArgs) (a
 	return map[string]any{"task": detailedTask(it, args.WorkflowID)}, nil
 }
 
-// workListRank 决定 task_list 的排序：正在做的最前，其次验证中，再是待办；已关闭的靠后。
+// workListRank 决定 task_list 的排序：评审（球在用户手里、最容易被忽略）最前，其次正在做的，再是验证中、待办；已关闭的靠后。
 var workListRank = map[string]int{
-	model.WorkStateDoing: 0, model.WorkStateReview: 1, model.WorkStateTodo: 2, model.WorkStateShelved: 3, model.WorkStateDone: 4,
+	model.WorkStateUserReview: 0, model.WorkStateDoing: 1, model.WorkStateReview: 2, model.WorkStateTodo: 3, model.WorkStateShelved: 4, model.WorkStateDone: 5, model.WorkStateAbandoned: 6,
 }
 
 func (s *Server) handleTaskList(ctx context.Context, args workflowContextArgs) (any, error) {
@@ -330,7 +388,7 @@ func (s *Server) handleTaskList(ctx context.Context, args workflowContextArgs) (
 		if args.IncludeClosed {
 			states = model.WorkStates
 		} else {
-			states = []string{model.WorkStateTodo, model.WorkStateDoing, model.WorkStateReview}
+			states = openWorkStates
 		}
 	}
 	f := store.WorkItemFilter{WorkflowID: args.WorkflowID, States: states, Query: args.Query, Limit: 500}

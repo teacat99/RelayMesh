@@ -455,6 +455,49 @@ func TestSearchRawSQLDriftRepairedBySync(t *testing.T) {
 	}
 }
 
+// 后台的启动 / 周期对账只做「轻对账」（#346 阶段 2）：补缺条目、撤孤儿，但不比版本戳——比版本戳要把所有带正文的表整个读一遍，
+// 生产库约 115 MB，留给 6 小时一次的完整对账（searchDeepRepairEvery）与前台同步（SyncSearchIndex）。
+// 这个测试钉住两件事：轻对账该做的都做了（缺的补、孤儿撤）；轻对账不碰版本戳变了的行（完整对账才补）。
+func TestSearchLightReconcileFixesMissingAndOrphansButSkipsVersionCheck(t *testing.T) {
+	f := newSearchFix(t)
+	changed := f.doc("wf-a", 0, "改动标题", "原始正文内容")
+	gone := f.doc("wf-a", 0, "将被删除", "孤儿正文内容")
+	f.sync()
+
+	entryCount := func(docID uint) int64 {
+		var n int64
+		f.must(f.st.db.Model(&model.SearchEntry{}).Where("kind = ? AND ref = ?", "doc", fmt.Sprint(docID)).Count(&n).Error)
+		return n
+	}
+	if entryCount(gone.ID) == 0 {
+		t.Fatal("前提：被删文档在对账之前应已有索引条目")
+	}
+
+	// 绕过回调的三种写法：改正文（长度变了）、裸插入一条任务、裸删除一篇文档。
+	f.must(f.st.db.Exec("UPDATE project_docs SET body = ? WHERE id = ?", "改过之后的正文内容追加", changed.ID).Error)
+	f.must(f.st.db.Exec(`INSERT INTO work_items (workflow_id, board_key, seq, title, kind, state, description, created_by, created_at, updated_at)
+		VALUES ('wf-a','w:wf-a',9001,'裸 SQL 任务','feature','todo','裸写入的说明','human',?,?)`, time.Now(), time.Now()).Error)
+	f.must(f.st.db.Exec("DELETE FROM project_docs WHERE id = ?", gone.ID).Error)
+
+	// 轻对账：缺的补上、孤儿撤掉，版本戳变了的行不管。
+	f.must(f.st.search.syncAll(f.ctx, 0, false))
+	if r := f.search(SearchQuery{Q: "裸写入"}); len(r.Hits) != 1 {
+		t.Fatalf("轻对账应补上缺条目的任务: %v", ids(r))
+	}
+	if n := entryCount(gone.ID); n != 0 {
+		t.Fatalf("轻对账应撤掉孤儿条目，还剩 %d 条", n)
+	}
+	if r := f.search(SearchQuery{Q: "追加"}); len(r.Hits) != 0 {
+		t.Fatalf("轻对账不比版本戳：改过正文的文档此时还不该搜到新词: %v", ids(r))
+	}
+
+	// 完整对账：版本戳变了的行也补上。
+	f.must(f.st.search.syncAll(f.ctx, 0, true))
+	if r := f.search(SearchQuery{Q: "追加"}); !sameSet(ids(r), ref("doc", changed.ID)) {
+		t.Fatalf("完整对账之后应能搜到新词: %v", ids(r))
+	}
+}
+
 // 索引落后于原文时，命中必须回源校验：旧词不能把已经改掉的行交出去（I1）。
 func TestSearchLiveVerificationHidesStaleIndex(t *testing.T) {
 	f := newSearchFix(t)
@@ -1153,10 +1196,12 @@ func TestSearchWorkerCatchesUpAndStops(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	// 生产里启动对账要等 45 秒（错开热更后的第一批请求，见 searchStartDelay）；测试把它缩短，必须在启动协程之前设置。
+	f.st.search.startDelay = 200 * time.Millisecond
 	f.st.StartSearchIndexer(ctx)
 	f.st.StartSearchIndexer(ctx) // 幂等
 
-	// 启动对账（延迟几秒后）把 30 篇历史文档补齐。
+	// 启动对账（延迟一小会儿后）把 30 篇历史文档补齐。
 	deadline := time.Now().Add(15 * time.Second)
 	for {
 		st := f.status()
@@ -1169,7 +1214,7 @@ func TestSearchWorkerCatchesUpAndStops(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 	}
 
-	// 启动对账之后下一次周期对账在十分钟以后：运行期间的新写入只能靠「标脏 → 防抖 → 后台处理」进索引（不调用 Search / Sync）。
+	// 启动对账之后下一次周期对账在三十分钟以后：运行期间的新写入只能靠「标脏 → 防抖 → 后台处理」进索引（不调用 Search / Sync）。
 	live := f.doc("wf-a", 0, "运行时文档", "实时内容")
 	deadline = time.Now().Add(3 * time.Second)
 	for {

@@ -1,7 +1,8 @@
-// 通知偏好的 REST 封装（对应 internal/api/notify_prefs.go）：免打扰、ntfy 预览模式、「指派久无人接」的提醒开关与阈值、各会话的提醒策略。
+// 通知偏好的 REST 封装（对应 internal/api/notify_prefs.go）：免打扰、ntfy 预览模式、「指派久无人接」的提醒开关与阈值、恢复胶囊主动提醒的全局配置、各会话的提醒策略。
 // 偏好存在服务端，跨设备共享；这里只做请求与形状整理，决策规则见 lib/notifyPrefs.ts。
 
 import { api } from './client'
+import type { CapsuleSettings } from '../lib/capsuleSettings'
 import { normalizePrefs, type ConvPolicy, type NotifyPrefs, type PreviewMode } from '../lib/notifyPrefs'
 
 /** 一次读写的结果：整理后的偏好，加上服务端时钟与本机时钟的偏差（用来判断静音是否到期）。 */
@@ -36,12 +37,14 @@ export const notifyApi = {
   /**
    * 修改全局偏好；只带要改的字段。board_stale_off 关掉「指派久无人接」的提醒；
    * board_stale_minutes 是它的阈值（30~1440 分钟，0 = 恢复出厂默认），越界时服务端返回 400 而不是悄悄收到边界上。
+   * capsule 是恢复胶囊主动提醒的全局配置（#348），同样是局部修改：只带要改的字段，未知字段与越界取值服务端一律 400。
    */
   async updatePrefs(body: {
     dnd?: boolean
     ntfy_preview?: PreviewMode
     board_stale_off?: boolean
     board_stale_minutes?: number
+    capsule?: Partial<CapsuleSettings>
   }): Promise<PrefsResult> {
     const sentAt = Date.now()
     const res = await api.put<PrefsEnvelope>('/notify/prefs', body)

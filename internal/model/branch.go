@@ -318,8 +318,27 @@ func (e *BranchExpose) Scan(value interface{}) error {
 	return json.Unmarshal(raw, e)
 }
 
+// 分支的任务板模式（#379，关系行上的显式取值）：分支用哪张任务板由用户选，不再只靠隐式规则。
+//   - BoardModeAuto（空串，默认）：按原有规则解析——名下已有任务 / 规划节点钉在哪张板就用哪张，否则目录没登记进项目时沿用主会话的板（#284）；
+//   - BoardModeInherit：继承主会话现在的板，分支没有自己的独立板；
+//   - BoardModeOwn：用自己的独立板（w:<工作流编号>），不和主会话共用。
+//
+// 只有活动关系里的取值才生效；关系结束后按原有规则，名下已有的任务靠粘性留在原板。
+const (
+	BoardModeAuto    = ""
+	BoardModeInherit = "inherit"
+	BoardModeOwn     = "own"
+)
+
+// ValidBoardMode 判断 m 是不是三种任务板模式之一（空串 = 自动）。
+func ValidBoardMode(m string) bool {
+	return m == BoardModeAuto || m == BoardModeInherit || m == BoardModeOwn
+}
+
 // WorkflowBranch 是一条「分支 → 主会话」的关系。库里没有 workflows 表，所以关系直接记两个工作流编号。
 // CopyUserNotes 故意不写 default 标签：GORM 创建时会把零值换成列默认值，「关闭抄送」就存不进去了。
+// BoardMode 是任务板模式（见上面的常量）：新加的列，默认空串 = 自动，旧版本二进制不认识它、直接忽略，回滚不受影响；
+// 写它只用 Update(列) 或带 Select 的保存，免得空串（自动）被当成零值跳过。
 type WorkflowBranch struct {
 	ID               uint         `gorm:"primaryKey" json:"id"`
 	BranchWorkflowID string       `gorm:"size:128;not null;uniqueIndex" json:"branch_workflow_id"`
@@ -330,6 +349,7 @@ type WorkflowBranch struct {
 	Status           string       `gorm:"size:16;not null;index" json:"status"`
 	CreatedAt        time.Time    `json:"created_at"`
 	ClosedAt         *time.Time   `json:"closed_at,omitempty"`
+	BoardMode        string       `gorm:"size:16;not null;default:''" json:"board_mode"`
 }
 
 // Active 表示关系仍然生效。

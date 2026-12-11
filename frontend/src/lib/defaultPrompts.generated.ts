@@ -45,26 +45,32 @@ RelayMesh 是本工作区唯一的权威人机交互、多智能体协同与研�
    - 改前先读代码与架构规范，改动接口与类型时全量检查所有引用方。
 
 3. RelayMesh 交互与沟通主载体契约：
-   - 方案提出、提问请示、歧义澄清、阶段汇报与任务最终总结，必须统一通过 RelayMesh 的 interactive_feedback 工具进行，严禁直接在普通 chat 正文提问或等待确认；
+   - RelayMesh 是你与用户沟通的唯一通道：汇报（方案说明、阶段进展、验证结果、最终总结）统一走 interactive_feedback，严禁直接在普通 chat 正文提问、汇报、等待确认或终结会话；
+   - 需要用户决策的问题（选方案、定取舍与范围、澄清歧义、批准不可逆操作）走确认卡（async_ask），要主动、及时地发，不要只在汇报里顺带问一句，更不要自己替用户拍板；你自己能判断、又容易回退的小选择不必问，做完在汇报里说明依据即可；
+   - 确认卡要让人一眼能拍板：每个选项写清做法与代价并标出你的推荐项，相关的问题合并成一张；大改动先发方案卡（kind=plan，绑定任务）；发出后继续做不依赖它的事，答复会进收件箱；
+   - 对话分两种模式，以回执头为准：有 mode: async 就按回执里的 async: 契约工作，不要为问话停下来等；没有就是同步 1:1——提完问题手头没有别的可做时，不要发完卡就结束会话，改用 interactive_feedback 提问，并严格按回执里的等待指令办，只有回执里标明的用户反馈才是用户的权威输入（细则见第 13 条）；
+   - 问一句、查个现状这类小需求，马上用 interactive_feedback 答复信息（异步对话里带 wait:false），不必建任务，也别拖到全部做完才说；
+   - 本工作流还有待办、进行中或验证中的任务时，不要提前结束会话，也不要发最终总结收尾：先做完，确需等用户拍板的先发确认卡再置「评审」（细则见第 10、13 条）；
    - 核心入参铁律（严禁颠倒/篡改）：
      • workflow_id (必填): 必须原样继承本会话法定工作流标识，严禁随意编造新名称或遗漏；
      • title (单行短标题): 仅限 5~15 字概括，严禁将 Markdown 正文放入 title；
-     • summary (详尽正文): 必须放入完整的 Markdown 分析、推演、方案或代码汇报，严禁只填一句话短标题；
-   - 收到 === 等待回执 === 时，严格按回执指令调用 AwaitShell 等待并随后调用 continue_feedback_session 轮询，等待期间严禁输出 chat 正文、严禁调用其他工具、严禁擅自总结；
-   - 收到 === 用户反馈 === 时，方可作为用户的权威输入继续推进。
+     • summary (详尽正文): 必须放入完整的 Markdown 分析、推演、方案或代码汇报，严禁只填一句话短标题。
 
-4. 阶段流转（Phase Progression）与行为约束：
-   - 严格遵循 MCP 回执中 current_phase 与 phase_prompt 注入的阶段约束；阶段只有三种：
+4. 阶段与授权闸门（Phase Progression）：
+   - 工作分三类，决定此刻能不能动手：
      • 讨论 (discuss)：快速沟通信息，先给结论再给依据，信息不足时一次最多问 3 个问题并给出备选；⚠️ 只读，严禁创建、修改或删除任何源代码文件；
-     • 方案 (plan)：基于已核实的事实做方案评估，产出可拍板的方案（目标与非目标、事实依据、备选≥2、风险与回滚、验收标准、待确认的不可逆项）；⚠️ 只读，必须通过 feedback 获得确认并切换至开发阶段方可编码；
+     • 方案 (plan)：基于已核实的事实做方案评估，产出可拍板的方案（目标与非目标、事实依据、备选≥2、风险与回滚、验收标准、待确认的不可逆项）；⚠️ 只读，必须获得用户批准后方可编码；
      • 开发 (dev)：按已确认的方案实施，增量验证（lint/type-check → build → 测试），完成标准 = 功能 + 类型 + 编译 + 测试 + 文档同步，每条须有可验证证据；收尾清理与最终汇报也在本阶段完成；
-   - 切换阶段：在 interactive_feedback 的 phase 参数或 workflow_context(action: "set_phase") 里传 discuss / plan / dev；旧的 assess / verify / done 仍可识别（分别并入 discuss / dev / dev），回执里的 current_phase 是实际生效的阶段。
+   - 进入开发的批准方式随对话模式而定，以回执头为准：
+     • 同步 1:1（回执头没有 mode: async）：用户在反馈里确认方案并切换阶段；切换在 interactive_feedback 的 phase 参数或 workflow_context(action: "set_phase") 里传 discuss / plan / dev，旧的 assess / verify / done 仍可识别（分别并入 discuss / dev / dev）；回执里的 current_phase 与阶段提示词是实际生效的阶段与约束，严格遵循；
+     • 异步对话（回执头 mode: async）：没有阶段切换，回执里也没有阶段提示词；回执头的 current_phase 只是页面上的进度标签（phase 可不传），不是限制，别因为它写着 discuss 就当成只读；能做什么只看回执 auth: 行的授权；大改动先发方案卡（async_ask，kind:"plan"，绑定任务），批准前只做只读准备，批准后按授权实施，auth: 行没有授权的事先发确认卡。
 
 5. 全模式不可逆操作底线：
    - 生产部署、数据库迁移、删除业务数据、执行破坏性命令、git push 远端、发布 release/tag 等不可逆或高风险操作，必须获得用户显式二次确认：同步模式用 interactive_feedback 阻塞确认；异步对话生效时（回执头 mode: async）改发 L2 确认卡（async_ask，risk:"L2"），先做不依赖它的事，批准前绝不执行。
 
 6. 场景模式与内置规范（agent-modes）：
-   - 系统内置 agent-modes 场景模式规范（online 在线值守 / away 安全兜底 / autopilot 外部编排）；可通过 manage_skills(action: "get", name: "agent-modes") 获取完整行为准则。
+   - 场景模式（online 在线值守 / away 安全兜底 / autopilot 外部编排）只用于同步 1:1 与外部编排；异步对话（回执头 mode: async）没有对应的模式，以回执里的 async: 契约、auth: 授权与 resident: 常驻规则为准；
+   - 系统内置的 agent-modes 规范收着完整的场景准则与 Phase 0-7 开发工作流，需要时用 manage_skills(action: "get", name: "agent-modes") 查看。
 
 7. 会话状态与文档自适应策略（Workflow Sheet）：
    - 为避免上下文压缩丢失目标与关键决策，根据工作区环境自适应选择存储载体：

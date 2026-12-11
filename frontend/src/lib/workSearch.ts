@@ -86,8 +86,8 @@ export function isWorkSearchQuery(raw: string | null | undefined): boolean {
 }
 
 /**
- * 点一个状态按钮：空数组表示「全部状态」（五个按钮都亮着）。
- * 全部状态下点某一个 = 只看这一个；之后再点是加入 / 移出；移空或凑齐五个都回到「全部」。
+ * 点一个状态按钮：空数组表示「全部状态」（六个按钮都亮着）。
+ * 全部状态下点某一个 = 只看这一个；之后再点是加入 / 移出；移空或凑齐六个都回到「全部」。
  * 与全局搜索的类型筛选同一个手感（searchUi.toggleKind）。
  */
 export function toggleWorkState(selected: readonly WorkState[], state: WorkState): WorkState[] {
@@ -97,13 +97,27 @@ export function toggleWorkState(selected: readonly WorkState[], state: WorkState
   return WORK_FILTER_ORDER.filter(s => next.includes(s))
 }
 
-/** 状态按钮此刻是不是亮着：没有选择（全部）时五个都亮。 */
+/** 状态按钮此刻是不是亮着：没有选择（全部）时六个都亮。 */
 export function isStateOn(selected: readonly WorkState[], state: WorkState): boolean {
   return selected.length === 0 || selected.includes(state)
 }
 
+/** 任务页保存的状态筛选记录的版本：2 = 状态芯片里有「评审」（#325）。 */
+export const SAVED_FILTER_VERSION = 2
+
+/**
+ * 旧版本（没有评审芯片）存下的状态筛选补上「评审」：那份筛选是用户没见过评审时存下的，不代表「不想看评审」，
+ * 不补的话升级后评审任务会在任务页悄悄看不见。已经是新版本、本来就带评审、或是空（= 用默认）的原样返回。
+ * 补完仍按芯片的排列顺序给出。
+ */
+export function migrateSavedStates(states: readonly WorkState[] | undefined, version: number | undefined): WorkState[] | undefined {
+  if (!Array.isArray(states) || states.length === 0) return states as WorkState[] | undefined
+  if ((version ?? 1) >= SAVED_FILTER_VERSION || states.includes('user_review')) return states as WorkState[]
+  return WORK_FILTER_ORDER.filter(s => s === 'user_review' || states.includes(s))
+}
+
 export function emptyStateCounts(): Record<WorkState, number> {
-  return { todo: 0, doing: 0, review: 0, done: 0, shelved: 0 }
+  return { todo: 0, user_review: 0, doing: 0, review: 0, done: 0, shelved: 0, abandoned: 0 }
 }
 
 function count(v: unknown): number {
@@ -142,7 +156,7 @@ export function normalizeWorkSearchResult(raw: unknown): WorkSearchResult {
   }
 }
 
-/** 把命中变成列表行（检索结果是平铺的：没有批次缩进，也没有折叠）。 */
+/** 把命中变成列表行（检索结果是平铺的：没有子任务缩进，也没有折叠）。 */
 export function hitRows(hits: readonly WorkSearchHit[]): TaskRow[] {
   return hits.map(h => ({ item: h.item, depth: 0, childCount: 0, collapsed: false }))
 }

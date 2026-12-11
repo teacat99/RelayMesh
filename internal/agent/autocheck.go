@@ -40,6 +40,8 @@ type autoCheckTiming struct {
 	Retry time.Duration
 	// Timeout 是等 Hub 回答的最长时间。
 	Timeout time.Duration
+	// IdleRecheck 是等主机空闲期间两次复查的间隔（见 idle.go）；0 表示按空闲时长算（默认值下是 5 分钟）。
+	IdleRecheck time.Duration
 }
 
 // autoCheckDefaults 是默认节奏。是变量只为了让测试不必真等；调用方在启动检查协程之前取一份副本
@@ -137,7 +139,8 @@ func RemoveAutoCheckNote(dataDir string) error {
 // knownAutoInstall 判断 s 是不是静默升级记录里认识的取值（空串也认识：表示没有静默升级的记录）。
 func knownAutoInstall(s string) bool {
 	switch s {
-	case "", autoInstallWaitingWindow, autoInstallPaused, autoInstallNoKeys, autoInstallBadSettings,
+	case "", autoInstallWaitingWindow, autoInstallHostBusy, autoInstallWaitingIdle, autoInstallIdleExpired,
+		autoInstallPaused, autoInstallBackoff, autoInstallNoKeys, autoInstallBadSettings,
 		autoInstallDeferred, autoInstallUnsigned, autoInstallStarted, autoInstallFailed:
 		return true
 	}
@@ -160,12 +163,19 @@ type autoChecker struct {
 	logf    func(string, ...any)
 	// upg 是静默升级复用的下载 / 校验 / 交接链路（与 Web 一键升级是同一个，共用「进行中」名额）；nil 表示这个检查器只提示。
 	upg *upgrader
+	// work 观察这台主机现在有什么在运行（空闲升级用，见 idle.go）；nil 表示看不到，开了空闲判断时一律算「无法确认」即不空闲。
+	work func(ctx context.Context) WorkSample
+	// idle 记录连续空闲的起点与顺延的时间，跨 Hub 连接共享（每条连接各有一个检查循环，但「主机是否空闲」只有一个事实）。
+	idle idleTracker
 
 	mu       sync.Mutex
 	waiting  map[string]chan termproto.AutoUpgradeOffer // 在途的检查，按标识
 	granting map[string]chan termproto.AutoUpgradeGrant // 在途的静默升级请求，按标识
 	last     AutoCheckNote                              // 最近一次检查的结论：静默升级的记录在它的基础上补充
-	lastLog  string                                     // 上一次写进日志的结论；只有结论变了才再写，避免每个周期刷一遍
+	lastLog  string                                     // 上一次写进日志的检查结论；只有结论变了才再写，避免每个周期刷一遍
+	// lastInstallLog 是上一次写进日志的静默升级决定。与检查结论分开记：一个周期里先检查、再决定，
+	// 共用一个记号会让两者交替覆盖对方，等空闲这种每几分钟一轮的周期里每轮都会把两条日志各刷一遍。
+	lastInstallLog string
 }
 
 func newAutoChecker(cfg *SelfUpgrade, version string, logf func(string, ...any)) *autoChecker {

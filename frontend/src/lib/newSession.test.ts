@@ -14,6 +14,7 @@ import {
   WORKFLOW_ID_MIN,
   advancedFilledCount,
   appliedLines,
+  releasedLine,
   blankNewSessionDraft,
   buildCreateRequest,
   checkFirstMessage,
@@ -356,6 +357,22 @@ describe('appliedLines / warningLines：建好之后告诉用户「实际生效�
     const withResident = appliedLines({ resident: 321 })
     assert.equal(withResident.length, 1)
     assert.ok(withResident[0].includes('常驻规则') && withResident[0].includes('321 字') && withResident[0].includes('「常驻」'))
+  })
+  it('编号上原来的已归档会话被移走（#322）：说明它去了哪里、数据没丢、怎么找回；没有这回事就不多一行', () => {
+    assert.equal(releasedLine(undefined), '')
+    assert.equal(releasedLine(null), '')
+    const one = releasedLine({ workflow_id: 'pay-refactor', moved_to: 'pay-refactor.arch-20261105-043012', rounds: 1 })
+    assert.ok(one.includes('「pay-refactor」') && one.includes('「pay-refactor.arch-20261105-043012」') && one.includes('取消归档'))
+    assert.ok(!one.includes('轮'), '只有一轮时不写轮数')
+    const many = releasedLine({ workflow_id: 'pay-refactor', moved_to: 'pay-refactor.arch-20261105-043012', rounds: 7 })
+    assert.ok(many.includes('7 轮'))
+    // 与 applied 的各行并列，说明在最后；没有 applied 时也单独成行
+    const rel = { workflow_id: 'a', moved_to: 'a.arch-20261105-043012', rounds: 2 }
+    const lines = appliedLines({ phase: 'plan' }, rel)
+    assert.equal(lines.length, 2)
+    assert.equal(lines[1], releasedLine(rel))
+    assert.deepEqual(appliedLines(undefined, rel), [releasedLine(rel)])
+    assert.deepEqual(appliedLines({ phase: 'plan' }, null), appliedLines({ phase: 'plan' }))
   })
   it('warnings：会话已建好、哪一项没做成、原因与补救办法都写明', () => {
     assert.deepEqual(warningLines(undefined), [])

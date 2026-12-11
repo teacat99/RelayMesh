@@ -32,8 +32,8 @@ import (
 // 边界：
 //   - 只在人点了「运行」时发生（run 需要刚刚解锁）；preview / probe 是只读的，登录即可；
 //   - 点了发送却没有取到证据（unknown）永不重试、永不回退到 CLI（避免把同一个会话叫醒两次）；只有「点发送之前就失败」（not_sent）才允许回退；
-//   - 速率：同一工作流同一动作两次尝试至少隔 60 秒、同一主机同时只做 1 个、同一工作流 24 小时最多 20 次、unknown 之后冷却 5 分钟——
-//     计数来自终端审计，Hub 重启不清零；
+//   - 速率：同一工作流同一动作两次尝试至少隔 60 秒、同一主机同时只做 1 个、同一工作流 24 小时最多 20 次（默认；设置 → ExecMesh →
+//     「运行频率限额」里可调，1~100，#385）、unknown 之后冷却 5 分钟——计数来自终端审计，Hub 重启不清零；
 //   - 审计与聊天里的系统行都不含唤醒词的文字。
 
 // 审计事件名。
@@ -72,8 +72,11 @@ var (
 )
 
 const (
-	guiWakeDailyMax = 20  // 同一工作流 24 小时内最多尝试几次
-	guiAuditScan    = 500 // 核对速率时最多回看多少条审计
+	// guiWakeDailyMax 是同一工作流 24 小时内最多尝试几次的内置默认；真正生效的数字界面上可调，见 Hub.guiWakeDailyLimit（#385）。
+	guiWakeDailyMax = store.DefaultGuiWakeDaily
+	// guiAuditScan 是核对速率时最多回看多少条审计（存储层一次最多给 500 条）。每次尝试写 2 条（开始与结束），所以约够数 250 次尝试；
+	// 回看满了就说明数不清每个工作流的次数——limitError 对此按「无法核对就不动手」处理，而不是悄悄少数。
+	guiAuditScan = 500
 	// guiPlainText 是 plain 文字来源发的那句话（只对续聊开放）。
 	guiPlainText = "继续"
 )
@@ -144,11 +147,14 @@ type GuiWakeFallbackResult struct {
 // Outcome：sent（点了发送且有证据）/ not_sent（点发送之前就失败，什么都没发生）/ unknown（点了发送但没有证据，
 // 或主机没有在期限内应答：可能已经发出，要人去窗口里核对）/ read（只读的探查）。
 type GuiWakeResult struct {
-	Action         string   `json:"action"`
-	Host           string   `json:"host"`
-	Outcome        string   `json:"outcome"`
-	Code           string   `json:"code,omitempty"`
-	Message        string   `json:"message,omitempty"`
+	Action  string `json:"action"`
+	Host    string `json:"host"`
+	Outcome string `json:"outcome"`
+	Code    string `json:"code,omitempty"`
+	Message string `json:"message,omitempty"`
+	// Advice 是没有发出去（not_sent）的结果「你要做什么」：一句话，按错误码查表（termproto.GuiAdvice，网页与命令行共用同一份文字）。
+	// 已发送、结果不确定（那里有更长的专门说法：不要重试）与只读成功的结果没有这一项。
+	Advice         string   `json:"advice,omitempty"`
 	ConversationID string   `json:"conversation_id,omitempty"`
 	State          string   `json:"state,omitempty"`
 	Evidence       []string `json:"evidence,omitempty"`
@@ -156,8 +162,11 @@ type GuiWakeResult struct {
 	Notes []string `json:"notes,omitempty"`
 	Ms    int64    `json:"ms,omitempty"`
 	// Probe 是 Agent 带回的窗口快照（不含标题与聊天内容）：probe 的结果本身，或失败动作用于校准的那一份。
-	Probe    *termproto.GuiProbe    `json:"probe,omitempty"`
-	Fallback *GuiWakeFallbackResult `json:"fallback,omitempty"`
+	Probe *termproto.GuiProbe `json:"probe,omitempty"`
+	// Readiness 只在探查时给了 repo 才有：按这次拿到的窗口快照判断「此刻在这个仓库下新建会话，会不会在点发送之前就被拒绝」（#320 阶段 1）。
+	// 它不点任何东西，也不能保证新会话落在你想要的目录、分支与环境上。
+	Readiness *termproto.NewReadiness `json:"readiness,omitempty"`
+	Fallback  *GuiWakeFallbackResult  `json:"fallback,omitempty"`
 }
 
 // guiActor 是谁触发了动作（审计用）。
@@ -458,6 +467,9 @@ type guiLedger struct {
 	dayStarts   int       // 24 小时内这个工作流开始了几次
 	lastStart   time.Time // 这个工作流同一动作最近一次开始
 	lastUnknown time.Time // 这个工作流最近一次「结果不确定」（含开始了却没有结束记录的：Hub 在动作中途重启过）
+	// truncated 为真：回看的审计条数已经到了 guiAuditScan 的上限，较早的记录被挤出了范围，dayStarts 可能少数了。
+	// 最近的记录一定在范围内，所以 lastStart / lastUnknown 仍然可信，只有「24 小时次数」不可信。
+	truncated bool
 }
 
 func (s *guiWakeService) ledger(ctx context.Context, wf, action string, now time.Time) (guiLedger, error) {
@@ -489,7 +501,7 @@ func (s *guiWakeService) ledger(ctx context.Context, wf, action string, now time
 			a.ended, a.unknown, a.endAt = true, f["outcome"] == termproto.GuiOutcomeUnknown, r.CreatedAt
 		}
 	}
-	var l guiLedger
+	l := guiLedger{truncated: len(rows) >= guiAuditScan}
 	for _, a := range attempts {
 		if !a.started {
 			continue // 只剩结束记录（开始记录已被清理）：不算
@@ -516,6 +528,7 @@ func (s *guiWakeService) limitError(ctx context.Context, wf, action string, now 
 		log.Printf("[terminal] GUI 唤醒读取审计失败: %v", err)
 		return newWakeError(http.StatusInternalServerError, guiCodeInternal, "读取审计记录失败，无法核对速率限制，所以没有动手")
 	}
+	dailyMax := s.h.guiWakeDailyLimit(ctx) // 每次现读：界面上改了，对下一次唤醒立刻生效
 	switch {
 	case !l.lastUnknown.IsZero() && now.Sub(l.lastUnknown) < guiWakeUnknownCooldown:
 		left := guiWakeUnknownCooldown - now.Sub(l.lastUnknown)
@@ -524,9 +537,13 @@ func (s *guiWakeService) limitError(ctx context.Context, wf, action string, now 
 	case !l.lastStart.IsZero() && now.Sub(l.lastStart) < guiWakeMinInterval:
 		return newWakeError(http.StatusTooManyRequests, guiCodeInterval,
 			fmt.Sprintf("同一个工作流的同一个动作两次尝试至少隔 %s，还要等 %s", guiLeft(guiWakeMinInterval), guiLeft(guiWakeMinInterval-now.Sub(l.lastStart))))
-	case l.dayStarts >= guiWakeDailyMax:
+	case l.dayStarts >= dailyMax:
 		return newWakeError(http.StatusTooManyRequests, guiCodeDaily,
-			fmt.Sprintf("这个工作流 24 小时内已经 GUI 唤醒了 %d 次，达到上限", guiWakeDailyMax))
+			fmt.Sprintf("这个工作流 24 小时内已经 GUI 唤醒了 %d 次，达到上限", dailyMax))
+	case l.truncated:
+		// 数不清就不动手（与「读不到审计」同一条原则）：全部工作流合计的审计记录已经满了回看上限，这个工作流较早的次数可能没算进来。
+		return newWakeError(http.StatusTooManyRequests, guiCodeDaily,
+			fmt.Sprintf("最近 24 小时的 GUI 唤醒记录太多（已满 %d 条的回看上限），数不清这个工作流用了几次，所以暂时没有动手；等较早的记录滚出 24 小时后再试", guiAuditScan))
 	}
 	return nil
 }
@@ -696,9 +713,17 @@ func guiTransportCode(err error) (code, msg string) {
 // guiResultOf 把 Agent 的应答翻成对外的结果。
 func guiResultOf(action, host string, res termproto.GuiRes) *GuiWakeResult {
 	return &GuiWakeResult{
-		Action: action, Host: host, Outcome: res.Outcome, Code: res.Code, Message: res.Msg, ConversationID: res.Conv, State: res.State,
+		Action: action, Host: host, Outcome: res.Outcome, Code: res.Code, Message: res.Msg, Advice: guiAdviceFor(res), ConversationID: res.Conv, State: res.State,
 		Evidence: res.Evidence, Notes: guiNotes(res.Evidence), Ms: res.Ms, Probe: res.Probe,
 	}
+}
+
+// guiAdviceFor 给「点发送之前就失败」的结果配上「你要做什么」。结果不确定的说法已经写满在结果里（不要重试、去窗口里核对），不再重复。
+func guiAdviceFor(res termproto.GuiRes) string {
+	if res.Outcome != termproto.GuiOutcomeNotSent || res.Code == "" {
+		return ""
+	}
+	return termproto.GuiAdvice(res.Code)
 }
 
 // guiNotes 把证据短词里值得提醒人的几条翻成句子（证据本身也原样返回）。
@@ -765,7 +790,7 @@ func (s *guiWakeService) runFallback(ctx context.Context, wf string, in *guiWake
 	fb.OK, fb.RunID = true, plan.RunID
 	s.h.audit.record(ctx, auditEvent{
 		Event: EvLauncherRun, Actor: who.Name, IP: who.IP, MachineCode: preset.Host, RunID: plan.RunID, ActorKind: ActorHuman,
-		Detail: fmt.Sprintf("preset=%s posture=%s via=gui_fallback", preset.ID, plan.Posture),
+		Detail: launcherRunDetail(preset.ID, plan.Posture, plan.Engine, plan.KeyHub, "via=gui_fallback"),
 	})
 	return fb
 }
@@ -849,12 +874,22 @@ func guiLineText(in *guiWakeInspect, out *GuiWakeResult) string {
 // 只读，用来校准选择器、核对会话编号。前置条件比 run 少：不要求模型访问与执行模式（它不动模型，也不点任何东西），
 // 但要求总闸、主机在线、Agent 具备能力、本机没有一票否决、主机所有者开启了 GUI 唤醒并允许 probe。
 func (s *guiWakeService) Probe(ctx context.Context, host, conv string, who guiActor) (*GuiWakeResult, error) {
-	host, conv = strings.TrimSpace(host), strings.ToLower(strings.TrimSpace(conv))
+	return s.ProbeFor(ctx, host, conv, "", who)
+}
+
+// ProbeFor 是 Probe 的完整形式：repo 非空时，在窗口快照的基础上再给出「在这个仓库下新建会话」的就绪度（Readiness）。
+// repo 只在 Hub 这一侧用来评估，**不会发给 Agent**（协议规定 probe 请求不带 repo）；就绪度要看整个窗口，所以不能与 conv 同时给。
+func (s *guiWakeService) ProbeFor(ctx context.Context, host, conv, repo string, who guiActor) (*GuiWakeResult, error) {
+	host, conv, repo = strings.TrimSpace(host), strings.ToLower(strings.TrimSpace(conv)), strings.TrimSpace(repo)
 	switch {
 	case !termproto.ValidMachineCode(host):
 		return nil, newWakeError(http.StatusBadRequest, guiCodeBadRequest, "host 要填装着 Cursor 的那台主机的机器码")
 	case conv != "" && !termproto.ValidGuiConv(conv):
 		return nil, newWakeError(http.StatusBadRequest, guiCodeBadRequest, "conv 要填 Cursor 会话编号（小写 UUID）")
+	case repo != "" && termproto.GuiRepoProblem(repo) != "":
+		return nil, newWakeError(http.StatusBadRequest, guiCodeBadRequest, "repo 写法不对："+termproto.GuiRepoProblem(repo))
+	case repo != "" && conv != "":
+		return nil, newWakeError(http.StatusBadRequest, guiCodeBadRequest, "repo 与 conv 不能同时给：就绪度要看整个窗口，不是某一个会话")
 	}
 	if e := s.h.exec.g1(ctx); e != nil {
 		return nil, newWakeError(http.StatusConflict, e.Code, e.Message)
@@ -898,6 +933,10 @@ func (s *guiWakeService) Probe(ctx context.Context, host, conv string, who guiAc
 	dctx := context.WithoutCancel(ctx)
 	res := s.dispatch(dctx, a, termproto.GuiReq{Op: termproto.GuiOpProbe, Conv: conv})
 	out := guiResultOf(termproto.GuiOpProbe, host, res)
+	if repo != "" {
+		r := termproto.EvaluateNewReadiness(res.Probe, res.Code, repo)
+		out.Readiness = &r
+	}
 	result := ResultOK
 	if !res.OK {
 		result = ResultFail

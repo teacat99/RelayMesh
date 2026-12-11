@@ -18,15 +18,27 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+
+	"github.com/teacat99/RelayMesh/v2/internal/recordcrypt"
 )
 
 const (
 	// segMagic 是每个分段文件的开头 4 字节。
 	segMagic = "RMR1"
+	// segMagicSealed 是加密分段（#329 第 2 期）的文件开头。之后依次是 hdrLen u16 BE、密钥头（recordcrypt.HeaderLen 字节），
+	// 再是一串记录：len uvarint | 密文体；密文体解开后就是 RMR1 里的一个事件编码（kind | dt | len | 净荷）。
+	// 一个分段只用一种格式：加密策略变化时当前分段封存、换新分段。
+	segMagicSealed = "RMR2"
+	// sealedPreambleLen 是加密分段的文件头长度：魔数 + hdrLen + 密钥头。
+	sealedPreambleLen = len(segMagicSealed) + 2 + recordcrypt.HeaderLen
 	// MaxEventPayload 是单个事件净荷的上限；更长的输出会被切成多个事件。
 	MaxEventPayload = 32 << 10
-	// minPageBytes 是单页读取的下限：必须容得下最大的一个事件。
-	minPageBytes = MaxEventPayload + 64
+	// maxPlainEvent 是一个事件编码（kind + dt + len + 净荷）的字节上限，也是加密事件解开后明文的上限。
+	maxPlainEvent = MaxEventPayload + 1 + binary.MaxVarintLen64 + binary.MaxVarintLen32
+	// maxSealedBody 是加密分段里单个密文体的字节上限（序号 + 标志位 + 明文 + 认证标签）。
+	maxSealedBody = maxPlainEvent + recordcrypt.MaxOverhead
+	// minPageBytes 是单页读取的下限：必须容得下最大的一个事件（明文事件，或加密的一条记录：len 前缀 + 密文体）。
+	minPageBytes = MaxEventPayload + 128
 	// MaxPageBytes 是单次读取返回的字节上限。
 	MaxPageBytes = 48 << 10
 )
@@ -51,6 +63,8 @@ const (
 	GapDiskLow    = "disk_low"    // 磁盘剩余空间低于保护线
 	GapWriteError = "write_error" // 写文件失败
 	GapPolicyOff  = "policy_off"  // 服务端策略临时关闭了录制
+	// GapEncPolicy：服务端要求加密，但下发的接收方公钥不可用。宁可暂停记录，也不退回写明文。
+	GapEncPolicy = "enc_policy"
 )
 
 // Mark 是 KindMark 事件的 JSON 净荷。

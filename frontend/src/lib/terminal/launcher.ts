@@ -1,15 +1,16 @@
-import type { HeadlessPosture, HostView, LauncherAfterNew, LauncherRun, LauncherSource, TerminalLauncher, TerminalPrefsLimits } from '../../api/terminal'
+import type { HeadlessPosture, HostView, LauncherAfterNew, LauncherEngine, LauncherRun, LauncherSDK, LauncherSource, SdkKeySource, SdkMcp, SdkMode, TerminalLauncher, TerminalPrefsLimits } from '../../api/terminal'
 import { hostTitle, runLimitText } from './format'
 import { canHumanTerminal } from './hosts'
+import { HUB_KEY_RISK } from './sdkBridge'
 
-// 终端启动器（会话页顶栏的「终端」入口）：一份预设 = 在哪台主机、哪个目录、接着哪个对话运行一次（「非交互续聊」，#126）。
+// 终端启动器（会话页头「运行」面板里的「续聊预设」页，#383 之前是顶栏的「终端」按钮）：一份预设 = 在哪台主机、哪个目录、接着哪个对话运行一次（「非交互续聊」，#126）。
 // 这里是不碰界面的那一部分：预设草稿的校验（与服务端 internal/store/terminal_launchers.go 一致）、主机是否可用、目录的写法提醒。
 // 旧版的交互式「开终端」预设已经下线（#245）：自动输入命令、认出运行中的会话、会话守护的那些代码都不在了。
 
 // ---------- 取值范围 ----------
 
 export interface LauncherLimits {
-  /** 预设最多几个。 */
+  /** 预设数量的安全阀（#399）：不是额度——界面平时不显示它，只在真的顶到时给一句话（见 launcherValveText）。 */
   max: number
   /** 以下两项按字符数。 */
   name: number
@@ -28,9 +29,9 @@ export interface LauncherLimits {
   runMaxMinutes: number
 }
 
-/** 旧版 Hub 不返回 limits 时用这一组；与服务端的默认上限一致。 */
+/** 旧版 Hub 不返回 limits 时用这一组；与服务端的默认上限一致（预设数量的安全阀 500，store.MaxTerminalLaunchers）。 */
 export const LAUNCHER_DEFAULT_LIMITS: LauncherLimits = {
-  max: 20, name: 40, dir: 512,
+  max: 500, name: 40, dir: 512,
   runSupported: false, runPrompt: 1500, runModel: 64, runBin: 128, runPromptDefault: '', runNewPromptDefault: '', runMaxMinutes: 0,
 }
 
@@ -92,6 +93,14 @@ export function validHeadlessBin(bin: string): boolean {
 
 const positive = (v: number | undefined, fallback: number) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : fallback)
 
+/**
+ * 预设数量顶到安全阀时的提示（#399）。平时界面不显示任何额度（不写「x / N」、不提「到上限」）；
+ * 只有已有的预设数 ≥ 安全阀时，「新建」按钮置灰并给这一句——它的目的是防自动化失控，不是给人限额。
+ */
+export function launcherValveText(count: number, max: number): string {
+  return `已经有 ${count} 个预设，到了防自动化失控的安全上限（${max} 个）：先删掉不用的再新建`
+}
+
 export function launcherLimits(l?: Partial<TerminalPrefsLimits> | null): LauncherLimits {
   const d = LAUNCHER_DEFAULT_LIMITS
   return {
@@ -140,7 +149,7 @@ export interface RunDraft {
   /** 「续跑成功」的判定时长（#172）：输入框里的整数分钟；留空 = 默认 10 分钟。只在开着自动续跑时有意义；会话页「运行」不用它，所以可以没有。 */
   autoResumeOk?: string
   /**
-   * 对话来源（#191，三选一）：resume = 指定会话（命令带 --resume；填了 conversation 就固定接它，留空 = 工作流里最近汇报的对话）；
+   * 对话来源（#191，三选一）：resume = 指定会话（命令带 --resume；填了 conversation 就固定接它，留空 = 工作流里最近汇报的对话；SDK 引擎留空 = 工作流里 SDK 记着的对话，#396）；
    * new = 新会话（命令不带 --resume，Hub 从输出里学到新对话的编号；需要填工作流编号）；
    * continue = 最近会话（命令用 --continue，接着目录里 Cursor CLI 认的最近对话；需要填工作流编号）。
    * 没有它按 resume 处理（会话页「运行」不用它）。只有 resume 会提交 conversation。
@@ -150,7 +159,180 @@ export interface RunDraft {
   afterNew?: LauncherAfterNew
   /** 预设的来源标记（enable_agent = 由「启用 Agent」创建）：表单不让改，只负责在编辑保存时原样带回去（否则编辑一次标记就丢了）。 */
   origin?: string
+  /** 运行引擎（#384）：不设 = Cursor CLI。只有选了 SDK 才会提交 engine / sdk，CLI 预设的提交内容与以前一个字节都不变。会话页「运行」不用它。 */
+  engine?: LauncherEngine
+  /** SDK 引擎的开关草稿；只有 engine 是 sdk 时生效（切回 CLI 时保留，再切回来不丢）。 */
+  sdk?: SdkDraft
+  /**
+   * 记录资源占用（#407，默认关）：只有 Cursor CLI 引擎有这个开关（SDK 引擎由垫片采样）。不设 = 关；只有勾上才提交 resource_stats，
+   * 所以没勾的预设提交内容与存档都与以前一个字节不差；选了 SDK 引擎时藏起来的这个值不会悄悄生效（toRun 只在 CLI 引擎下提交）。会话页「运行」不用它。
+   */
+  resourceStats?: boolean
 }
+
+// ---------- Cursor SDK 引擎（#384） ----------
+//
+// 预设可以选 Cursor SDK 做引擎：命令由主机上的垫片 relaymesh-sdk-agent 执行，命令行与 CLI 兼容，外加几个 SDK 专属开关。
+// 这里只管草稿 ↔ 提交内容的转换与校验（规则与服务端 internal/store/terminal_launcher_sdk.go 一致）。
+
+/** 垫片的约定安装位置：SDK 预设没填可执行文件时服务端用它（~ 由主机上的 shell 展开）。 */
+export const SDK_DEFAULT_BIN = '~/.local/bin/relaymesh-sdk-agent'
+/** 智能体名最长几个字、模型参数最多几个：与服务端 MaxSDKNameRunes / MaxSDKModelParams 一致。 */
+export const SDK_NAME_MAX = 80
+export const SDK_PARAMS_MAX = 8
+/** 桥内存上限（MB，#400）：与服务端 DefaultSDKRSSLimitMB / MinSDKRSSLimitMB / MaxSDKRSSLimitMB 一致；填 0 = 不限，留空 = 默认。 */
+export const SDK_RSS_DEFAULT_MB = 4096
+export const SDK_RSS_MIN_MB = 256
+export const SDK_RSS_MAX_MB = 1048576
+/** 模型参数 `id=值`：id 与服务端 sdkParamIDRe 一致，值与 sdkParamValueRe 一致（比垫片更严：没有空白与引号）。 */
+const SDK_PARAM_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/
+const SDK_PARAM_VALUE_RE = /^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,63}$/
+
+/** SDK 开关的草稿（输入框里的原样内容）；新建预设的起点就是 blankSdkDraft。 */
+export interface SdkDraft {
+  mode: SdkMode
+  /** MCP 转发范围：新建的起点是 off（见 blankSdkDraft）；存档 / 接口里「没写」仍是 all（旧预设的老行为，见 sdkDraftOf）。 */
+  mcp: SdkMcp
+  /** 加载 Cursor 设置层（含用户级 hook / rules / skills）：默认开。 */
+  settings: boolean
+  subAgents: boolean
+  max: boolean
+  /** 模型参数：一行一个 `id=值`（逗号或空格分隔也认）。 */
+  params: string
+  /** 智能体名；留空 = 按工作流派生。 */
+  name: string
+  /** 桥内存上限（MB，#400）：输入框里的原样内容；留空 = 默认（SDK_RSS_DEFAULT_MB），0 = 不限。 */
+  rssLimit: string
+  /** Cursor API Key 的来源（#384 二期）：host = 主机上的 Key（默认；新建与旧预设都是它），hub = Hub 保管、运行时凭一次性票据取。 */
+  keySource: SdkKeySource
+}
+
+/**
+ * 新建 SDK 预设的起点（表单、会话页的一键建议都从它开始）。
+ *
+ * 「MCP 转发」的起点是「一个都不转」（#392）：设置层默认开着，MCP 本来就由设置层决定，垫片这一层没有东西要转。
+ * 注意它和存档里「没写」的含义不是一回事：服务端与接口里没写 mcp 仍按 all（保持旧预设与脚本的行为不变，
+ * sdkDraftOf 也这样读），所以新建的预设要把 off 明写进存档（toSdk），选「全部转发」才是省略。
+ */
+export const blankSdkDraft = (): SdkDraft => ({ mode: 'agent', mcp: 'off', settings: true, subAgents: false, max: false, params: '', name: '', rssLimit: '', keySource: 'host' })
+
+/** 草稿里选的引擎：没设（会话页「运行」的草稿、旧预设）就是 CLI。 */
+export const draftEngine = (r: Pick<RunDraft, 'engine'>): LauncherEngine => (r.engine === 'sdk' ? 'sdk' : 'cli')
+
+/**
+ * 「<动词><预设叫法>」：SDK 预设叫「SDK 预设」，续聊预设叫「续聊预设」。
+ * 「SDK」以英文字母开头，前面留一个空格（和按钮上的「新建 SDK 预设」一致）；「续聊预设」全是汉字，不留（#384）。
+ */
+export const presetPhrase = (verb: string, engine?: LauncherEngine): string => verb + (engine === 'sdk' ? ' SDK 预设' : '续聊预设')
+
+/**
+ * 「MCP 转发」选项下面的说明，随「设置层」开关变（#384 一期真桥实测 + Q331 a）：设置层开着时，SDK 自己会读项目与用户的 mcp.json，
+ * 垫片再转发一份同一个服务器就会被启动两次，所以垫片这时一个都不转，这个选项不起作用（表单里置灰，说明只讲「由设置层决定」）；
+ * 设置层关着时，垫片转发的就是 MCP 的全部来源，三个选项照旧生效。
+ */
+export function sdkMcpHint(mcp: SdkMcp | undefined, settingsOn: boolean): string {
+  if (settingsOn) {
+    return '由设置层决定：设置层开着时，SDK 自己读主机上项目与用户的 mcp.json，垫片不再转发（同一个服务器只会启动一次），所以这个选项不起作用；想按这里的范围限制 MCP，请先关掉下面的「加载 Cursor 设置层」。'
+  }
+  const m = mcp ?? 'all'
+  if (m === 'workflow') return '只转 RelayMesh 自己那一项，别的 MCP 服务器不给这次运行。'
+  if (m === 'off') return '这次运行没有任何 MCP：RelayMesh 也不通，智能体没法向 RelayMesh 汇报；需要汇报就选「只转 RelayMesh」。'
+  return '主机上 mcp.json 里的 MCP 服务器都转给 SDK。'
+}
+
+/**
+ * 「Key 来源」选项下面的说明（#384 二期）：host = 垫片读主机上的 Key（默认，Hub 不经手）；hub = Hub 保管、运行时凭一次性票据取。
+ * 选 hub 时把取舍（同机其他用户在票据存活的窗口里能看到命令行）一并写出，与「环境与设置」里同一句话（HUB_KEY_RISK），不另写一份。
+ */
+export function sdkKeySourceHint(src: SdkKeySource | undefined): string {
+  if (src === 'hub') {
+    return (
+      '运行时 Hub 给主机一张一次性票据，垫片凭票据现取 Key、只放内存（命令里没有 Key 本身）。要先在「Cursor SDK → 环境与设置」里保存 Hub 保管的 Key，并有可用的 Hub 对外地址；' +
+      `条件不满足时「运行」会被拒绝并说明原因，不会悄悄改用别的 Key。${HUB_KEY_RISK}`
+    )
+  }
+  return '垫片读主机上的 Key 文件（~/.config/relaymesh-sdk-agent/api-key）或环境变量 CURSOR_API_KEY；Hub 完全不知道它，也不会送它。这是默认来源，旧预设都是它。'
+}
+
+/** 模型参数输入 → 参数列表：换行、逗号、空白都当分隔，空项丢掉。 */
+export function parseSdkParams(text: string | undefined): string[] {
+  return (text ?? '').split(/[\s,]+/).filter(Boolean)
+}
+
+/**
+ * 预设里存的 SDK 开关 → 草稿（没写的字段取默认）。
+ * 「MCP 转发」例外：没写 = all（旧预设与接口的老语义，行为不变），不是新建时的起点 off（见 blankSdkDraft）。
+ */
+export function sdkDraftOf(s: LauncherSDK | undefined): SdkDraft {
+  return {
+    mode: s?.mode === 'plan' ? 'plan' : 'agent',
+    mcp: s?.mcp === 'workflow' || s?.mcp === 'off' ? s.mcp : 'all',
+    settings: s?.settings !== false,
+    subAgents: s?.sub_agents === true,
+    max: s?.max === true,
+    params: (s?.model_params ?? []).join('\n'),
+    name: s?.name ?? '',
+    rssLimit: typeof s?.rss_limit_mb === 'number' ? String(s.rss_limit_mb) : '',
+    // 只有明写 hub 才是 hub（与服务端 EffectiveKeySource 一致）：没写、写 host、认不出的值都是主机上的 Key
+    keySource: s?.key_source === 'hub' ? 'hub' : 'host',
+  }
+}
+
+/**
+ * 桥内存上限输入 → 整数 MB：留空 = null（用默认）；不是非负整数（含小数、负数、带单位的写法）= NaN，交给校验报错。
+ * 0 是合法值（不限），所以不能用「有值就是真」来判断。
+ */
+export function parseSdkRssLimit(text: string | undefined): number | null {
+  const t = (text ?? '').trim()
+  if (t === '') return null
+  return /^\d{1,9}$/.test(t) ? Number(t) : Number.NaN
+}
+
+/**
+ * SDK 草稿 → 提交内容：只带改过的字段（与服务端存盘时抹掉默认值的规整一致）；全是默认值返回 undefined。
+ * 「MCP 转发」例外：服务端的默认（没写）是 all，而新建的起点是 off，所以 off 与 workflow 都要明写、只有 all 省略（#392）。
+ */
+export function toSdk(d: SdkDraft | undefined): LauncherSDK | undefined {
+  if (!d) return undefined
+  const out: LauncherSDK = {}
+  if (d.mode === 'plan') out.mode = 'plan'
+  if (d.mcp === 'workflow' || d.mcp === 'off') out.mcp = d.mcp
+  if (d.settings === false) out.settings = false
+  if (d.subAgents) out.sub_agents = true
+  if (d.max) out.max = true
+  const params = parseSdkParams(d.params)
+  if (params.length) out.model_params = params
+  const name = d.name.trim()
+  if (name) out.name = name
+  // 桥内存上限：与默认相同的不带（服务端存盘时同样抹掉，默认值以后调整时没改过的预设跟着走）；0 = 不限要明写。
+  const rss = parseSdkRssLimit(d.rssLimit)
+  if (rss !== null && Number.isFinite(rss) && rss !== SDK_RSS_DEFAULT_MB) out.rss_limit_mb = rss
+  // Key 来源：只有选了 hub 才带（host 是默认，服务端存盘时也抹掉）——所以没动过它的预设，提交内容与存档与以前一个字节都不变
+  if (d.keySource === 'hub') out.key_source = 'hub'
+  return Object.keys(out).length ? out : undefined
+}
+
+/**
+ * 换引擎（#384）：SDK 会话与 CLI 会话互不通用——换了之后原来固定的对话编号接不上，所以把它清空（返回 cleared 让表单说明一句）。
+ * SDK 开关的草稿第一次选 SDK 时才建；切回 CLI 时保留，再切回来不丢。引擎没变什么都不做。
+ */
+export function setDraftEngine(r: RunDraft, to: LauncherEngine): { cleared: boolean } {
+  if (draftEngine(r) === to) return { cleared: false }
+  r.engine = to
+  if (to === 'sdk' && !r.sdk) r.sdk = blankSdkDraft()
+  const had = r.conversation.trim() !== ''
+  if (had) r.conversation = ''
+  return { cleared: had }
+}
+
+/** 这条预设用 Cursor SDK 引擎。 */
+export const isSdkPreset = (l: Pick<TerminalLauncher, 'run'>) => l.run?.engine === 'sdk'
+
+/** 这条预设是不是 CLI 引擎且勾了「记录资源占用」（#407）。 */
+export const isStatsPreset = (l: Pick<TerminalLauncher, 'run'>) => l.run?.engine !== 'sdk' && l.run?.resource_stats === true
+
+/** 这条预设有没有资源曲线可看：SDK 预设一直有（垫片采样），CLI 预设要勾了「记录资源占用」（#407）。 */
+export const presetHasCurve = (l: Pick<TerminalLauncher, 'run'>) => isSdkPreset(l) || isStatsPreset(l)
 
 export interface LauncherDraft {
   id: string
@@ -214,8 +396,17 @@ export function newLauncherId(): string {
 /** 「Cursor CLI 续聊」模板：非交互续聊的空白起点（#126）。 */
 export const CURSOR_CLI_RESUME_NAME = 'Cursor CLI 续聊'
 
-export function headlessDraft(host = ''): LauncherDraft {
-  return { id: newLauncherId(), name: CURSOR_CLI_RESUME_NAME, host, dir: '', run: blankRunDraft() }
+/** 新建 SDK 预设时的默认名字（#384）。 */
+export const CURSOR_SDK_RESUME_NAME = 'Cursor SDK 续聊'
+
+/** 新建一条非交互续聊预设的空草稿；engine = sdk 时预选 Cursor SDK 引擎、开关取默认（不给就是 CLI，草稿与以前一个键都不差）。 */
+export function headlessDraft(host = '', engine: LauncherEngine = 'cli'): LauncherDraft {
+  const run = blankRunDraft()
+  if (engine === 'sdk') {
+    run.engine = 'sdk'
+    run.sdk = blankSdkDraft()
+  }
+  return { id: newLauncherId(), name: engine === 'sdk' ? CURSOR_SDK_RESUME_NAME : CURSOR_CLI_RESUME_NAME, host, dir: '', run }
 }
 
 /** 预设实际的对话来源（#191）：设了 source 就用它；存量预设（没有 source）按旧字段推导——勾了「新开对话」是 new，其余是 resume。与服务端 EffectiveSource 一致。 */
@@ -244,6 +435,9 @@ export function runDraftOf(r: LauncherRun | undefined): RunDraft {
     source: effectiveSource(r),
     afterNew: effectiveAfterNew(r) || 'remember',
     origin: r?.origin ?? '',
+    // CLI 预设的草稿与以前一个键都不差；只有 SDK 预设才带引擎与开关（#384），只有勾了「记录资源占用」的 CLI 预设才带 resourceStats（#407）。
+    ...(r?.engine === 'sdk' ? { engine: 'sdk' as const, sdk: sdkDraftOf(r.sdk) } : {}),
+    ...(r?.engine !== 'sdk' && r?.resource_stats === true ? { resourceStats: true } : {}),
   }
 }
 
@@ -305,6 +499,15 @@ export function toRun(r: RunDraft): LauncherRun {
   // 来源标记不是表单的选项：原样带回去，免得编辑一次「启用 Agent」创建的预设就把标记丢了
   const origin = (r.origin ?? '').trim()
   if (origin) out.origin = origin
+  // 引擎（#384）：只有选了 SDK 才提交 engine / sdk——CLI 预设的提交内容与以前一个字节都不变；藏起来的 SDK 开关不会悄悄生效。
+  if (draftEngine(r) === 'sdk') {
+    out.engine = 'sdk'
+    const sdk = toSdk(r.sdk)
+    if (sdk) out.sdk = sdk
+  } else if (r.resourceStats === true) {
+    // 记录资源占用（#407）：CLI 引擎专属；没勾不带，所以没勾的预设提交内容与以前一个字节不变。
+    out.resource_stats = true
+  }
   return out
 }
 
@@ -315,7 +518,7 @@ export function toLauncher(d: LauncherDraft): TerminalLauncher {
 
 // ---------- 校验 ----------
 
-export type DraftField = 'name' | 'host' | 'dir' | 'bin' | 'model' | 'workflow' | 'conversation' | 'prompt' | 'maxRun' | 'autoResumeOk'
+export type DraftField = 'name' | 'host' | 'dir' | 'bin' | 'model' | 'workflow' | 'conversation' | 'prompt' | 'maxRun' | 'autoResumeOk' | 'sdkName' | 'sdkParams' | 'sdkRss'
 export type DraftErrors = Partial<Record<DraftField, string>>
 
 // eslint-disable-next-line no-control-regex
@@ -376,6 +579,43 @@ function validateRun(r: RunDraft, limits: LauncherLimits, err: DraftErrors) {
     if (ok !== null && (Number.isNaN(ok) || ok < 1 || ok > AUTO_RESUME_OK_MAX_MINUTES)) {
       err.autoResumeOk = `判定时长请填 1 到 ${AUTO_RESUME_OK_MAX_MINUTES} 之间的整数分钟（留空 = ${AUTO_RESUME_OK_DEFAULT_MINUTES} 分钟）`
     }
+  }
+  if (draftEngine(r) === 'sdk') validateSdk(r.sdk ?? blankSdkDraft(), err)
+}
+
+/** SDK 开关的检查（#384，规则与服务端 HeadlessSDK.Validate 一致）：枚举与布尔不会写错，要查的是智能体名与模型参数。 */
+function validateSdk(d: SdkDraft, err: DraftErrors) {
+  const name = d.name.trim()
+  if (name) {
+    const n = charCount(name)
+    if (n > SDK_NAME_MAX) err.sdkName = `智能体名最长 ${SDK_NAME_MAX} 个字，现在是 ${n} 个字`
+    else if (hasControlChar(name)) err.sdkName = '智能体名里不能有控制字符'
+  }
+  // 桥内存上限（#400）：留空 = 默认；填 0 = 不限；否则是 [SDK_RSS_MIN_MB, SDK_RSS_MAX_MB] 之间的整数 MB。
+  const rss = parseSdkRssLimit(d.rssLimit)
+  if (rss !== null && (Number.isNaN(rss) || (rss !== 0 && (rss < SDK_RSS_MIN_MB || rss > SDK_RSS_MAX_MB)))) {
+    err.sdkRss = `桥内存上限请填整数 MB：0 = 不限，否则在 ${SDK_RSS_MIN_MB} 到 ${SDK_RSS_MAX_MB} 之间（留空 = ${SDK_RSS_DEFAULT_MB}）`
+  }
+  const params = parseSdkParams(d.params)
+  if (params.length > SDK_PARAMS_MAX) {
+    err.sdkParams = `模型参数最多 ${SDK_PARAMS_MAX} 个，现在是 ${params.length} 个`
+    return
+  }
+  const seen = new Set<string>()
+  for (const p of params) {
+    const eq = p.indexOf('=')
+    const id = eq < 0 ? '' : p.slice(0, eq)
+    const value = eq < 0 ? '' : p.slice(eq + 1)
+    if (eq < 0 || !SDK_PARAM_ID_RE.test(id) || !SDK_PARAM_VALUE_RE.test(value)) {
+      err.sdkParams = `模型参数「${p}」不合法：写成 id=值（id 只能含字母、数字和 . _ : -，值还可以含 / +，都以字母或数字开头、最长 64 个字）`
+      return
+    }
+    const key = id.toLowerCase()
+    if (seen.has(key)) {
+      err.sdkParams = `模型参数「${id}」写了不止一次`
+      return
+    }
+    seen.add(key)
   }
 }
 

@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia'
 import { DEFAULT_PHASE_TEMPLATE, DEFAULT_SERVER_INSTRUCTIONS } from '@/lib/defaultPrompts.generated'
+import { FACTORY_PLAN_FIRST_TEXT } from '@/lib/factoryPresets'
 import { normalizePhaseTemplate } from '@/lib/phases'
 import { dropRetiredSettings, hasRetiredSettings } from '@/lib/retiredSettings'
 import type { PromptTemplateOverrides } from '@/lib/residentPrompt'
@@ -109,9 +110,14 @@ export interface AppSettings {
   defaultWaitCountdownMinutes: number
   /** 秒级默认挂起倒计时（秒回 0 / 30 / 60）；-1 表示没设过，沿用分钟值。 */
   defaultWaitCountdownSeconds?: number
-  /** 异步对话：每条新消息给回复窗口加多少分钟（默认 5）/ 智能体单次计时器最长等多少分钟（默认 10）。 */
-  asyncWindowAddMinutes?: number
-  asyncWaitSliceMinutes?: number
+  /** 升级前置门（#341）：热更期间请求最多被「按住」等待多少秒（0～120，0 = 不等待）；缺失 / -1 表示没设过，按默认 30 秒。 */
+  upgradeHoldSeconds?: number
+  /**
+   * 异步对话下汇报默认不阻塞（#369 / E1）：缺失 = 没设过 = 开；只有明确存了 false 才是关（判定见 lib/asyncDefault.ts）。
+   * 刻意不放进 DEFAULT_SETTINGS：预置会让每次保存都把 true 写回去，盖掉别的设备关掉的开关；
+   * 服务端对没带这个键的保存沿用库里的值。「全部恢复默认」在 resetToDefault 里显式写 true。
+   */
+  asyncDefaultNonBlocking?: boolean
   speechLang: string
   asrProvider: 'mimo' | 'webspeech'
   asrApiUrl: string
@@ -125,7 +131,7 @@ export interface AppSettings {
   imageRateLimitKB: number
   /** 快捷标签预设的版本留存：出厂文案的基线、历史与旧版 / 新版留存区（见 lib/presetVersions.ts）。 */
   presetVersions?: PresetVersions
-  /** 会话提示词模板的全局覆盖（#232）：没覆盖的用出厂文字；只影响以后套用的会话（见 lib/residentPrompt.ts）。 */
+  /** 常驻规则模板的全局覆盖（#232；设置 › 会话规范 › 常驻规则）：没覆盖的用出厂文字；只影响以后套用的会话（见 lib/residentPrompt.ts）。 */
   promptTemplates?: PromptTemplateOverrides
   /** 唤醒词的全局覆盖（#232 D3）：续聊 / 新开对话 / 网页启动提示词；没覆盖的用内置默认（见 lib/wakePrompts.ts）。 */
   wakeTemplates?: WakeTemplateOverrides
@@ -142,7 +148,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   quickPresets: [
     { id: 'qp-1', title: '按计划推进', content: '按计划推进', allowAppend: false, appendTitle: '按计划推进', isAppendActive: false, isMutex: false, mutexTargets: [] },
     { id: 'qp-2', title: '同意方案，请继续', content: '同意方案，请继续', allowAppend: false, appendTitle: '同意方案', isAppendActive: false, isMutex: false, mutexTargets: [] },
-    { id: 'qp-3', title: '实施规范', content: '应先阐述对当前问题的理解，不修改代码，汇报后等待二次确认。', allowAppend: true, appendTitle: '实施规范', isAppendActive: false, isMutex: true, mutexTargets: ['qp-5'] },
+    { id: 'qp-3', title: '实施规范', content: FACTORY_PLAN_FIRST_TEXT, allowAppend: true, appendTitle: '实施规范', isAppendActive: false, isMutex: true, mutexTargets: ['qp-5'] },
     { id: 'qp-4', title: '已核对无误', content: '已核对无误', allowAppend: false, appendTitle: '核对确认', isAppendActive: false, isMutex: false, mutexTargets: [] },
     { id: 'qp-5', title: '需要调整方案', content: '需要调整方案，请暂停后续改动，先提供备选设计。', allowAppend: true, appendTitle: '方案调整', isAppendActive: false, isMutex: true, mutexTargets: ['qp-3'] }
   ],
@@ -150,7 +156,7 @@ const DEFAULT_SETTINGS: AppSettings = {
     online: [
       { id: 'qp-on-1', title: '按计划推进', content: '按计划推进', allowAppend: false, appendTitle: '按计划推进', isAppendActive: false, isMutex: false, mutexTargets: [] },
       { id: 'qp-on-2', title: '同意方案，请继续', content: '同意方案，请继续', allowAppend: false, appendTitle: '同意方案', isAppendActive: false, isMutex: false, mutexTargets: [] },
-      { id: 'qp-on-3', title: '实施规范', content: '应先阐述对当前问题的理解，不修改代码，汇报后等待二次确认。', allowAppend: true, appendTitle: '实施规范', isAppendActive: false, isMutex: true, mutexTargets: ['qp-on-5'] },
+      { id: 'qp-on-3', title: '实施规范', content: FACTORY_PLAN_FIRST_TEXT, allowAppend: true, appendTitle: '实施规范', isAppendActive: false, isMutex: true, mutexTargets: ['qp-on-5'] },
       { id: 'qp-on-4', title: '已核对无误', content: '已核对无误', allowAppend: false, appendTitle: '核对确认', isAppendActive: false, isMutex: false, mutexTargets: [] },
       { id: 'qp-on-5', title: '需要调整方案', content: '需要调整方案，请暂停后续改动，先提供备选设计。', allowAppend: true, appendTitle: '方案调整', isAppendActive: false, isMutex: true, mutexTargets: ['qp-on-3'] }
     ]
@@ -172,6 +178,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   promptWaitMinutes: 2, // 新会话默认提示词等待 2 分钟 (2m)
   maxNoFeedbackChecks: 24, // 默认最大空回执检查 24 次
   defaultWaitCountdownMinutes: 2, // 默认等待倒计时 2 分钟 (0m, 1m, 2m)
+  // 升级前置门的等待时长：-1 = 没设过（按默认 30 秒）。写进默认值是为了「全部恢复默认」能把它一并复位（服务端对没带这个键的保存会沿用旧值）。
+  upgradeHoldSeconds: -1,
   speechLang: 'zh-CN',
   asrProvider: 'mimo',
   asrApiUrl: 'https://api.xiaomimimo.com/v1/chat/completions',
@@ -606,7 +614,8 @@ export const useSettingsStore = defineStore('settings', () => {
     for (const scope of Object.keys(shipped) as PresetScope[]) {
       versions = archiveReplaced(versions, scope, current[scope], shipped[scope], now)
     }
-    settings.value = { ...DEFAULT_SETTINGS, presetVersions: versions }
+    // asyncDefaultNonBlocking 不在 DEFAULT_SETTINGS 里（见类型处的说明），恢复默认时要显式写一次，否则服务端会沿用旧值
+    settings.value = { ...DEFAULT_SETTINGS, asyncDefaultNonBlocking: true, presetVersions: versions }
     save(true)
   }
 

@@ -30,7 +30,7 @@ func DefaultShell(rows, cols uint16) (ptyhost.Spec, error) {
 	}
 	shell := pickShell(pwShell, os.Getenv("SHELL"))
 	if shell == "" {
-		return ptyhost.Spec{}, fmt.Errorf("找不到可用的 shell（已检查账户 shell、$SHELL、/bin/bash、/bin/sh）")
+		return ptyhost.Spec{}, fmt.Errorf("找不到可用的 shell（已检查账户 shell、$SHELL、/bin/bash、/bin/sh%s）", platformShellHint())
 	}
 	dir := home
 	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
@@ -75,6 +75,7 @@ func pickShell(preferred ...string) string {
 	if runtime.GOOS == "darwin" {
 		candidates = append(candidates, "/bin/zsh")
 	}
+	candidates = append(candidates, platformShellFirst()...)
 	candidates = append(candidates, "/bin/bash", "/usr/bin/bash", "/bin/sh", "/usr/bin/sh")
 	for _, c := range candidates {
 		if usableShell(c) {
@@ -126,7 +127,7 @@ func buildEnv(base []string, shell, home, user string) []string {
 	setDefault("HOME", home)
 	setDefault("USER", user)
 	setDefault("LOGNAME", user)
-	setDefault("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+	setDefault("PATH", platformDefaultPATH())
 	// 浏览器发来的永远是 UTF-8：会话必须运行在确实可用的 UTF-8 locale 下，否则 readline 会把中文字节当 Meta 键。
 	ensureUTF8(env)
 	keys := make([]string, 0, len(env))

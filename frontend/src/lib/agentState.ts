@@ -77,7 +77,7 @@ export interface AgentSession {
   stalled_soft: boolean
   approval_suspected: boolean
   approval_overdue: boolean
-  /** quiet_soft | quiet | tool_running | tool_overrun | approval_overdue | tokens_flat | terminal_frozen */
+  /** quiet_soft | quiet | tool_running | tool_overrun | tool_long | approval_overdue | tokens_flat | terminal_frozen（tool_long = 非交互运行里的长工具，不算卡住，#409） */
   reason?: string
   // 托管终端的屏幕信号（M3.2）；没有可用的屏幕扫描结果时这些字段都不出现。
   /** ok = 屏幕版本已验证、信号被采信；unrecognized = 版本未验证或画面认不出，只展示不判断 */
@@ -185,18 +185,34 @@ function clip(s: string, n: number): string {
   return chars.length > n ? `${chars.slice(0, n - 1).join('')}…` : s
 }
 
-/** 工作中的子状态：thinking → 思考；responding → 回应；tool:bash → 工具 bash。 */
+/** 「等后台命令」子状态的取值（Hub 的 agentstate.SubWaitShell）：AwaitShell 等待期间 hook 只看到一串规律的 Read，Hub 把它折叠成这个。 */
+export const SUB_WAIT_SHELL = 'wait_shell'
+
+/** 工作中的子状态：thinking → 思考；responding → 回应；tool:bash → 工具 bash；wait_shell → 等待后台命令。 */
 export function subText(sub: string | undefined): string {
   const s = (sub ?? '').trim()
   if (s === '') return ''
   if (s === 'thinking') return '思考'
   if (s === 'responding') return '回应'
+  if (s === SUB_WAIT_SHELL) return '等待后台命令'
   if (s.startsWith('tool:')) {
     const name = s.slice('tool:'.length).trim()
     return name ? `工具 ${clip(name, TOOL_NAME_MAX)}` : '工具'
   }
   return clip(s, TOOL_NAME_MAX)
 }
+
+/** 悬停说明：为什么会有「等待后台命令」，以及它是推断出来的。 */
+export const WAIT_SHELL_NOTE =
+  'Agent 在等一个后台命令：编辑器等待期间一阵一阵地读命令的输出（阵内每 0.7～2.5 秒一次，阵与阵之间会安静几秒），hook 看到的就是这串规律的读文件，Hub 把它合并成一个状态（推断得出，不是 hook 直接报的）。'
+
+/** 这个会话现在是不是处在「等后台命令」里（要不要定时重取：轮询停了之后没有事件会来更正它）。 */
+export function isWaitingShell(s: { state?: string; sub?: string } | null | undefined): boolean {
+  return !!s && s.state === 'working' && (s.sub ?? '').trim() === SUB_WAIT_SHELL
+}
+
+/** 「等后台命令」期间重取这个工作流的间隔：Hub 取数时才把停了轮询的会话退回「思考」，不重取界面就会一直挂着。 */
+export const WAIT_SHELL_RECHECK_MS = 3000
 
 // 芯片上「子活动」文字（subText 的结果）的宽度完全跟着文字走：#197 曾给它固定 10em 的盒子（让后面的芯片不被推着走），
 // 用户（#833 / #858，确认项 Q74 选 b）宁可后面的芯片随文字挪动，也不要芯片里的空白，所以不再预留宽度，也就没有宽度常量了；
@@ -254,14 +270,20 @@ export function sourceNote(source: string | undefined): string {
 /** 非交互运行结束后空闲态的补充说明（#125 ①）：对话没有结束，还能接着聊。 */
 export const RUN_ENDED_TEXT = '本次运行结束（可续聊）'
 
+/** 「工具 Shell 已运行 2 小时 23 分」：长工具的说明（硬卡住与非交互运行里的长工具共用）。 */
+function toolRunText(s: AgentSession, nowMs: number): string {
+  const start = validTime(s.tool_started_at) ?? validTime(s.since)
+  const tool = (s.last_tool ?? '').trim() || subText(s.sub).replace(/^工具\s*/, '')
+  const ran = start === null ? '' : `已运行 ${spanText(nowMs - start)}`
+  return [tool ? `工具 ${clip(tool, TOOL_NAME_MAX)}` : '工具', ran].filter(Boolean).join(' ')
+}
+
+/** 非交互运行里一个工具跑得很久（服务端 reason=tool_long，#409）：输出一直在读，不算卡住；悬停里给出这一句，免得误以为没人管。 */
+export const LONG_RUN_TOOL_NOTE = '这是非交互运行：工具跑得久不算卡住（RelayMesh 一直在读它的输出，运行本身有超时）；想停掉它，可以在会话页点「停止」。'
+
 function stalledDetail(s: AgentSession, nowMs: number): string {
   if (s.reason === 'terminal_frozen') return '终端画面已冻结，没有任何输出'
-  if (s.reason === 'tool_overrun') {
-    const start = validTime(s.tool_started_at) ?? validTime(s.since)
-    const tool = (s.last_tool ?? '').trim() || subText(s.sub).replace(/^工具\s*/, '')
-    const ran = start === null ? '' : `已运行 ${spanText(nowMs - start)}`
-    return [tool ? `工具 ${clip(tool, TOOL_NAME_MAX)}` : '工具', ran].filter(Boolean).join(' ')
-  }
+  if (s.reason === 'tool_overrun') return toolRunText(s, nowMs)
   const last = validTime(s.last_event_at)
   const quiet = last === null ? s.quiet_seconds * 1000 : Math.max(nowMs - last, s.quiet_seconds * 1000)
   return `已 ${spanText(quiet)} 没有任何动静`
@@ -293,7 +315,8 @@ export function stateView(s: AgentSession | null | undefined, nowMs: number = Da
 
   switch (s.state) {
     case 'working': {
-      const detail = subText(s.sub)
+      const longTool = s.reason === 'tool_long'
+      const detail = longTool ? toolRunText(s, nowMs) : subText(s.sub)
       let flag: AgentFlag = ''
       let flagText = ''
       if (s.stalled_soft) {
@@ -313,6 +336,8 @@ export function stateView(s: AgentSession | null | undefined, nowMs: number = Da
         flagText,
         title: lines(`工作中${detail ? `（${detail}）` : ''}`, [
           lasted,
+          longTool ? LONG_RUN_TOOL_NOTE : '',
+          s.sub === SUB_WAIT_SHELL ? WAIT_SHELL_NOTE : '',
           flagText ? `提示：${flagText}` : '',
           fromRun ? '状态来自运行输出（stream-json）' : '',
         ]),

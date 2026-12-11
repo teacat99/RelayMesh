@@ -27,16 +27,22 @@ func (s *Store) SetWorkflowPhase(ctx context.Context, workflowID, phaseID string
 	phaseID = model.CanonicalPhaseID(phaseID)
 	return s.WithTx(ctx, func(tx *gorm.DB) error {
 		var existing model.WorkflowPhaseState
+		now := time.Now()
 		err := tx.Where("workflow_id = ?", workflowID).First(&existing).Error
 		if err == gorm.ErrRecordNotFound {
 			state := model.WorkflowPhaseState{
 				WorkflowID:            workflowID,
 				CurrentPhaseID:        phaseID,
 				HumanPreferredPhaseID: model.DefaultPhaseID,
-				UpdatedAt:             time.Now(),
+				UpdatedAt:             now,
 			}
 			if isHumanClick {
 				state.HumanPreferredPhaseID = phaseID
+			}
+			// 还没有记录时，工作流的阶段就是默认阶段；第一次就设成别的阶段，也算一次切换。
+			if phaseID != model.DefaultPhaseID {
+				state.PrevPhaseID = model.DefaultPhaseID
+				state.PhaseChangedAt = &now
 			}
 			return tx.Create(&state).Error
 		}
@@ -45,10 +51,15 @@ func (s *Store) SetWorkflowPhase(ctx context.Context, workflowID, phaseID string
 		}
 		updates := map[string]any{
 			"current_phase_id": phaseID,
-			"updated_at":       time.Now(),
+			"updated_at":       now,
 		}
 		if isHumanClick {
 			updates["human_preferred_phase_id"] = phaseID
+		}
+		// 阶段真的换了才记「切换时间」与「切换之前的阶段」：重复设成同一个阶段（异步汇报每次都带 phase）不算切换。
+		if prev := model.CanonicalPhaseID(existing.CurrentPhaseID); prev != phaseID {
+			updates["prev_phase_id"] = prev
+			updates["phase_changed_at"] = now
 		}
 		return tx.Model(&existing).Updates(updates).Error
 	})

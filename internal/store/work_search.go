@@ -67,7 +67,7 @@ type WorkSearchHit struct {
 	SeqMatch   bool `json:"seq_match,omitempty"`
 }
 
-// WorkSearchFacets 是检索结果的分面数量。States 的口径与任务页现有的状态按钮一致：受类型筛选影响、不受状态筛选影响，五个状态都有（没有就是 0）。
+// WorkSearchFacets 是检索结果的分面数量。States 的口径与任务页现有的状态按钮一致：受类型筛选影响、不受状态筛选影响，六个状态（含评审）都有（没有就是 0）。
 type WorkSearchFacets struct {
 	States map[string]int `json:"states"`
 }

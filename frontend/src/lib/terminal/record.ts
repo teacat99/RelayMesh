@@ -429,10 +429,27 @@ const GAP_REASONS: Record<string, string> = {
   disk_low: '磁盘剩余空间不足',
   write_error: '写入记录文件失败',
   policy_off: '记录被策略暂时关闭',
+  enc_policy: '服务端要求加密、但下发的加密公钥不可用（为免写出明文，记录已暂停）',
 }
 
 export function gapReasonLabel(reason: string): string {
   return GAP_REASONS[reason] ?? (reason || '原因不明')
+}
+
+/**
+ * 加密的终端记录 Hub 解不开时给人看的说明（REST 409 record_unreadable）：服务端的原因 + 该怎么办。
+ * 注意不要建议「下载原始文件」：下载同样要经 Hub 解密，解不开就是解不开。
+ */
+export function unreadableRecordText(message: string, reason: unknown): string {
+  const base = message.endsWith('。') ? message : `${message}。`
+  switch (reason) {
+    case 'no_key':
+      return `${base}请给这台 Hub 配上当初加密时用的记录密钥（环境变量 RELAYMESH_RECORD_KEY，或放回数据目录下的 keys/records.key），重启服务后就能看。`
+    case 'key_mismatch':
+      return `${base}请换回加密这些记录时用的密钥；设置里「记录与保留」可以看到当前密钥的指纹，核对是不是同一把。不要用新密钥覆盖旧密钥。`
+    default:
+      return `${base}请不要覆盖或清理主机上的记录目录，先联系主机所有者保留原文件再排查。`
+  }
 }
 
 export type RecStateTone = 'ok' | 'warn' | 'muted'

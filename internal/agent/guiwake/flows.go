@@ -29,7 +29,7 @@ func (o *op) probe(ctx context.Context) termproto.GuiRes {
 			o.state = judgeState(o.cfg.Selectors, rows[0].State, sub)
 		}
 	}
-	return o.result(termproto.GuiRes{Outcome: termproto.GuiOutcomeRead, Probe: probeOf(s, o.cfg.Selectors, o.pages, o.browser, o.req.Conv)})
+	return o.result(termproto.GuiRes{Outcome: termproto.GuiOutcomeRead, Probe: o.probeSummary(s, o.req.Conv)})
 }
 
 // ---- resume：在旧会话里输入文字并发送 ----
@@ -381,38 +381,11 @@ func (o *op) newSteps(ctx context.Context, prevOut *string, clicked *bool) termp
 	if err != nil {
 		return o.errRes(err)
 	}
-	if s.Sidebars != 1 {
-		return o.fail(termproto.GuiErrSelectorMissing, fmt.Sprintf("侧栏容器匹配了 %d 个（应为 1）", s.Sidebars))
+	if code, msg := s.newPrecheck(repo); code != "" {
+		return o.fail(code, msg)
 	}
-	groups := s.repoGroups(repo)
-	if len(groups) != 1 {
-		return o.fail(termproto.GuiErrRepoNotFound, fmt.Sprintf("侧栏里该仓库分组出现了 %d 次（应为 1）", len(groups)))
-	}
-	switch g := groups[0]; {
-	case g.NewAgents == 0:
-		return o.fail(termproto.GuiErrNewAgentMissing, "该仓库分组里没有 New Agent 按钮")
-	case g.NewAgents > 1:
-		return o.fail(termproto.GuiErrNewAgentAmbiguous, fmt.Sprintf("该仓库分组里有 %d 个 New Agent 按钮", g.NewAgents))
-	case g.NewEnabled == 0:
-		return o.fail(termproto.GuiErrNewAgentDisabled, "该仓库分组里的 New Agent 按钮当前不可用")
-	}
-	if s.Blockers > 0 {
-		return o.fail(termproto.GuiErrBlockedDialog, fmt.Sprintf("界面上有 %d 个对话框 / 确认框，不在它们上面操作", s.Blockers))
-	}
-	cur := s.selectedRows()
-	if len(cur) > 1 {
-		return o.fail(termproto.GuiErrSelectorAmbiguous, fmt.Sprintf("侧栏里有 %d 行同时处于选中状态", len(cur)))
-	}
-	if len(cur) == 1 {
+	if cur := s.selectedRows(); len(cur) == 1 {
 		*prevOut = cur[0].ID
-	}
-	if s.foregroundDraft("") {
-		return o.fail(termproto.GuiErrForegroundDraft, "用户正在前台的输入框里写东西，不抢焦点")
-	}
-	for _, e := range s.Editors {
-		if e.ID == "" && e.Visible {
-			return o.fail(termproto.GuiErrDraftPresent, "界面上已经有一个新会话输入框，无法确认它属于哪个仓库，不使用")
-		}
 	}
 	beforeRows := map[string]bool{}
 	for _, id := range s.rowIDs() {

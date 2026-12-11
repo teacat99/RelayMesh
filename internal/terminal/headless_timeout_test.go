@@ -218,12 +218,12 @@ func TestRunLimitText(t *testing.T) {
 	}
 }
 
-// 默认提示词后面补一句本次运行的最长时间；自定义提示词一个字不加；没有时限（<=0）也不加。
+// 默认提示词后面补一句本次运行的最长时间（预设自己设了才补，#393 C）；自定义提示词一个字不加；没有时限（<=0）也不加。
 func TestRenderLauncherPromptForAddsTheLimitNoteToTheDefaultOnly(t *testing.T) {
 	st := newWakeStore(t)
 	ctx := context.Background()
 	render := func(custom, wf string, sec int) string {
-		return renderLauncherWake(ctx, st, launcherWake{Kind: sessionprompt.KindResume, Custom: custom, WorkflowID: wf, MaxRunSec: sec}).Text
+		return renderLauncherWake(ctx, st, launcherWake{Kind: sessionprompt.KindResume, Custom: custom, WorkflowID: wf, MaxRunSec: sec, LimitSet: sec != headlessTimeoutSec}).Text
 	}
 	base := render("", "wf-1", 0)
 	got := render("", "wf-1", 1800)
@@ -233,8 +233,9 @@ func TestRenderLauncherPromptForAddsTheLimitNoteToTheDefaultOnly(t *testing.T) {
 	if strings.ContainsAny(got, "\r\n") || strings.Contains(got, "%") {
 		t.Fatalf("提示词不该有换行或占位符：%q", got)
 	}
-	if def := render("   ", "wf-1", headlessTimeoutSec); !strings.Contains(def, "本次运行最长 7 天") {
-		t.Fatalf("没设时限的默认提示词也写明平台上限：%q", def)
+	// 没设时限：生效的是平台上限 7 天，那不是用户的选择，默认提示词不补（二次续聊就是干干净净的「继续」）。
+	if def := render("   ", "wf-1", headlessTimeoutSec); def != base {
+		t.Fatalf("没设时限的默认提示词不该补时限提醒：%q", def)
 	}
 	if custom := render("  看看 %workflow 的收件箱  ", "wf-2", 1800); custom != "看看 wf-2 的收件箱" {
 		t.Fatalf("自定义提示词不该被加东西：%q", custom)

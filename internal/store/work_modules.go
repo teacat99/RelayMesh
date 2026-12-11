@@ -365,10 +365,16 @@ func (s *Store) workModuleStats(ctx context.Context, boardKey string, mods []mod
 	accs := make(map[uint]*acc, len(mods))
 	var unassigned acc
 	feed := func(a *acc, state string, pct int) {
+		if state == model.WorkStateAbandoned { // 已废弃：不进总数与平均（完成度 = 完成 ÷（总数 − 废弃）），只记个数（#424）
+			a.st.Abandoned++
+			return
+		}
 		a.st.Total++
 		switch state {
 		case model.WorkStateTodo:
 			a.st.Todo++
+		case model.WorkStateUserReview:
+			a.st.UserReview++
 		case model.WorkStateDoing:
 			a.st.Doing++
 		case model.WorkStateReview:
@@ -1070,7 +1076,10 @@ func (s *Store) WorkDigestFor(ctx context.Context, workflowID string) (*WorkDige
 		return nil, err
 	}
 	d := &WorkDigest{Counts: counts}
-	for _, n := range counts {
+	for st, n := range counts {
+		if st == model.WorkStateAbandoned { // 已废弃的不进总数（#424）：完成度 = 完成 ÷（总数 − 废弃），个数在 Counts 里
+			continue
+		}
 		d.Total += n
 	}
 	var modules int64
@@ -1082,16 +1091,16 @@ func (s *Store) WorkDigestFor(ctx context.Context, workflowID string) (*WorkDige
 		var n int64
 		// 叶子任务（没有子任务的）里，未结束且没有模块的；批次任务本身不重复计。
 		if err := s.db.WithContext(ctx).Model(&model.WorkItem{}).
-			Where("board_key = ? AND state NOT IN ('done','shelved') AND (module_id IS NULL OR module_id = 0)", boardKey).
+			Where("board_key = ? AND state NOT IN ('done','shelved','abandoned') AND (module_id IS NULL OR module_id = 0)", boardKey).
 			Where("NOT EXISTS (SELECT 1 FROM work_items c WHERE c.parent_id = work_items.id)").
 			Count(&n).Error; err != nil {
 			return nil, err
 		}
 		d.Unassigned = int(n)
 	}
-	if d.Counts[model.WorkStateTodo]+d.Counts[model.WorkStateDoing]+d.Counts[model.WorkStateReview] > 0 {
+	if d.Counts[model.WorkStateTodo]+d.Counts[model.WorkStateUserReview]+d.Counts[model.WorkStateDoing]+d.Counts[model.WorkStateReview] > 0 {
 		var it model.WorkItem
-		err := s.db.WithContext(ctx).Where("board_key = ? AND state NOT IN ('done','shelved')", boardKey).
+		err := s.db.WithContext(ctx).Where("board_key = ? AND state NOT IN ('done','shelved','abandoned')", boardKey).
 			Order("updated_at DESC, id DESC").First(&it).Error
 		switch {
 		case err == nil:

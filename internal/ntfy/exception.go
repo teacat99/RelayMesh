@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/teacat99/RelayMesh/v2/internal/deeplink"
 )
 
 // 「异常」推送（#235）：Agent 出错或被中断、Agent 疑似卡住、ExecMesh 主机掉线、安全告警。
@@ -153,7 +155,7 @@ func BuildExceptionMessage(cfg Config, in ExceptionInfo, repeats, merged int, no
 		Body:     strings.Join(lines, "\n"),
 		Priority: cfg.msgPriority(in.Kind),
 		Tags:     []string{tag},
-		Click:    eventClick(cfg.ClickURL, in.DeepLink),
+		Click:    deeplink.Join(cfg.ClickURL, in.DeepLink),
 	}
 }
 

@@ -259,6 +259,11 @@ func TestSearchFindsCommonQuestions(t *testing.T) {
 		{"terminal_files", "credentials-and-permissions"},
 		{"追加指令", "inbox"},
 		{"异步对话", "async-mode"},
+		// 收尾判定（#376）：回复窗口退役后，旧问法（回复窗口）与新概念（wrapup: 行、stop hook 追问、本次放行）都要落到这一页。
+		{"回复窗口", "async-mode"},
+		{"wrapup 收尾判定", "async-mode"},
+		{"stop hook 追问", "async-mode"},
+		{"本次放行", "async-mode"},
 		{"ntfy", "notifications"},
 		{"rebind-workflow", "project-migration"},
 		{"claim accept_delivery", "shared-task-board"},
@@ -319,6 +324,23 @@ func TestSearchFindsCommonQuestions(t *testing.T) {
 			}
 			t.Errorf("search %q should reach topic %s, got %v", c.query, c.topic, got)
 		}
+	}
+}
+
+// 登记表里异步对话一页的摘要是 usage_guide list 直接给智能体看的：#376 取消回复窗口后它必须讲收尾判定，
+// 不能还说「wait:false 与回复窗口」（旧问法靠 Keywords 搜得到，上面的搜索用例守着）。
+func TestAsyncTopicSummaryDescribesWrapup(t *testing.T) {
+	tp, ok := Default.Lookup("async-mode")
+	if !ok {
+		t.Fatal("async-mode topic missing")
+	}
+	for _, want := range []string{"wrapup: 行", "stop hook", "本次放行"} {
+		if !strings.Contains(tp.Summary, want) {
+			t.Errorf("异步对话一页的摘要应讲到「%s」：%s", want, tp.Summary)
+		}
+	}
+	if strings.Contains(tp.Summary, "wait:false 与回复窗口") {
+		t.Errorf("摘要里不该再把回复窗口当成现行功能：%s", tp.Summary)
 	}
 }
 

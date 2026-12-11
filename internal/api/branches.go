@@ -62,7 +62,9 @@ func (h *APIHandler) ListBranches(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"branches": h.store.BranchBriefs(ctx, rows)})
 }
 
-// GetBranchFeed GET /api/v1/workflows/:workflow_id/branch-feed?limit=
+// GetBranchFeed GET /api/v1/workflows/:workflow_id/branch-feed?limit=&slim=1
+// slim=1（#365 S5）：消息正文截到 store.BranchFeedTextSlimRunes 个字（带 truncated / text_runes 标记），全文按编号取
+// （GetBranchFeedMessage）；事件行与没超长的消息不受影响。
 func (h *APIHandler) GetBranchFeed(c *gin.Context) {
 	limit, _ := strconv.Atoi(c.Query("limit"))
 	feed, err := h.store.BranchFeed(c.Request.Context(), c.Param("workflow_id"), limit)
@@ -70,7 +72,31 @@ func (h *APIHandler) GetBranchFeed(c *gin.Context) {
 		respondDocError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"branch_feed": feed})
+	if queryBool(c, "slim") {
+		for i := range feed.Items {
+			feed.Items[i].Slim()
+		}
+	}
+	// 弱 ETag（#353 B）：会话页每切换一次工作流都要取一遍分支动态（生产上约 76 KB），内容绝大多数时候没变
+	if err := respondJSONETag(c, gin.H{"branch_feed": feed}); err != nil {
+		respondDocError(c, err)
+	}
+}
+
+// GetBranchFeedMessage GET /api/v1/workflows/:workflow_id/branch-feed/messages/:message_id
+// 一条分支消息的全文（#365 S5：瘦身的消息流里正文被截短，展开时来取）。只认这个会话的消息流里本来就有的消息，别的一律 404。
+func (h *APIHandler) GetBranchFeedMessage(c *gin.Context) {
+	id, err := strconv.ParseUint(c.Param("message_id"), 10, 64)
+	if err != nil || id == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "消息编号不对"})
+		return
+	}
+	msg, err := h.store.BranchFeedMessage(c.Request.Context(), c.Param("workflow_id"), uint(id))
+	if err != nil {
+		respondDocError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"message": msg})
 }
 
 // UpdateBranch PUT /api/v1/workflows/:workflow_id/branch  { "expose_preset"?: "visible|collab|managed", "expose"?: {…}, "copy_user_notes"?: bool }

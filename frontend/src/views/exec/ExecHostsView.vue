@@ -2,14 +2,17 @@
 import { computed, nextTick, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { toast } from 'vue-sonner'
-import { ArrowUpCircle, Bot, ChevronDown, Copy, Crown, EyeOff, Hourglass, Infinity as InfinityIcon, KeyRound, Laptop, Loader2, Pencil, Plug, Plus, Power, Radar, RotateCcw, ScrollText, Server, ShieldAlert, SquareTerminal, Trash2, X } from 'lucide-vue-next'
+import { ArrowUpCircle, Bot, ChevronDown, Copy, Crown, EyeOff, Hourglass, Infinity as InfinityIcon, KeyRound, Laptop, Loader2, Pencil, Plug, Plus, Power, Radar, RefreshCw, RotateCcw, ScrollText, Server, ShieldAlert, SquareTerminal, Trash2, X } from 'lucide-vue-next'
 import Button from '../../components/ui/button/Button.vue'
 import { Switch } from '../../components/ui/switch'
 import ExecPageHeader from '../../components/exec/ExecPageHeader.vue'
 import LifecycleMenu from '../../components/exec/LifecycleMenu.vue'
 import SshHostDialog from '../../components/exec/SshHostDialog.vue'
 import AgentUpgradeDialog from '../../components/terminal/AgentUpgradeDialog.vue'
+import AutoUpgradeDialog from '../../components/terminal/AutoUpgradeDialog.vue'
+import DeviceLogDialog from '../../components/terminal/DeviceLogDialog.vue'
 import ConfirmDialog from '../../components/terminal/ConfirmDialog.vue'
+import TempHostTokens from '../../components/terminal/TempHostTokens.vue'
 import { useExecStore } from '../../stores/exec'
 import { useExecRunsStore } from '../../stores/execRuns'
 import { useTerminalStore } from '../../stores/terminal'
@@ -21,7 +24,9 @@ import { DUPLICATE_NAME_HINT, canOpenSshTerminal, hostSummary, isGatewayHost, is
 import { idleSummary, type IdleChoice } from '../../lib/terminal/lifecycle'
 import { deleteAgentNote, uninstallOutcomeNotice } from '../../lib/terminal/uninstallHint'
 import { agentVersionNote, upgradeBadge } from '../../lib/terminal/upgrade'
+import { androidBadge, androidOfflineHint, androidUpdateNote, isAndroidHost } from '../../lib/terminal/android'
 import { autoUpgradeChip, autoUpgradeNote } from '../../lib/terminal/autoUpgrade'
+import { deviceLogEntry } from '../../lib/terminal/deviceLog'
 
 // 主机管理页：每台主机一张卡片——状态、版本、重启不中断标注、默认生命周期、终端记录开关、模型访问、新建会话，以及启用 / 停用 / 删除。
 // 卡片默认收起，只留名字、徽标和一行摘要（hostSummary）；点右侧的箭头（或摘要）展开完整设置。
@@ -46,9 +51,29 @@ function openUpgrade(h: HostView) {
   upgradeDlg.code = h.machine_code
   upgradeDlg.open = true
 }
-/** 能升级的主机：已启用、装了 Agent 的持久主机（临时主机每次都是新身份，SSH 主机没有 Agent）。 */
+/**
+ * 能升级的主机：已启用、装了 Agent 的持久主机（临时主机每次都是新身份，SSH 主机没有 Agent）。
+ * Android App 里的 Agent 不在其内（#355）：它是 APK 的一部分，只能在手机上装新版 App；服务端也不判断「可升级」、不接受升级请求。
+ */
 function canUpgrade(h: HostView): boolean {
-  return !isSshHost(h) && !h.temporary && h.status === 'enabled'
+  return !isSshHost(h) && !h.temporary && h.status === 'enabled' && !isAndroidHost(h)
+}
+
+// ---------- Agent 自动升级（#362）----------
+// 对话框里按这台主机的情况给出设置按钮（支持远程设置的 Agent）、主机上的命令（较早的 Agent）或原因说明（不支持 / 不在线）；
+// 模式由 Agent 自己写在主机上，服务端只发「改成什么模式」，其余细节仍只能在主机上改。
+const autoDlg = reactive({ open: false, code: '' })
+function openAutoUpgrade(h: HostView) {
+  autoDlg.code = h.machine_code
+  autoDlg.open = true
+}
+
+// ---------- 设备日志（#427）----------
+// Android App 里的 Agent 自报了「设备日志读取」能力才有入口；是否允许由设备所有者在手机上决定，没开时对话框里说明怎么打开。
+const logDlg = reactive({ open: false, code: '' })
+function openDeviceLog(h: HostView) {
+  logDlg.code = h.machine_code
+  logDlg.open = true
 }
 
 function osShort(h: HostView): string {
@@ -77,7 +102,11 @@ async function setAllowModel(h: HostView, on: boolean) {
   try {
     if (await execRuns.setHostModel(h.machine_code, { allow_model: on })) {
       toast.success(on ? '已允许模型使用这台主机' : '已不再允许模型使用这台主机', {
-        description: on ? '模型还需要持有带终端权限、且授权了这台主机的 MCP 令牌。' : '这台主机上进行中的模型命令已被取消。',
+        description: on
+          ? h.temporary
+            ? '模型还需要持有带终端权限的 MCP 令牌，并在卡片里授权它使用这台临时主机（只保存在 Hub 内存里）。'
+            : '模型还需要持有带终端权限、且授权了这台主机的 MCP 令牌。'
+          : '这台主机上进行中的模型命令已被取消。',
       })
     }
   } finally {
@@ -571,6 +600,13 @@ async function runConfirm() {
                 <template v-else>
                   <Crown v-if="privilegeLabel(h.privilege).elevated" class="w-3.5 h-3.5 shrink-0 text-amber-500" :title="privilegeLabel(h.privilege).text" />
                   <span v-if="h.temporary" class="text-[10px] px-1.5 py-0.5 rounded-sm bg-sky-500/10 text-sky-600 dark:text-sky-400">临时</span>
+                  <!-- Android App 里的原生 Agent（#355）：悬停说明权限提供者；它随 App 更新，没有升级徽标与按钮 -->
+                  <span
+                    v-if="androidBadge(h)"
+                    class="text-[10px] px-1.5 py-0.5 rounded-sm bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 cursor-help"
+                    :title="androidBadge(h)!.title"
+                    data-testid="android-badge"
+                  >{{ androidBadge(h)!.text }}</span>
                   <span
                     v-if="holderBadge(h)"
                     class="text-[10px] px-1.5 py-0.5 rounded-sm"
@@ -638,6 +674,8 @@ async function runConfirm() {
                     :title="agentVersionNote(h)!.title"
                     data-testid="agent-version-note"
                   >{{ agentVersionNote(h)!.text }}</span>
+                  <!-- Android 的 Agent 是 App 的一部分：升级方式是在手机上装新版 App（服务端不提示「可升级」） -->
+                  <span v-if="androidUpdateNote(h)" class="cursor-help" :title="androidUpdateNote(h)!.title" data-testid="android-update-note">· {{ androidUpdateNote(h)!.text }}</span>
                   <!-- 会话守护进程只在手动 holder restart 时才换，版本常与 Agent 不同：看代码指纹说明是否真的较旧 -->
                   <span
                     v-if="holderVersionNote(h)"
@@ -656,6 +694,8 @@ async function runConfirm() {
                     <Copy class="w-3 h-3" />
                   </button>
                 </p>
+                <!-- 手机上的 Agent 掉线多半是系统停了 App 的后台连接（省电策略 / 通知被关），直接写出来，不靠悬停 -->
+                <p v-if="androidOfflineHint(h)" class="text-[11px] text-amber-600 dark:text-amber-400 leading-snug" data-testid="android-offline-hint">{{ androidOfflineHint(h) }}</p>
               </template>
               <p
                 v-else
@@ -790,7 +830,7 @@ async function runConfirm() {
               <div class="flex flex-wrap items-center gap-x-3 gap-y-1.5">
                 <p class="text-[11px] font-medium text-foreground">模型访问</p>
                 <label class="flex items-center gap-2 text-xs">
-                  <Switch :checked="!!h.allow_model" :disabled="busy[`model:${h.machine_code}`] || h.temporary" aria-label="允许模型使用这台主机" @update:checked="(v: boolean) => setAllowModel(h, v)" />
+                  <Switch :checked="!!h.allow_model" :disabled="busy[`model:${h.machine_code}`]" aria-label="允许模型使用这台主机" @update:checked="(v: boolean) => setAllowModel(h, v)" />
                   <span>{{ h.allow_model ? '允许模型使用' : '不允许模型使用' }}</span>
                 </label>
                 <span
@@ -803,11 +843,10 @@ async function runConfirm() {
                   class="text-[10px] px-1.5 py-0.5 rounded-sm bg-destructive/10 text-destructive"
                   title="承载这台主机的网关用 --deny-model-exec 启动：网关本机一票否决，服务端无法更改。人工终端不受影响。"
                 >网关已一票否决</span>
-                <span v-else-if="h.online && h.holder && !h.holder.exec" class="text-[10px] px-1.5 py-0.5 rounded-sm bg-amber-500/10 text-amber-700 dark:text-amber-300" title="这台主机的 Agent 版本不支持模型执行，请升级。">Agent 不支持</span>
+                <span v-else-if="h.online && h.holder && !h.holder.exec" class="text-[10px] px-1.5 py-0.5 rounded-sm bg-amber-500/10 text-amber-700 dark:text-amber-300" :title="h.temporary ? '这台临时主机的 Agent 版本太旧、没有保存运行输出的位置，不支持模型执行：请用新版程序重新运行（临时身份不能原地升级）。' : '这台主机的 Agent 版本不支持模型执行，请升级。'">Agent 不支持</span>
                 <span v-if="(h.model_running ?? 0) > 0" class="text-[10px] px-1.5 py-0.5 rounded-sm bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 tabular-nums">{{ h.model_running }} 条进行中</span>
               </div>
-              <p v-if="h.temporary" class="text-[11px] leading-snug text-muted-foreground">临时启用的主机重启即消失，不支持模型访问。</p>
-              <template v-else-if="h.allow_model">
+              <template v-if="h.allow_model">
                 <div class="flex flex-wrap items-center gap-2">
                   <span class="text-[11px] text-muted-foreground">执行模式</span>
                   <div class="inline-flex rounded-sm border border-border/80 p-0.5 gap-0.5" role="group" aria-label="执行模式">
@@ -828,8 +867,12 @@ async function runConfirm() {
                   </label>
                 </div>
                 <p class="text-[11px] leading-snug text-muted-foreground">{{ modeHint(h) }}令牌自己的模式上限只会让它更严，不会放宽这里的设置。</p>
+                <TempHostTokens v-if="h.temporary" :host="h" />
               </template>
               <p v-else class="text-[11px] leading-snug text-muted-foreground">关闭时，模型看不到这台主机，也不能在上面执行命令；人工终端不受影响。</p>
+              <p v-if="h.temporary && !h.allow_model" class="text-[11px] leading-snug text-muted-foreground" data-testid="temp-model-note">
+                临时主机的模型访问默认关闭，需要时逐台手动打开；打开后还要给用得上的令牌授权。设置与授权只保存在 Hub 内存里，这台主机到期或 Hub 重启后就清空。
+              </p>
               <p v-if="isGatewayHost(h)" class="text-[11px] leading-snug text-muted-foreground">
                 经网关接入的主机，一票否决在网关主机本机（<code class="font-mono">--deny-model-exec</code>）；除此之外能不能执行由这里、令牌授权和服务端开关决定。建议使用权限受限的专用账号，并优先选「需批准」。
               </p>
@@ -887,6 +930,29 @@ async function runConfirm() {
                 </Button>
                 <Button v-if="canUpgrade(h)" variant="outline" size="sm" class="h-8 rounded-sm text-xs gap-1.5" data-testid="upgrade-open-btn" @click="openUpgrade(h)">
                   <ArrowUpCircle class="w-3.5 h-3.5" />升级 Agent…
+                </Button>
+                <Button
+                  v-if="canUpgrade(h)"
+                  variant="outline"
+                  size="sm"
+                  class="h-8 rounded-sm text-xs gap-1.5"
+                  title="设置这台主机的 Agent 要不要自己检查并升级（关闭 / 提示 / 静默）"
+                  data-testid="auto-upgrade-open-btn"
+                  @click="openAutoUpgrade(h)"
+                >
+                  <RefreshCw class="w-3.5 h-3.5" />自动升级…
+                </Button>
+                <Button
+                  v-if="deviceLogEntry(h)"
+                  variant="outline"
+                  size="sm"
+                  class="h-8 rounded-sm text-xs gap-1.5"
+                  :title="deviceLogEntry(h)!.title"
+                  :data-state="deviceLogEntry(h)!.state"
+                  data-testid="device-log-open-btn"
+                  @click="openDeviceLog(h)"
+                >
+                  <ScrollText class="w-3.5 h-3.5" />设备日志…
                 </Button>
               </template>
               <template v-else>
@@ -954,6 +1020,8 @@ async function runConfirm() {
 
     <SshHostDialog v-model:open="sshDlg.open" :mode="sshDlg.mode" :host="sshDlg.host" />
     <AgentUpgradeDialog v-model:open="upgradeDlg.open" :code="upgradeDlg.code" />
+    <AutoUpgradeDialog v-model:open="autoDlg.open" :code="autoDlg.code" />
+    <DeviceLogDialog v-model:open="logDlg.open" :code="logDlg.code" />
 
     <ConfirmDialog
       v-model:open="confirm.open"
@@ -971,7 +1039,7 @@ async function runConfirm() {
           <span class="min-w-0">
             <span class="font-medium text-foreground">同时卸载设备端</span>
             <span class="block text-muted-foreground leading-relaxed">
-              通知设备停止并移除这台主机上的 Agent 服务与身份文件；终端录像与命令输出仍保留在设备的数据目录里。
+              通知设备停止并移除这台主机上的 Agent 服务与身份文件，并连同它保存的终端录像、命令输出与各项设置一起清掉（无法恢复）；版本较旧的 Agent 只移除服务与身份，这些内容仍留在设备的数据目录里。
             </span>
           </span>
         </label>

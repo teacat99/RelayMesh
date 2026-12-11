@@ -67,6 +67,11 @@ type Options struct {
 	DataDir string // Agent 数据目录：同意文件、幂等表、审计日志都放这里
 	Timing  Timing
 	Now     func() time.Time
+
+	// 进程指标（#320 阶段 1）：只有同意文件里 maintain=observe 才会用到，否则一个进程都不读。三项都可以留空取默认值，供测试注入。
+	Procs        ProcSource    // 读本机进程表的来源；缺省读真实的进程表
+	ProcInterval time.Duration // 后台采样间隔；缺省 60 秒
+	ProcWindow   time.Duration // CPU 平均值的窗口；缺省 20 分钟
 }
 
 // Executor 执行 GUI 唤醒请求。同一时刻只做一件事（第二个请求得到 busy_host）。
@@ -77,6 +82,7 @@ type Executor struct {
 	gate    chan struct{}
 	state   *stateStore
 	audit   *auditLog
+	proc    *procSampler // 进程指标的采样器；只有 maintain=observe 时才有数据
 }
 
 // New 构造执行器。
@@ -85,11 +91,16 @@ func New(o Options) *Executor {
 	if now == nil {
 		now = time.Now
 	}
+	procs := o.Procs
+	if procs == nil {
+		procs = systemProcSource()
+	}
 	return &Executor{
 		dataDir: o.DataDir, t: o.Timing.withDefaults(), now: now,
 		gate:  make(chan struct{}, 1),
 		state: newStateStore(o.DataDir, now),
 		audit: newAuditLog(o.DataDir),
+		proc:  newProcSampler(procs, now, o.ProcInterval, o.ProcWindow),
 	}
 }
 
@@ -272,7 +283,7 @@ func (o *op) fail(code, msg string) termproto.GuiRes {
 		if len(o.last.rowsFor(o.req.Conv)) == 1 {
 			conv = o.req.Conv
 		}
-		r.Probe = probeOf(o.last, o.cfg.Selectors, o.pages, o.browser, conv)
+		r.Probe = o.probeSummary(o.last, conv)
 	}
 	return o.result(r)
 }

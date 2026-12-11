@@ -93,7 +93,15 @@ func (h *APIHandler) MarkConversationRead(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"status": "ok", "read_ms": st.ReadMs, "unread": st.Unread})
 }
 
-// ConversationSummaries GET /api/v1/conversation-summaries?ids=wf:a,wf:b（或 workflow_ids=a,b）
+// unreadOnlyRequested 判断 conversation-summaries 请求带没带 unread_only 开关（"1" 或 "true"，不分大小写、忽略首尾空白；
+// 其它取值与不带都算完整摘要）。处理函数用它选查询方式，分道（lane.go 的 isLightVariant）用它判断这是不是轻量请求——
+// 两边必须是同一份判断，免得「按轻量放行、实际跑的是完整摘要」。
+func unreadOnlyRequested(c *gin.Context) bool {
+	v := strings.ToLower(strings.TrimSpace(c.Query("unread_only")))
+	return v == "1" || v == "true"
+}
+
+// ConversationSummaries GET /api/v1/conversation-summaries?ids=wf:a,wf:b（或 workflow_ids=a,b）[&unread_only=1]
 func (h *APIHandler) ConversationSummaries(c *gin.Context) {
 	var wfs []string
 	for _, id := range strings.Split(c.Query("ids"), ",") {
@@ -110,7 +118,14 @@ func (h *APIHandler) ConversationSummaries(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "一次最多查询 200 个会话"})
 		return
 	}
-	list, err := h.chatService().Summaries(c.Request.Context(), wfs)
+	// unread_only=1：只要未读数（侧栏徽标），不要最后一条预览——省掉每个会话四十多条查询（#346）。
+	var list []chat.Summary
+	var err error
+	if unreadOnlyRequested(c) {
+		list, err = h.chatService().UnreadSummaries(c.Request.Context(), wfs)
+	} else {
+		list, err = h.chatService().Summaries(c.Request.Context(), wfs)
+	}
 	if err != nil {
 		writeChatError(c, err)
 		return
@@ -162,7 +177,9 @@ func (h *APIHandler) SendConversationMessage(c *gin.Context) {
 		text = "【回复 " + hash + "】 " + text
 	}
 
-	ctx := c.Request.Context()
+	// 写入用户刚提交的内容：与浏览器的连接脱钩（用户刷新 / 崩溃不会把一半写入掐断，见 detachedWriteCtx）
+	ctx, cancel := detachedWriteCtx(c)
+	defer cancel()
 	draftWF := strings.TrimSpace(req.DraftWorkflowID)
 	if draftWF == "" {
 		draftWF = wf

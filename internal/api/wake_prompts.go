@@ -65,6 +65,7 @@ func (h *APIHandler) GetWakePromptDefaults(c *gin.Context) {
 //   - 带 template：渲染这份草稿（layer=draft）；不带：渲染分层选出来的那一份（会话模板 > 全局覆盖 > 内置默认）；
 //   - 带 template 且 preset=true：template 是启动器预设（或会话页运行配置）里自己写的正文，排在所有分层最前面（layer=preset）。
 //     它按预设的规则校验（只有字数上限，不要求带 %workflow）；正文为空时当作没写，渲染分层选出来的那一份。
+//   - 带 workflow_id 的续聊 / 新开对话预览，响应里多一个 session：这个编号对应的会话（标题、有没有）以及它有没有自己写续聊 / 新开对话这两格。
 //
 // 模板草稿同样要过存库时的校验（字数上限、必须带 %workflow），不合规直接 400，免得用户预览通过、保存时才发现。
 func (h *APIHandler) PreviewWakePrompt(c *gin.Context) {
@@ -150,8 +151,14 @@ func (h *APIHandler) PreviewWakePrompt(c *gin.Context) {
 		res := h.store.RenderWake(ctx, in)
 		text, layer, template = res.Text, string(res.Layer), res.Template
 	}
-	c.JSON(http.StatusOK, gin.H{
+	resp := gin.H{
 		"text": text, "layer": layer, "template": template,
 		"length": len([]rune(text)), "sample": sample,
-	})
+	}
+	// 带了工作流编号的续聊 / 新开对话预览，顺带说明「这个编号对应的是哪个会话、它有没有自己写这一格」（#410，Q360）：
+	// 预设留空时跟随的是它绑定的那个会话，编号绑到了另一个会话时，光看到「内置默认」很难看出原因。与分层结果无关，草稿 / 预设正文时也给。
+	if wf != "" && (kind == sessionprompt.KindResume || kind == sessionprompt.KindNew) {
+		resp["session"] = h.store.WakeSessionOf(ctx, wf)
+	}
+	c.JSON(http.StatusOK, resp)
 }

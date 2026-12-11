@@ -113,7 +113,8 @@ describe('实时流（首次或重新）连上：其余仓库同样补取（#243
   })
 
   it('任务清单、确认项与三个惰性仓库都在自己的 setup 里登记补取', () => {
-    assert.match(read('stores/workItems.ts'), /registerConnectHook\('workItems', \(\) => onServerEvent\(\)\)/)
+    // 第二个参数是作废原因（#365 零期的计数口径：重连补取记成 reconnect，不混进 server-event）
+    assert.match(read('stores/workItems.ts'), /registerConnectHook\('workItems', \(\) => onServerEvent\(undefined, 'reconnect'\)\)/)
     assert.match(read('stores/confirms.ts'), /registerConnectHook\('confirms', \(\) => onServerEvent\(\)\)/)
     assert.match(read('stores/workflowPrompts.ts'), /registerConnectHook\('workflowPrompts', onConnected\)/)
     assert.match(read('stores/asyncMode.ts'), /registerConnectHook\('asyncMode', onProfilesEvent\)/)
@@ -198,5 +199,21 @@ describe('聊天仓库（stores/chat.ts）', () => {
     assert.match(body, /scheduleSummaries\(0\)/)
     const exported = src.slice(src.lastIndexOf('return {'))
     assert.match(exported, /\bonConnected\b/)
+  })
+
+  it('侧栏未读数（#346）：事件只重取被点名的会话、顺序变化只取新增、整批只留给第一次关注与重连；请求走轻量路径', () => {
+    const ev = bodyOf(src, /function onServerEvent\([^)]*\)[^{]*\{/)
+    assert.match(ev, /summaryQueue\.scheduleFor\(id\)/)
+    assert.ok(!/scheduleSummaries/.test(ev), '事件一来就整批重取十几个会话，是把一条事件放大十几倍')
+    const watch = bodyOf(src, /function watchSummaries\(workflowIds: string\[\]\)[^{]*\{/)
+    assert.match(watch, /planWatch\(watched, workflowIds\)/)
+    assert.match(watch, /plan\.added\.length === 0\) return/, '只是换了顺序时不重取')
+    assert.match(watch, /plan\.first\) scheduleSummaries\(0\)/)
+    assert.match(watch, /summaryQueue\.scheduleFor\(plan\.added, 0\)/)
+    // 两处取摘要都要求只算未读数：完整摘要要为每个会话合并六路消息流
+    assert.match(src, /summaries\(ids\.map\(conversationIdOf\), \{ unreadOnly: true \}\)/)
+    assert.match(src, /summaries\(\[conversationIdOf\(id\)\], \{ unreadOnly: true \}\)/)
+    const api = read('api/conversations.ts')
+    assert.match(api, /if \(opts\.unreadOnly\) params\.unread_only = '1'/)
   })
 })

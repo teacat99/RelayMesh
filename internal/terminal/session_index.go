@@ -150,7 +150,7 @@ func (x *sessionIndexer) run(ctx context.Context) {
 // sessionIndexKeep 是已结束会话的索引保留期：与主机上记录的保留期一致（取服务端策略与默认值中更短者）。
 func (h *Hub) sessionIndexKeep() time.Duration {
 	keep := sessionIndexKeep
-	if d := time.Duration(h.opts.RecordRetentionDays) * 24 * time.Hour; d > 0 && d < keep {
+	if d := time.Duration(h.recordRetentionDays(h.ctx)) * 24 * time.Hour; d > 0 && d < keep {
 		keep = d
 	}
 	return keep

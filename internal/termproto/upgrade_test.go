@@ -138,3 +138,81 @@ func TestMetaPlatformIsSanitized(t *testing.T) {
 		t.Errorf("空值不应出现在 JSON 里: %s", raw)
 	}
 }
+
+func TestUpgradeReportSanitized(t *testing.T) {
+	good := UpgradeReport{ID: okID, Step: UpgradeStepRestarted, Detail: "已让服务管理器重启服务", Seq: 4}
+	got, ok := good.Sanitized()
+	if !ok || got != good {
+		t.Fatalf("合规的汇报应原样通过: %+v %v", got, ok)
+	}
+
+	// 说明来自对端：控制字符与超长内容要被净化。
+	dirty := UpgradeReport{ID: okID, Step: UpgradeStepFailed, Detail: "bad\x1b[31m\x00" + strings.Repeat("长", 1000), Seq: 1}
+	got, ok = dirty.Sanitized()
+	if !ok || strings.ContainsAny(got.Detail, "\x1b\x00") || len([]rune(got.Detail)) > MaxUpgradeDetailRunes {
+		t.Fatalf("说明应去掉控制字符并限长: ok=%v %q", ok, got.Detail)
+	}
+
+	bad := map[string]UpgradeReport{
+		"升级标识不合规":  {ID: "nope", Step: UpgradeStepSwapped, Seq: 1},
+		"升级标识为空":   {Step: UpgradeStepSwapped, Seq: 1},
+		"步骤不认识":    {ID: okID, Step: "teleported", Seq: 1},
+		"步骤为空":     {ID: okID, Seq: 1},
+		"成功不是汇报步骤": {ID: okID, Step: "confirmed", Seq: 1},
+		"序号为零":     {ID: okID, Step: UpgradeStepSwapped, Seq: 0},
+		"序号为负":     {ID: okID, Step: UpgradeStepSwapped, Seq: -3},
+	}
+	for name, r := range bad {
+		if _, ok := r.Sanitized(); ok {
+			t.Errorf("%s：不应通过", name)
+		}
+	}
+}
+
+func TestUpgradeReportJSONRoundTripAndSizeLimit(t *testing.T) {
+	data, err := json.Marshal(UpgradeReport{ID: okID, Step: UpgradeStepRolledBack, Detail: "已还原", Seq: 6})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"id":"` + okID + `","step":"rolled_back","detail":"已还原","seq":6}`; string(data) != want {
+		t.Fatalf("线上的 JSON 形状变了（Hub 与升级进程是两个可能不同版本的程序，形状不能随意变）:\n%s\n%s", data, want)
+	}
+	// 一条最长的汇报也远小于请求体上限：上限只是挡滥用，不会误伤正常汇报。
+	longest := UpgradeReport{ID: strings.Repeat("a", 32), Step: UpgradeStepRollingBack, Detail: strings.Repeat("长", MaxUpgradeDetailRunes), Seq: 1 << 40}
+	data, _ = json.Marshal(longest)
+	if len(data) >= MaxUpgradeReportBytes {
+		t.Fatalf("最长的汇报也有 %d 字节，应小于上限 %d", len(data), MaxUpgradeReportBytes)
+	}
+}
+
+func TestUpgradeStepSets(t *testing.T) {
+	all := []string{
+		UpgradeStepPrepared, UpgradeStepBackedUp, UpgradeStepSwapped, UpgradeStepRestarted,
+		UpgradeStepRollingBack, UpgradeStepRolledBack, UpgradeStepInterrupted, UpgradeStepFailed,
+	}
+	terminal := map[string]bool{UpgradeStepRolledBack: true, UpgradeStepInterrupted: true, UpgradeStepFailed: true}
+	for _, s := range all {
+		if !ValidUpgradeStep(s) {
+			t.Errorf("%q 应是合法步骤", s)
+		}
+		if UpgradeStepTerminal(s) != terminal[s] {
+			t.Errorf("%q 的终态判断不对", s)
+		}
+	}
+	for _, s := range []string{"", "confirmed", "done", "Swapped", " swapped"} {
+		if ValidUpgradeStep(s) || UpgradeStepTerminal(s) {
+			t.Errorf("%q 不应被接受", s)
+		}
+	}
+}
+
+func TestValidUpgradeTicket(t *testing.T) {
+	if !ValidUpgradeTicket(okTicket) {
+		t.Fatal("合规的票据被拒绝")
+	}
+	for _, s := range []string{"", "short", okTicket + "0", strings.ToUpper(okTicket), okTicket[:31] + "/", "../" + okTicket[:29]} {
+		if ValidUpgradeTicket(s) {
+			t.Errorf("%q 不应是合规的票据", s)
+		}
+	}
+}

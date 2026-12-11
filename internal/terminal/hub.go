@@ -15,6 +15,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/teacat99/RelayMesh/v2/internal/agentrev"
 	"github.com/teacat99/RelayMesh/v2/internal/installer"
+	"github.com/teacat99/RelayMesh/v2/internal/recordkey"
 	"github.com/teacat99/RelayMesh/v2/internal/secure"
 	"github.com/teacat99/RelayMesh/v2/internal/store"
 	"github.com/teacat99/RelayMesh/v2/internal/termproto"
@@ -58,6 +59,13 @@ type Options struct {
 	RecordSessionMB     int
 	RecordHostMB        int
 
+	// RunMax 是模型运行记录（terminal_runs）总条数上限（RELAYMESH_TERMINAL_RUN_MAX）：超出时每天的清理按「最旧的已结束记录」先删，
+	// 进行中与待批准的永不删；0 表示不限。与按天保留互相独立。
+	RunMax int
+	// RecordKeeper 是模型运行记录文本列的保护器（#329，RELAYMESH_RECORD_ENCRYPT / RELAYMESH_RECORD_KEY）。加解密在存储层完成
+	// （api 在创建 Hub 前已把它装进 Store），Hub 只用它汇报状态；nil 表示没有保护（行为与此前逐字节一致）。
+	RecordKeeper *recordkey.Keeper
+
 	// ExecEnabled 是 G1：RELAYMESH_TERMINAL_EXEC=on 才允许模型经 MCP 在已授权的主机上执行命令（默认关闭）。
 	ExecEnabled bool
 
@@ -78,6 +86,15 @@ type Options struct {
 	// 它独立于 JWT 密钥：Hub 只用它加密 / 解密保存的 SSH 凭据，不会用于签发或校验任何其他内容。
 	SSHSecretKey string
 
+	// PublicBase 返回 Hub 对外的根地址与它的来源（"env" = 环境变量 RELAYMESH_PUBLIC_URL，"oauth" = 设置页的「对外地址」），
+	// 没有配置就返回空串。**不含按请求头推导出来的地址**：那是调用方可控的，指向别处就等于把垫片与 Key 票据送给别人。
+	// SDK 桥管理用它拼「主机访问本 Hub 的地址」（装垫片、取 Key 票据）；nil = 只用 SDK 设置里填的地址。
+	PublicBase func(ctx context.Context) (url, source string)
+
+	// KeyVault 是 Hub 保管 SDK 的 Cursor API Key 用的保险库（密文进数据库，主密钥在数据目录的文件里）；
+	// nil = 这个 Hub 不能保管 Key（设置页的「设置 Key」会被拒绝，预设的「Key 来源」只能是主机上的文件）。见 sdk_key.go。
+	KeyVault SDKKeyVault
+
 	// 以下字段主要用于测试，零值取生产默认值。
 	Now            func() time.Time
 	WatchInterval  time.Duration // 总闸轮询间隔，默认 2 秒
@@ -85,9 +102,17 @@ type Options struct {
 	UnlockAbsolute time.Duration // 解锁令牌绝对失效，默认 8 小时
 	// HandshakeTimeout 是 Agent 完成 hello 的期限，默认 termproto.HandshakeTimeout（10 秒）。
 	HandshakeTimeout time.Duration
+	// PreAuthQueueWait 是预认证并发名额满时，请求在队列里最多等多久（#398），默认 8 秒；负数关闭排队（并发满立刻 429，旧行为）。
+	// 只供测试调节，生产不设。
+	PreAuthQueueWait time.Duration
 	// OpenTimeout / AttachTimeout 是等待 Agent 应答新建会话 / 附着的期限，默认 10 秒。
 	OpenTimeout   time.Duration
 	AttachTimeout time.Duration
+	// MobileOpenAllowance 是手机上的 Agent（握手 env=android）新建会话时在 OpenTimeout 之外多等的时间，默认 20 秒（#426：
+	// 手机网络切换时一次请求会被拖几十秒）。只供测试调节，生产不设。
+	MobileOpenAllowance time.Duration
+	// PingInterval 是对 Agent 连接的心跳间隔，默认 termproto.PingInterval（15 秒）；只用来让测试不必真等 15 秒（验证心跳驱动的「最后在线」刷新）。
+	PingInterval time.Duration
 	// GuardTickEvery 是自动续跑周期检查的间隔（名字是历史遗留：原先与会话守护共用同一个循环），默认 1 分钟；AutoResumeBackoff 是自动续跑的退避（第 n 次续跑前等多久），
 	// 默认 5 分钟 / 20 分钟 / 60 分钟。二者只用来让实验与端到端测试不必真等几分钟（RELAYMESH_TERMINAL_GUARD_TICK_SEC /
 	// RELAYMESH_TERMINAL_AUTORESUME_BACKOFF_SEC），生产不设。
@@ -129,6 +154,8 @@ type Hub struct {
 	freshNanos atomic.Int64
 	// attachTick 是附着周期检查的间隔，0 表示用 attachTick 常量；只有测试会改（把它拉长，让定时检查不插手，单独验证事件路径）。
 	attachTickOverride time.Duration
+	// curvePrunedAt 是上一次清理 SDK 资源曲线（#401）的 Unix 秒；0 = 还没清理过（启动后的第一次维护就清一次）。
+	curvePrunedAt atomic.Int64
 	// afterWelcomeHook 只给测试用（#216）：bringOnline 写完 welcome、还没登记在线的那一刻调用（参数是机器码），
 	// 用来在这个窗口里稳定地制造一次策略变更；生产里恒为空。
 	afterWelcomeHook atomic.Pointer[func(code string)]
@@ -157,7 +184,9 @@ type Hub struct {
 	startOnce sync.Once
 
 	pre *preAuthLimiter
-	idx *sessionIndexer
+	// probes 限制探测握手（#336，升级前的预演）的频率，按机器码计。
+	probes *probeLimiter
+	idx    *sessionIndexer
 	// guardian 是终端的运行服务（名字是历史遗留：原先是会话守护，D-214，#245 下线）：非交互运行的提交协调、运行终结后的处理（系统行、切换对话来源）
 	// 与自动续跑的周期检查，见 guard.go。
 	guardian *guardService
@@ -172,8 +201,15 @@ type Hub struct {
 	// guiWake 是 GUI 客户端接管式唤醒（#295）：把唤醒词输进装着 Cursor 的主机上 Cursor 窗口的会话里，见 gui_wake.go。
 	guiWake *guiWakeService
 
+	// sdk 是垫片与桥的管理者（#384 二期）：在主机上核对、安装、更新、回退官方 SDK 桥，见 sdk_bridge.go。
+	sdk *sdkManager
+	// sdkKeyTickets 是「取 Hub 保管的 Key」的一次性票据（内存里只存摘要，兑换即销毁）；sdkKeyLimit 是兑换入口的来源地址限速。见 sdk_key.go。
+	sdkKeyTickets *secure.TicketStore
+	sdkKeyLimit   *installLimiter
+
 	recAudit recordAuditGate // 记录读取审计的去重（同一人对同一会话的连续读取只记一条）
 	prefs    prefsCache      // 终端偏好（宽度保持、终端限高）的内存副本，见 prefs.go
+	runUsage runUsageCache   // 模型运行记录占用概况的短期缓存（设置页「存储与保护」），见 run_storage.go
 
 	tlsPin  string // 内置 HTTPS 叶子证书指纹（可选，展示给 Agent 安装命令）
 	tlsSPKI string // 内置 HTTPS 叶子证书的公钥指纹（curl --pinnedpubkey 格式，自签名证书下校验安装文件的下载）
@@ -227,6 +263,12 @@ func NewHub(opts Options) (*Hub, error) {
 	if opts.AttachTimeout <= 0 {
 		opts.AttachTimeout = defaultAttachTimeout
 	}
+	if opts.MobileOpenAllowance <= 0 {
+		opts.MobileOpenAllowance = defaultMobileOpenAllowance
+	}
+	if opts.PingInterval <= 0 {
+		opts.PingInterval = termproto.PingInterval
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	bgCtx, bgCancel := context.WithCancel(ctx)
 
@@ -247,12 +289,16 @@ func NewHub(opts Options) (*Hub, error) {
 		bgCancel: bgCancel,
 		agents:   make(map[string]*agentConn),
 		allowed:  make(map[string]struct{}),
-		pre:      newPreAuthLimiter(now),
+		pre:      newPreAuthLimiter(now, opts.PreAuthQueueWait),
+		probes:   newProbeLimiter(now),
 
 		dist:         installer.NewDist(opts.AgentDistDir),
 		version:      opts.Version,
 		installLimit: newInstallLimiter(now),
 		installSem:   make(chan struct{}, installMaxTransfers),
+
+		sdkKeyTickets: secure.NewTicketStore(sdkKeyTicketMax),
+		sdkKeyLimit:   newIPLimiter(now, sdkKeyRedeemPerMinute),
 	}
 	if revs, err := agentrev.LoadEmbedded(); err != nil {
 		// 编进二进制的登记表有测试把关，这里只是兜底：回退到只比指纹 / 版本号（引入登记表之前的行为），不让一张坏表拖垮服务端。
@@ -268,8 +314,10 @@ func NewHub(opts Options) (*Hub, error) {
 	h.exec = newExecService(h, opts.ExecEnabled)
 	h.files = newFileService(h, opts.FilesEnabled && opts.ExecEnabled)
 	h.guiWake = newGuiWakeService(h)
+	h.sdk = newSDKManager(h)
 	h.disc.always = opts.DiscoveryAlways
 	h.tickets.SetClock(now)
+	h.sdkKeyTickets.SetClock(now)
 	h.unlocks.SetClock(now)
 
 	for _, raw := range opts.AllowedOrigins {
@@ -345,6 +393,8 @@ func (h *Hub) Shutdown(ctx context.Context) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 	}
+	// 垫片与桥的管理任务（#384 二期）：上下文随 h.cancel 一起取消，这里等它们收尾。
+	h.sdk.shutdown(2 * time.Second)
 	h.local.shutdown() // Hub 本地会话随进程结束：先断开附着并关闭 SSH 连接，再关掉 exec 代理缓存的连接
 	h.ssh.shutdown()
 }
@@ -632,12 +682,16 @@ func (h *Hub) maintain() {
 	h.webUpgrades.sweep(now)
 	h.pending.expireOffline(termproto.PendingOfflineTTL)
 	for _, code := range h.temps.gc(now) {
+		// 临时主机的模型授权随它一起消失（#352）：先取消这台主机上进行中的模型运行，再断开连接，与停用 / 删除一致。
+		h.exec.hostGone(code, cancelHostRemoved)
 		if a := h.onlineAgent(code); a != nil {
 			_ = a.writeJSON(termproto.PolicyMsg{T: termproto.TPolicy, Policy: termproto.Policy{Terminal: false, Reason: "temporary_expired"}})
 			a.closeWith(termproto.CloseDisabled, "temporary enablement expired")
 		}
 	}
 	h.audit.maybePrune(h.ctx)
+	h.maybePruneCurve(now)
+	h.sdk.autoTick(now)
 	h.exec.maintain(now)
 	h.ssh.maintain(now)
 	h.local.maintain(now)

@@ -21,6 +21,7 @@ import (
 const embeddingCanary = "sk-CANARY-0123456789abcdefXYZ"
 
 func TestStoreDataDir(t *testing.T) {
+	skipUnderFileDBHarness(t, "这个用例要的就是「内存库没有数据目录」，文件库模式下前提不成立")
 	mem := newMemStore(t)
 	if mem.DataDir() != "" {
 		t.Fatalf("内存库没有数据目录: %q", mem.DataDir())

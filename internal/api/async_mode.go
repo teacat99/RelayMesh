@@ -25,6 +25,8 @@ type asyncModeView struct {
 	// Reason 在开关开着 / 开过却没生效时给出原因：disabled | no_hook | hook_stale。
 	Reason     string `json:"reason,omitempty"`
 	ReasonText string `json:"reason_text,omitempty"`
+	// ReasonHint 是与 hook 有关的原因（no_hook / hook_stale）下的排查提示：项目里没装，或这台主机的 agent 已换成 Grok（需要 install --grok，#411）。
+	ReasonHint string `json:"reason_hint,omitempty"`
 	// CanEnable：开关能不能点。字段留着是为了兼容旧页面；#271 起开启不再要求先见过 hook（没见过 hook 时开着只是「暂未生效」，
 	// hook 出现后自动生效），所以恒为 true。有没有见过 hook 看 HookLastSeenAt（没见过就没有这个字段）。
 	CanEnable        bool       `json:"can_enable"`
@@ -34,23 +36,38 @@ type asyncModeView struct {
 	// ProfileID 是工作流选用的档位（0 表示跟随默认）；Profile 是解析之后实际生效的档位。
 	ProfileID uint               `json:"profile_id"`
 	Profile   *model.AuthProfile `json:"profile,omitempty"`
-	// 回复窗口（#123）：智能体每发一条新消息累加 WindowAddMinutes，用户回复清零；到期无消息即可收尾。
-	// ReplyWindowUntil 为空 = 当前没有在等回复。WaitSliceMinutes 是智能体单次计时器最长等待。
-	ReplyWindowUntil *time.Time `json:"reply_window_until,omitempty"`
-	// ReplyWindowPaused：智能体手头有进行中 / 验证中的任务，窗口暂停（只有任务清零后才走）；
-	// 此时 ReplyWindowBankSec 是攒着的剩余秒数，ActiveTasks 是在做的任务数。
-	ReplyWindowPaused  bool `json:"reply_window_paused,omitempty"`
-	ReplyWindowBankSec int  `json:"reply_window_bank_sec,omitempty"`
-	ActiveTasks        int  `json:"active_tasks,omitempty"`
-	WindowAddMinutes   int  `json:"window_add_minutes"`
-	WaitSliceMinutes   int  `json:"wait_slice_minutes"`
-	// 严格收尾门（#232 D2）：StrictWrapup 是开关（默认开）。开着时回复窗口按「本会话名下未完成任务（待办 / 进行中 /
-	// 验证中，不按时间截断）」暂停；GateTasks 是挡着收尾的任务（至多 20 个，按编号升序），GateTotal 是总数，
-	// GateReleased 表示这一轮已被「本次放行」（窗口照常倒计时）。关着时后三项为空，窗口回到老口径。
-	StrictWrapup bool                 `json:"strict_wrapup"`
-	GateReleased bool                 `json:"gate_released,omitempty"`
-	GateTotal    int                  `json:"gate_total,omitempty"`
-	GateTasks    []asyncmode.GateTask `json:"gate_tasks,omitempty"`
+	// AuthCustom（#388）：本会话有自定义授权，Profile 是覆盖后的结果（名称带「·自定义」，ID 仍是所选档位）；
+	// BaseProfile 是覆盖之前所选的档位（没选则默认档位）。
+	AuthCustom  bool               `json:"auth_custom"`
+	BaseProfile *model.AuthProfile `json:"base_profile,omitempty"`
+	// StrictWrapup 是「严格收尾门」开关（默认开）。开着时，本会话名下未完成的任务（待办 / 进行中 / 验证中，不按时间截断）与
+	// 没接上的答复会让回执说「还不能收尾」、让 stop hook 追问；关着时只有没读的收件箱挡收尾。
+	StrictWrapup bool `json:"strict_wrapup"`
+	// Wrapup 是收尾判定此刻的样子（#376 取代了回复窗口）；开启过异步对话的会话才有。
+	Wrapup *wrapupView `json:"wrapup,omitempty"`
+}
+
+// wrapupView 是收尾判定给 Web 看的样子：与回执里的 wrapup: 行、stop hook 的追问是同一份判定（见 store.WrapupStatus）。
+type wrapupView struct {
+	// State：ready 可以收尾；blocked 还不能；released 用户已「本次放行」（或没能查到任务按放行处理），仍可有未完成项。
+	State string `json:"state"`
+	// Line 是智能体此刻在回执里看到的 wrapup: 行原文（含 "wrapup: " 前缀），给界面作「它被告知了什么」的说明。
+	Line string `json:"line"`
+	// Unread 是没读的追加消息数（任何情况下都挡收尾，「本次放行」也不放）。
+	Unread int `json:"unread,omitempty"`
+	// Pending 是此刻挡着收尾的项数（未完成任务 + 没接上的答复）；Waived 是被「本次放行」放过的项数。
+	Pending int `json:"pending,omitempty"`
+	Waived  int `json:"waived,omitempty"`
+	// Tasks / TaskTotal：本会话名下未完成的任务（至多 20 个，按编号升序）与总数；Answered / AnsweredTotal：答复没接上的评审 / 暂缓任务。
+	Tasks         []asyncmode.GateTask     `json:"tasks,omitempty"`
+	TaskTotal     int                      `json:"task_total,omitempty"`
+	Answered      []asyncmode.AnsweredTask `json:"answered,omitempty"`
+	AnsweredTotal int                      `json:"answered_total,omitempty"`
+	// QueryFailed：没能查到任务，按放行处理（不能因为系统查询出错把智能体一直挡在门外）。
+	QueryFailed bool `json:"query_failed,omitempty"`
+	// StopNoteAt 不为空：stop hook 的追问已经用完，智能体仍带着 StopNoteLeft 项没做完的事结束了这一轮（用户回复或清零后消失）。
+	StopNoteAt   *time.Time `json:"stop_note_at,omitempty"`
+	StopNoteLeft int        `json:"stop_note_left,omitempty"`
 }
 
 func (h *APIHandler) asyncModeViewFor(c *gin.Context, workflowID string) (asyncModeView, error) {
@@ -59,11 +76,13 @@ func (h *APIHandler) asyncModeViewFor(c *gin.Context, workflowID string) (asyncM
 	if err != nil {
 		return asyncModeView{}, err
 	}
-	profile := info.Profile
+	profile, base, custom := info.Profile, info.AuthBase, info.AuthCustom
 	if profile == nil {
-		if profile, err = h.store.ResolveAuthProfile(ctx, info.Row.ProfileID); err != nil {
-			return asyncModeView{}, err
+		res, rerr := h.store.ResolveWorkflowAuth(ctx, info.WorkflowID, info.Row.ProfileID)
+		if rerr != nil {
+			return asyncModeView{}, rerr
 		}
+		profile, base, custom = res.Effective, res.Base, res.Custom
 	}
 	v := asyncModeView{
 		WorkflowID:       info.WorkflowID,
@@ -73,28 +92,34 @@ func (h *APIHandler) asyncModeViewFor(c *gin.Context, workflowID string) (asyncM
 		Mode:             info.State.Mode(),
 		Reason:           string(info.State.Reason),
 		ReasonText:       asyncmode.ReasonText(info.State.Reason),
+		ReasonHint:       asyncmode.ReasonHint(info.State.Reason),
 		CanEnable:        true,
 		HookFreshMinutes: int(asyncmode.HookFreshness / time.Minute),
 		EnabledAt:        info.Row.EnabledAt,
 		ProfileID:        info.Row.ProfileID,
 		Profile:          profile,
+		AuthCustom:       custom,
+		BaseProfile:      base,
 		StrictWrapup:     !info.Row.StrictWrapupOff,
 	}
 	if info.State.Ever {
-		if g, gerr := h.store.WorkflowGate(ctx, workflowID); gerr == nil {
-			v.GateReleased, v.GateTotal, v.GateTasks = g.Released, g.Total, g.Tasks
+		if st, werr := h.store.WrapupStatusOf(ctx, info.Row, time.Now()); werr == nil {
+			v.Wrapup = &wrapupView{
+				State:         string(st.State()),
+				Line:          asyncmode.WrapupLine(st.Wrapup),
+				Unread:        st.Unread,
+				Pending:       st.Pending(),
+				Waived:        st.Waived(),
+				Tasks:         st.Tasks,
+				TaskTotal:     max(st.Total, 0),
+				Answered:      st.Answered,
+				AnsweredTotal: max(st.AnsweredTotal, 0),
+				QueryFailed:   st.QueryFailed,
+				StopNoteAt:    st.StopNoteAt,
+				StopNoteLeft:  st.StopNoteLeft,
+			}
 		}
 	}
-	if info.State.Effective {
-		if w, _, werr := h.store.ReconcileReplyWindow(ctx, workflowID, time.Now()); werr == nil {
-			v.ReplyWindowUntil = w.Until
-			v.ReplyWindowPaused = w.Paused()
-			v.ReplyWindowBankSec = w.BankSec
-			v.ActiveTasks = w.ActiveTasks
-		}
-	}
-	add, slice := h.store.AsyncWindowTimes(ctx)
-	v.WindowAddMinutes, v.WaitSliceMinutes = int(add/time.Minute), int(slice/time.Minute)
 	if !info.HookSeen.IsZero() {
 		at := info.HookSeen
 		v.HookLastSeenAt = &at
@@ -128,7 +153,7 @@ func (h *APIHandler) GetAsyncMode(c *gin.Context) {
 
 // UpdateAsyncMode PUT /api/v1/workflows/:workflow_id/async-mode  { "enabled"?: bool, "profile_id"?: number, "strict_wrapup"?: bool }
 // 开启不要求先见过 hook（#271）：没见过 hook 时开着只是「已开启、暂未生效」，hook 出现后自动生效；关闭永远允许。
-// strict_wrapup 开关「严格收尾门」（默认开；关掉后回复窗口回到老口径），见 asyncModeView 的说明。
+// strict_wrapup 开关「严格收尾门」（默认开；关掉后只有没读的收件箱挡收尾），见 asyncModeView 的说明。
 func (h *APIHandler) UpdateAsyncMode(c *gin.Context) {
 	wf := c.Param("workflow_id")
 	var req struct {
@@ -160,11 +185,11 @@ func (h *APIHandler) UpdateAsyncMode(c *gin.Context) {
 }
 
 // ReleaseGate POST /api/v1/workflows/:workflow_id/async-mode/release-gate
-// 「本次放行」：这一轮回复窗口不再被未完成任务挡住、立刻恢复倒计时；任务一概不动，下次用户回复或窗口重新起算时自动复位。
-// 没有窗口在等 / 门已关时返回 409 并说明原因。
+// 「本次放行」：允许智能体带着未完成的任务（与没接上的答复）收尾——回执的 wrapup: 行变成「可以收尾」、stop hook 不再追问；
+// 任务一概不动，下次用户回复、改收尾门开关、或这些项清零时自动复位。没有东西挡着 / 门已关时返回 409 并说明原因。
 func (h *APIHandler) ReleaseGate(c *gin.Context) {
 	wf := c.Param("workflow_id")
-	if _, err := h.store.ReleaseGate(c.Request.Context(), wf, time.Now()); err != nil {
+	if err := h.store.ReleaseGate(c.Request.Context(), wf, time.Now()); err != nil {
 		respondDocError(c, err)
 		return
 	}
@@ -177,48 +202,34 @@ func (h *APIHandler) ReleaseGate(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"async_mode": v})
 }
 
-// ReplyWindow POST /api/v1/workflows/:workflow_id/reply-window  { "kind": "plus" | "typing" }
-// 用户在 Web 上告诉服务端「我还在」：plus 给回复窗口加 1 分钟（可连点），typing 是输入心跳（窗口等于暂停倒计时）。
-func (h *APIHandler) ReplyWindow(c *gin.Context) {
-	wf := c.Param("workflow_id")
-	var req struct {
-		Kind string `json:"kind"`
-	}
-	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1<<10)
-	if err := c.ShouldBindJSON(&req); err != nil || (req.Kind != "plus" && req.Kind != "typing") {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "kind 必须是 plus 或 typing"})
-		return
-	}
-	ctx := c.Request.Context()
-	now := time.Now()
-	info, err := h.store.WorkflowModeInfo(ctx, wf, now)
-	if err != nil {
-		respondDocError(c, err)
-		return
-	}
-	if !info.State.Effective {
-		c.JSON(http.StatusOK, gin.H{"status": "ok", "active": false})
-		return
-	}
-	var w store.ReplyWindow
-	if req.Kind == "plus" {
-		w, err = h.store.ExtendReplyWindow(ctx, wf, time.Minute, now)
-	} else {
-		w, err = h.store.BeatReplyWindow(ctx, wf, now)
-	}
-	if err != nil {
-		respondDocError(c, err)
-		return
-	}
-	if req.Kind == "plus" {
-		h.broadcastWorkflowMode(wf)
-	}
-	c.JSON(http.StatusOK, gin.H{"status": "ok", "active": !w.Empty(), "reply_window_until": w.Until, "reply_window_paused": w.Paused(), "reply_window_bank_sec": w.BankSec})
-}
-
 // authProfileLimits 把校验口径一并告诉界面，免得前端再抄一份常量。
 func authProfileLimits() gin.H {
-	return gin.H{"max": model.AuthProfileMax, "name_max": model.AuthProfileNameMax, "rules_max": model.AuthProfileRulesMax}
+	return gin.H{
+		"max": model.AuthProfileMax, "name_max": model.AuthProfileNameMax, "rules_max": model.AuthProfileRulesMax,
+		// 出厂规则文案：界面据此判断「已经是出厂文案」，并提供「恢复出厂文案」（#388）。
+		"factory_rules": store.FactoryAuthProfileRules(), "factory_level": model.AuthLevelL1,
+	}
+}
+
+// AsyncModePreview GET /api/v1/async-mode/preview
+// 只读：设置页「异步对话」一组里展示「异步智能体实际会收到什么」——回执头（mode: async、async: 契约、默认档位的 auth: 行）、
+// 每一档授权在回执里的 auth: 行、异步没生效时的回执头、随工作流状态变化的 wrapup: 行示例（#374 / #376）。
+// 全部文字由回执本身用的函数现算（见 asyncmode.BuildPreview），这里只负责把用户建的档位交进去，不另写任何一份文案。
+func (h *APIHandler) AsyncModePreview(c *gin.Context) {
+	list, err := h.store.ListAuthProfiles(c.Request.Context())
+	if err != nil {
+		respondDocError(c, err)
+		return
+	}
+	profiles := make([]asyncmode.PreviewProfile, 0, len(list))
+	for _, p := range list {
+		profiles = append(profiles, asyncmode.PreviewProfile{
+			ID:      p.ID,
+			Default: p.IsDefault,
+			Profile: asyncmode.Profile{Name: p.Name, Level: p.Level, Rules: p.Rules},
+		})
+	}
+	c.JSON(http.StatusOK, gin.H{"preview": asyncmode.BuildPreview(profiles, time.Now())})
 }
 
 // ListAuthProfiles GET /api/v1/auth-profiles
@@ -305,6 +316,22 @@ func (h *APIHandler) SetDefaultAuthProfile(c *gin.Context) {
 		return
 	}
 	p, err := h.store.SetDefaultAuthProfile(c.Request.Context(), id)
+	if err != nil {
+		respondDocError(c, err)
+		return
+	}
+	h.broadcastAuthProfiles()
+	c.JSON(http.StatusOK, gin.H{"item": p})
+}
+
+// ResetAuthProfileRules POST /api/v1/auth-profiles/:id/factory
+// 把这一档的规则恢复成出厂文案、等级恢复成 L1；名称、排序与是否默认不动（#388）。
+func (h *APIHandler) ResetAuthProfileRules(c *gin.Context) {
+	id, ok := profileIDParam(c)
+	if !ok {
+		return
+	}
+	p, err := h.store.ResetAuthProfileRules(c.Request.Context(), id)
 	if err != nil {
 		respondDocError(c, err)
 		return

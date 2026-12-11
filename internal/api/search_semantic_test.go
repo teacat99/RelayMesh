@@ -739,6 +739,9 @@ func TestSemanticAPIConfigAuditHasNoValues(t *testing.T) {
 
 // 没有数据目录（内存库）时保管库不可用：保存密钥被明确拒绝（409），其余功能照常。
 func TestSemanticAPIVaultUnavailableWithoutDataDir(t *testing.T) {
+	if store.FileDBHarness {
+		t.Skip("这个用例要的就是「内存库没有数据目录」，rmfiledb 模式下前提不成立")
+	}
 	srv := newWiredServer(t, nil) // :memory: 库
 	tok := wiredLogin(t, srv)
 	hdr := []string{"Authorization", "Bearer " + tok}

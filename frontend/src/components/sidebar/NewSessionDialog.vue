@@ -68,7 +68,7 @@ const advancedErrorCount = computed(
 const filledCount = computed(() => advancedFilledCount(draft))
 const canSubmit = computed(() => validation.value.ok && !idConflict.value && !busy.value)
 const suggestions = computed(() => collectNewSessionSuggestions(sessionStore.sessions))
-const appliedList = computed(() => appliedLines(created.value?.applied))
+const appliedList = computed(() => appliedLines(created.value?.applied, created.value?.released))
 const warningList = computed(() => warningLines(created.value?.warnings))
 
 watch(
@@ -355,7 +355,7 @@ const labelClass = 'text-[11px] font-bold text-muted-foreground uppercase tracki
                   >{{ r.label }}</button>
                 </div>
                 <p class="text-[10px] text-muted-foreground leading-normal">
-                  把模板文字复制进新会话，作为它的常驻规则：智能体每次回执都会读到，不能放宽授权档位。模板文字可在「设置 → 会话提示词」里改；建好后随时能在会话输入区的「常驻」里调整。
+                  把模板文字复制进新会话，作为它的常驻规则：智能体每次回执都会读到，不能放宽授权档位。模板文字可在「设置 → 会话规范 › 常驻规则」里改；建好后随时能在会话输入区的「会话规范」里调整。
                 </p>
               </div>
 

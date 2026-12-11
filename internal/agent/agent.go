@@ -109,6 +109,15 @@ type Options struct {
 	// 握手里声明 GUI 唤醒的状态（所有者在本机开启了才是 on）。临时身份即使给了也忽略。
 	GuiWake *GuiWakeOptions
 
+	// DeviceLog 非 nil 表示这个 Agent 可以按设备所有者在本机的开关，把设备端持久日志的最近几行交给 Hub（#427 第二增量；见 device_log.go）。
+	// 握手里声明状态（所有者在本机打开了才是 on）。目前只有 Android App 内嵌的 Agent 给它。临时身份即使给了也忽略。
+	DeviceLog *DeviceLogOptions
+
+	// HolderRenew 非 nil 表示这个 Agent 知道怎么判断守护进程是否由服务管理器托管、怎么核对磁盘上的程序，
+	// 可以在主机所有者同意（holder auto-renew enable）之后，守护进程完全空闲时替它换上与 Agent 一致的新版本（#337，见 holderrenew.go）。
+	// 只对外置守护进程有意义（内嵌模式的会话与 Agent 同生共死）；默认没有同意文件就什么也不做。临时身份即使给了也忽略。
+	HolderRenew *HolderRenewOptions
+
 	// 以下字段供测试注入。
 	Spawner ptyhost.Spawner
 	Shell   ShellFunc
@@ -140,6 +149,11 @@ type Agent struct {
 	regate atomic.Bool
 	// gui 是 GUI 唤醒的执行器（nil 表示不提供）。它跟着 Agent 而不是每条连接：单飞门要跨越 Hub 连接的重连。
 	gui *guiwake.Executor
+	// devlog 是设备日志读取的运行时（nil 表示不提供）；同样跟着 Agent。
+	devlog *deviceLog
+
+	// rec 非 nil 时，Run 期间常驻接手升级事务日志里没有人负责的未完成事务（见 upgradetxn.go）。
+	rec *TxnRecovery
 
 	// src 是当前使用的守护进程来源；auto 模式在 Run 开始时才确定。
 	src holderSource
@@ -192,11 +206,33 @@ func New(opts Options) (*Agent, error) {
 		a.upg = newUpgrader(opts.SelfUpgrade, opts.Version, opts.Server, opts.Trust, opts.Logf)
 		if opts.SelfUpgrade.AutoMode != nil {
 			a.auto = newAutoChecker(opts.SelfUpgrade, opts.Version, opts.Logf)
-			a.auto.upg = a.upg // 静默升级与 Web 一键升级复用同一条链路，共用「进行中」名额
+			a.auto.upg = a.upg         // 静默升级与 Web 一键升级复用同一条链路，共用「进行中」名额
+			a.auto.work = a.workSample // 空闲升级向会话守护进程问「现在有什么在运行」
+		}
+		if opts.SelfUpgrade.Recover != nil {
+			rec := *opts.SelfUpgrade.Recover // 复制一份：补默认值不改调用方给的配置
+			if rec.Version == "" {
+				rec.Version = opts.Version
+			}
+			if rec.Logf == nil {
+				rec.Logf = opts.Logf
+			}
+			if rec.Report == nil && opts.SelfUpgrade.StageDir != "" {
+				// 启动恢复把事务收尾到「没有成功」的终态时，立刻告诉 Hub（升级进程已经不在了，没人替这次升级报）。
+				stage, logf := opts.SelfUpgrade.StageDir, opts.Logf
+				rec.Report = func(to, step, detail string) { ReportRecoveryStep(stage, to, step, detail, logf) }
+			}
+			a.rec = &rec
 		}
 	}
 	if g := opts.GuiWake; g != nil && g.DataDir != "" && opts.Identity.Kind != termproto.KindTemporary {
-		a.gui = guiwake.New(guiwake.Options{DataDir: g.DataDir, Timing: g.Timing, Now: g.Now})
+		a.gui = guiwake.New(guiwake.Options{
+			DataDir: g.DataDir, Timing: g.Timing, Now: g.Now,
+			Procs: g.Procs, ProcInterval: g.ProcInterval, ProcWindow: g.ProcWindow,
+		})
+	}
+	if d := opts.DeviceLog; d != nil && d.DataDir != "" && (d.Device != "" || d.Agent != "") && opts.Identity.Kind != termproto.KindTemporary {
+		a.devlog = newDeviceLog(*d)
 	}
 	switch opts.Holder {
 	case "", HolderEmbedded:
@@ -303,13 +339,50 @@ func (a *Agent) emit(ev Event) {
 
 // Run 保持与 Hub 的连接直到 ctx 被取消：断线自动重连，会话在重连期间继续运行。
 // 内嵌模式下返回时已终止全部会话（PTY 的寿命不超过 Agent 进程）；外置守护进程模式下会话由守护进程继续持有。
+//
+// 配了升级恢复（Options.SelfUpgrade.Recover）时，Run 同时常驻接手升级事务日志里没有人负责的未完成事务；
+// 它把程序还原到旧版本之后返回 ErrUpgradeRestart：进程必须退出，由服务管理器重新拉起（拉起的就是旧版本）。
 func (a *Agent) Run(ctx context.Context) error {
+	if a.rec == nil {
+		return a.run(ctx)
+	}
+	rctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if err := a.rec.Run(rctx); err != nil {
+			cancel(err)
+		}
+	}()
+	err := a.run(rctx)
+	cancel(nil)
+	<-done
+	if cause := context.Cause(rctx); errors.Is(cause, ErrUpgradeRestart) {
+		return cause
+	}
+	return err
+}
+
+func (a *Agent) run(ctx context.Context) error {
 	if err := a.resolveHolder(ctx); err != nil {
 		return err
 	}
 	if a.host != nil {
 		a.host.Start()
 		defer a.host.Close(false)
+	}
+	if a.gui != nil {
+		// 维护循环：同意文件里 maintain=observe 时在后台低频采样 Cursor 进程树的指标（只读，随 probe 返回）；默认 off 时每个间隔只重读一次同意文件。
+		go a.gui.RunMaintain(ctx)
+	}
+	if ho := a.opts.HolderRenew; ho != nil && ho.DataDir != "" && a.host == nil && a.opts.Identity.Kind != termproto.KindTemporary {
+		// 守护进程空闲换新：同意文件不存在（默认）时每个周期只读一次文件；开启之后只在守护进程完全空闲时才动手（见 holderrenew.go）。
+		if d, ok := a.src.(adminDialer); ok {
+			rctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			go newHolderRenewer(*ho, d, a.opts.Version, a.opts.Rev, a.logf).run(rctx)
+		}
 	}
 
 	attempt := 0
@@ -416,24 +489,11 @@ func rootCause(err error) string {
 }
 
 func (a *Agent) connectOnce(ctx context.Context) connResult {
-	client, err := a.opts.Trust.HTTPClient(a.opts.Server)
-	if err != nil {
-		return connResult{err: err}
+	// 拨号（证书校验、指纹、代理、压缩协商、User-Agent）与升级前预演的探测握手共用 dialHub，见 probe.go。
+	ws, derr := dialHub(ctx, a.opts.Server, a.opts.Trust, a.opts.Version)
+	if derr != nil {
+		return *derr
 	}
-
-	dialCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	ws, resp, err := websocket.Dial(dialCtx, a.opts.Server.URL, &websocket.DialOptions{
-		HTTPClient:   client,
-		Subprotocols: []string{termproto.SubprotocolAgent},
-		// 会话输出重复度高，压缩比实测 5~7 倍、约 9 ms/MiB；Hub 不支持（旧版）时不会协商成功，自动不压缩。
-		CompressionMode: websocket.CompressionContextTakeover,
-		HTTPHeader:      http.Header{"User-Agent": []string{"relaymesh-agent/" + a.opts.Version}},
-	})
-	cancel()
-	if err != nil {
-		return classifyDialError(resp, err)
-	}
-	ws.SetReadLimit(64 << 10)
 
 	lctx, lcancel := context.WithCancel(ctx)
 	defer lcancel()
@@ -445,7 +505,8 @@ func (a *Agent) connectOnce(ctx context.Context) connResult {
 		gate = a.opts.SelfUpgrade.gates()
 	}
 	gui := a.guiGate() // GUI 唤醒的状态同理：同意文件在握手期间变了，监视会发现它与已声明的不同
-	w, res := a.handshake(lctx, ws, gate, gui)
+	logRead := a.logReadGate()
+	w, res := a.handshake(lctx, ws, gate, gui, logRead)
 	if res != nil {
 		closeQuietly(ws, websocket.StatusGoingAway, "handshake failed")
 		return *res
@@ -461,10 +522,18 @@ func (a *Agent) connectOnce(ctx context.Context) connResult {
 	}
 	l.upgrader = a.upg
 	l.auto = a.auto
+	if a.upg != nil && a.opts.SelfUpgrade.autoRemoteState() != "" {
+		l.autoRemote = a.opts.SelfUpgrade.AutoRemote
+	}
 	l.setGui(a.gui)
+	l.setDeviceLog(a.devlog)
 	if su := a.opts.SelfUpgrade; a.upg != nil && su.Connected != nil {
 		// 握手成功就留下「上线标记」：升级进程靠它确认新版本真的连上了 Hub，没连上就回滚。
 		su.Connected(a.opts.Version)
+		// 升级进程没能送出的最后几步（Hub 短暂不可达等）由这里补报；没有有效的升级作业单时几乎什么也不做。
+		if su.StageDir != "" {
+			go FlushUpgradeReports(su.StageDir, a.logf)
+		}
 	}
 	// 文件服务随这条 Hub 连接存在：连接断开时打开的文件句柄一并关闭。
 	fileSvc := files.New(files.Config{URL: files.URLPolicy{AllowPrivate: a.opts.Files.AllowPrivateURLs}})
@@ -514,6 +583,14 @@ func (a *Agent) connectOnce(ctx context.Context) connResult {
 		})
 	}
 
+	if a.devlog != nil {
+		// 设备所有者在 App 里打开 / 关闭「允许 Hub 读取设备日志」之后，同样让 Hub 马上看到新状态。
+		go watchValue(lctx, deviceLogWatchInterval, logRead, a.logReadGate, func() {
+			a.regate.Store(true)
+			lcancel()
+		})
+	}
+
 	serveDone := make(chan struct{})
 	var code websocket.StatusCode
 	var serveErr error
@@ -553,8 +630,8 @@ func closeQuietly(ws *websocket.Conn, code websocket.StatusCode, reason string) 
 
 // handshake 完成「挑战 → 应答 → welcome」。失败时返回非 nil 的结果描述。
 // gate 是要在 hello 里声明的两个本地升级开关：「允许从 Web 升级」与「自动升级」（没有升级能力时都为空）；
-// gui 是 GUI 唤醒的状态（这个 Agent 不提供该能力时 mode 为空，hello 里不带这个字段）。
-func (a *Agent) handshake(ctx context.Context, ws *websocket.Conn, gate upgradeGates, gui guiGate) (termproto.Welcome, *connResult) {
+// gui 是 GUI 唤醒的状态（这个 Agent 不提供该能力时 mode 为空，hello 里不带这个字段）；logRead 是设备日志读取的状态（同理，空 = 不提供）。
+func (a *Agent) handshake(ctx context.Context, ws *websocket.Conn, gate upgradeGates, gui guiGate, logRead string) (termproto.Welcome, *connResult) {
 	fail := func(reason string, err error) (termproto.Welcome, *connResult) {
 		var code websocket.StatusCode
 		if err != nil {
@@ -594,6 +671,9 @@ func (a *Agent) handshake(ctx context.Context, ws *websocket.Conn, gate upgradeG
 		meta.WebUpgrade = gate.web
 		meta.AutoUpgrade = gate.auto
 		meta.AutoWindow = gate.window
+		if gate.auto != "" {
+			meta.AutoUpgradeRemote = a.opts.SelfUpgrade.autoRemoteState()
+		}
 		if a.opts.SelfUpgrade.Note != nil {
 			meta.LastUpgrade = a.opts.SelfUpgrade.Note()
 		}
@@ -601,6 +681,7 @@ func (a *Agent) handshake(ctx context.Context, ws *websocket.Conn, gate upgradeG
 	if gui.mode != "" {
 		meta.GuiWake, meta.GuiWakeOps = gui.mode, gui.ops
 	}
+	meta.LogRead = logRead
 	hello := termproto.Hello{
 		T:    termproto.THello,
 		V:    termproto.ProtocolVersion,

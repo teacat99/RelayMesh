@@ -96,6 +96,13 @@ func (launchdMgr) upgradeRestartCmds(s sysOps, scope serviceScope) []svcCmd {
 	}
 }
 
+// rollbackRestartCmds：launchd 没有启动频率限制要清，还原之后的重启与升级时的重启是同一串命令。
+func (m launchdMgr) rollbackRestartCmds(s sysOps, scope serviceScope) []svcCmd {
+	return m.upgradeRestartCmds(s, scope)
+}
+
+func (launchdMgr) logHint(scope serviceScope) string { return "tail -n 50 " + scope.logPath }
+
 // afterUpgradeCheck：macOS 升级后没有额外的状态检查。
 func (launchdMgr) afterUpgradeCheck(sysOps, serviceScope) (state, note string) { return "", "" }
 
@@ -119,6 +126,10 @@ func (launchdMgr) installFooter(env Env, res installResult, scope serviceScope) 
 	env.printf("\n")
 }
 
+// selfUpgradeBlocker：macOS 的升级器已经实现，但能力闸门（launchdSelfUpgradeStage）默认关闭——真机验证之前不对外开放。
 func (launchdMgr) selfUpgradeBlocker() error {
-	return errors.New("这个系统暂不支持自动升级和 Web 一键升级（目前只有 Linux 上由 systemd 管理的常驻服务支持）")
+	if launchdSelfUpgradeStage == posixSelfUpgradeStageOn {
+		return nil
+	}
+	return errors.New("macOS 上暂不支持自动升级和 Web 一键升级（升级器还没有在真机上验证过）；请继续用手动升级，或在 Web 上用「升级窗口」拿到命令")
 }

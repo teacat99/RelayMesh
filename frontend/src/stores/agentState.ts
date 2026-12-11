@@ -1,7 +1,14 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { agentStateApi, agentStateErrorMessage } from '../api/agentState'
-import { pickSession, type AgentIdentity, type AgentStateEvent, type PickedSession } from '../lib/agentState'
+import {
+  WAIT_SHELL_RECHECK_MS,
+  isWaitingShell,
+  pickSession,
+  type AgentIdentity,
+  type AgentStateEvent,
+  type PickedSession,
+} from '../lib/agentState'
 import { createAgentTable } from '../lib/agentTable'
 import { IDENTITY_NAME_MAX, computeLabels, normalizeIdentityName } from '../lib/identity'
 import { createKeyedRerun } from '../lib/keyedRerun'
@@ -85,6 +92,8 @@ export const useAgentStateStore = defineStore('agentState', () => {
     allInflight = true
     loading.value = true
     try {
+      // 先领「发出时刻」的编号：取数在路上时若有事件把某个工作流改得更新，这份旧快照回来时对它不生效（#412，见 lib/agentTable.ts 文件头）
+      const fetchId = table.beginFetch()
       const [ids, list] = await Promise.all([
         agentStateApi.listIdentities(),
         agentStateApi.listSessions({ limit: OVERVIEW_LIMIT }),
@@ -92,7 +101,10 @@ export const useAgentStateStore = defineStore('agentState', () => {
       applyIdentities(ids)
       // 概览之外、之前单独取过的工作流（比如打开了一个很久以前的工作流）保留，免得被概览冲掉：
       // mergeOverview 只换清单里出现的工作流，内容没变的工作流不通知任何人
-      table.mergeOverview(list)
+      table.mergeOverview(list, fetchId)
+      for (const wf of new Set(list.filter(isWaitingShell).map(s => s.workflow_id))) {
+        if (wf) watchWaitShell(wf, list.filter(s => s.workflow_id === wf))
+      }
       loadedAt.value = Date.now()
       error.value = ''
     } catch (err) {
@@ -121,12 +133,15 @@ export const useAgentStateStore = defineStore('agentState', () => {
    * 进行中又来了请求时不能直接丢掉：进行中的这次可能是在新变化发生之前发出的，回来的是旧数据，
    * 丢掉就要等下一次定时校准才会纠正（比如「等你回答」一直不出现）。所以记一笔、结束后补一次——
    * 与上面 refreshAll 同一条规则，实现与单测见 lib/keyedRerun.ts。
+   * 反过来，这次旧数据回来时若有事件已经把这个工作流改得更新，它对这个工作流不生效（#412：fetchId 规则，见 lib/agentTable.ts 文件头）。
    */
   const refreshWorkflow = createKeyedRerun(async (workflowId: string): Promise<void> => {
     if (!supported.value || !workflowId) return
     try {
+      const fetchId = table.beginFetch() // 同 refreshAll：发出之前领编号，回来写表时带上
       const rows = await agentStateApi.listSessions({ workflow_id: workflowId, limit: WORKFLOW_LIMIT })
-      table.replaceWorkflow(workflowId, rows)
+      table.replaceWorkflow(workflowId, rows, fetchId)
+      watchWaitShell(workflowId, rows)
       // 会话指向一个还没见过的身份（刚创建）：补一次身份清单
       if (rows.some(r => !table.identities.has(r.identity_id))) await refreshIdentities()
     } catch (err) {
@@ -146,6 +161,16 @@ export const useAgentStateStore = defineStore('agentState', () => {
         fn()
       }, ms),
     )
+  }
+
+  /**
+   * 有会话处在「等后台命令」里：隔几秒再取一次这个工作流。等待靠 Hub 折叠的轮询撑着，轮询停了（命令结束、Agent 回去思考）
+   * 之后没有事件会来更正，只有取数时 Hub 才把它退回「思考」；不重取，界面会一直挂着「等待后台命令」。页面在后台时不取。
+   */
+  function watchWaitShell(workflowId: string, rows: ReadonlyArray<{ state?: string; sub?: string }>) {
+    if (!rows.some(isWaitingShell)) return
+    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return
+    schedule(`wf:${workflowId}`, WAIT_SHELL_RECHECK_MS, () => void refreshWorkflow(workflowId))
   }
 
   function onServerEvent(kind: 'agent_state' | 'agent_identity_updated', payload?: unknown) {

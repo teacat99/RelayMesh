@@ -9,6 +9,8 @@ import { installChunkFailureHandling } from './utils/chunkFailure'
 import { pruneBrowserDrafts } from './lib/localDraft'
 import { dropLegacyStorageKeys } from './lib/legacyKeys'
 import { diag } from './lib/pageDiag'
+import { installCacheStats, type CacheStatsHandle } from './lib/cacheStats'
+import { installBundleStats, type BundleStatsHandle } from './api/openBundle'
 import { applyViewportMode } from './lib/viewportMode'
 import './assets/globals.css'
 
@@ -32,6 +34,12 @@ installChunkFailureHandling(router)
 if (import.meta.env.DEV) {
   installPerfProbe({ getStore: (name: string) => (pinia as any)._s.get(name) })
 }
+
+// 缓存命中 / 未命中原因 / 作废原因计数（#365 零期，lib/cacheStats.ts）：生产构建也挂，只有 snapshot() 与 reset() 两个函数，
+// 计数里只有次数与固定的类别词，不含工作流名与任务内容；只读验收脚本与控制台用 window.__rmCacheStats.snapshot() 取。
+installCacheStats(window as unknown as { __rmCacheStats?: CacheStatsHandle })
+// 合并请求的计数（#365 三期 S9）：只有次数；只读验收脚本用 window.__rmBundleStats.snapshot() 核对「请求确实被合并了」
+installBundleStats(window as unknown as { __rmBundleStats?: BundleStatsHandle })
 
 // 显式初始化主题状态，确保 DOM 类名、状态与图标绝对一致
 const themeStore = useThemeStore()

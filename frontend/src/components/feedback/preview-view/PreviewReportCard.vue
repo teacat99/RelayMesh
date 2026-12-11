@@ -51,6 +51,7 @@ const menuItems = computed<CardMenuItem[]>(() => [
   <PreviewMessageCard
     type="report"
     :title="session.title || '方案汇报'"
+    :hide-body-title="!session.title"
     :time="cardTimeText(session.created_at)"
     :time-title="session.created_at"
     data-testid="report-card"

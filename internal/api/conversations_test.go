@@ -134,10 +134,29 @@ func TestConversationsREST_SendCardsAndRead(t *testing.T) {
 		t.Fatalf("摘要应有预览: %s", sum.Raw)
 	}
 
+	// 轻量摘要（unread_only=1，侧栏只要徽标上的数字）：未读数与完整摘要一致，但不带最后一条与预览。
+	lightSummary := func() map[string]any {
+		t.Helper()
+		res := e.call("GET", "/api/v1/conversation-summaries?ids="+url.QueryEscape("wf:"+chatWF)+"&unread_only=1", nil)
+		ls, _ := res.Body["summaries"].([]any)
+		if res.Code != http.StatusOK || len(ls) != 1 {
+			t.Fatalf("轻量摘要应返回一条: %d %s", res.Code, res.Raw)
+		}
+		return ls[0].(map[string]any)
+	}
+	if lm, fm := lightSummary(), list[0].(map[string]any); lm["unread"] != fm["unread"] || lm["workflow_id"] != chatWF || lm["id"] != "wf:"+chatWF {
+		t.Fatalf("轻量摘要的未读数与标识应与完整摘要一致：轻 %v / 完整 %v", lm, fm)
+	} else if _, has := lm["preview"]; has || lm["last"] != nil {
+		t.Fatalf("轻量摘要不应带预览与最后一条: %v", lm)
+	}
+
 	// 标已读：未读归零；坏游标 400。
 	rd := e.call("POST", chatPath(chatWF, "/read"), map[string]any{})
 	if rd.Code != http.StatusOK || rd.Body["unread"].(float64) != 0 {
 		t.Fatalf("标已读: %d %s", rd.Code, rd.Raw)
+	}
+	if lm := lightSummary(); lm["unread"].(float64) != 0 {
+		t.Fatalf("标已读之后轻量摘要的未读数也应归零: %v", lm)
 	}
 	if res := e.call("POST", chatPath(chatWF, "/read"), map[string]any{"cursor": "###"}); res.Code != http.StatusBadRequest {
 		t.Fatalf("坏游标应 400: %d", res.Code)

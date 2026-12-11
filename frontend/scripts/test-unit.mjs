@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // 前端纯逻辑单元测试：用 vite 自带的 esbuild 把 src/**/*.test.ts 打包到临时目录，再交给内置的 node:test 运行。
-// 测试文件只允许依赖纯 TS 模块（不含 Vue 组件）；需要 DOM 的（如 Markdown 净化）用 jsdom 注入，jsdom 不参与打包；需要重新压缩依赖的构建回归测试直接调用 esbuild，esbuild 同样不参与打包。
+// 测试文件只允许依赖纯 TS 模块（不含 Vue 组件）；需要 DOM 的（如 Markdown 净化）用 jsdom 注入，jsdom 不参与打包；需要重新压缩依赖的构建回归测试直接调用 esbuild，esbuild 同样不参与打包；
+// 测试 axios 适配器层（api/resilience.ts）要用真实的 axios：它的 node 版带 CommonJS 依赖（form-data 等），打进 ESM 产物会在运行时报 Dynamic require，所以 axios 也不参与打包。
 import { spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -32,7 +33,7 @@ try {
   const esbuildBin = join(root, 'node_modules', '.bin', process.platform === 'win32' ? 'esbuild.cmd' : 'esbuild')
   const build = spawnSync(
     esbuildBin,
-    [...entries, '--bundle', '--platform=node', '--format=esm', '--external:jsdom', '--external:esbuild', `--outdir=${outdir}`, '--out-extension:.js=.mjs', '--log-level=warning'],
+    [...entries, '--bundle', '--platform=node', '--format=esm', '--external:jsdom', '--external:esbuild', '--external:axios', '--define:import.meta.env.DEV=false', `--outdir=${outdir}`, '--out-extension:.js=.mjs', '--log-level=warning'],
     { stdio: 'inherit' }
   )
   if (build.error) {

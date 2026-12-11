@@ -1,12 +1,14 @@
 package terminal
 
 import (
+	"context"
 	"crypto/subtle"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/teacat99/RelayMesh/v2/internal/store"
 	"github.com/teacat99/RelayMesh/v2/internal/termproto"
 )
 
@@ -125,6 +127,27 @@ func (h *Hub) freshWindow() time.Duration {
 // 前端据此弹出密码框、换取新令牌后重试；这次被拒绝也会写一条（限流的）审计，subject 说明被拒绝的是什么操作。
 // 不满足时已写入响应并返回 false。
 func (h *Hub) RequireFreshUnlock(c *gin.Context, subject string) bool {
+	return h.requireFresh(c, freshDenial{
+		Message: "开启「允许整个文件系统」前，需要重新输入一次密码确认",
+		Audit: func(actor, ip string) {
+			h.FilesScopeChanged(actor, ip, ResultDeny, subject+"：解锁令牌不够新，需要刚刚重新输入密码确认")
+		},
+	})
+}
+
+// freshDenial 说明「解锁令牌不够新」被拒绝时的两件事：对调用者说什么、往审计里写什么。
+// 「刚刚解锁」的检查本身（RequireFreshUnlock 与 SDK 桥管理的写操作共用）只有 requireFresh 一份。
+type freshDenial struct {
+	// Message 是 403 响应里的 error：说清楚用户马上要确认的是什么。
+	Message string
+	// Audit 写这次被拒绝的审计（实现里应当用限流版本）；actor 是登录主体，ip 是来源地址。
+	Audit func(actor, ip string)
+}
+
+// requireFresh 要求调用者是已登录的人类、终端总闸开启，且解锁令牌是刚刚（freshWindow 之内）才用密码换取的。
+// 不满足时已写入响应（没有解锁令牌是 403 unlock_required；令牌太旧是 403 unlock_fresh_required，前端据此弹出密码框、换取新令牌后重试）
+// 并返回 false；令牌太旧时先写一条拒绝审计。
+func (h *Hub) requireFresh(c *gin.Context, d freshDenial) bool {
 	if !h.authorize(c, true) {
 		return false
 	}
@@ -132,9 +155,9 @@ func (h *Hub) RequireFreshUnlock(c *gin.Context, subject string) bool {
 	if h.unlocks.ValidateFresh(c.GetHeader(unlockHeader), subjectOf(c), window) {
 		return true
 	}
-	h.FilesScopeChanged(subjectOf(c), c.ClientIP(), ResultDeny, subject+"：解锁令牌不够新，需要刚刚重新输入密码确认")
+	d.Audit(subjectOf(c), c.ClientIP())
 	c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
-		"error": "开启「允许整个文件系统」前，需要重新输入一次密码确认", "code": "unlock_fresh_required",
+		"error": d.Message, "code": "unlock_fresh_required",
 		"fresh_window_seconds": max(0, int(window/time.Second)),
 	})
 	return false
@@ -164,12 +187,14 @@ type statusResponse struct {
 	Install           *InstallStatus `json:"install,omitempty"`
 	SSH               *SSHStatus     `json:"ssh,omitempty"`
 	Retention         *RetentionView `json:"retention,omitempty"`
+	// RunStorage 是模型运行记录的存储与保护概况（条数上限、占用、文本列加密状态）。
+	RunStorage *RunStorageView `json:"run_storage,omitempty"`
 	// Prefs 是终端偏好（宽度保持、终端限高），保存在服务端，所有浏览器共享。
 	Prefs *PrefsView `json:"prefs,omitempty"`
 }
 
 // RetentionView 是服务端生效的记录与保留策略，供设置页只读展示。
-// 这些值来自环境变量（RELAYMESH_TERMINAL_RECORD*），运行期间不能在界面里修改。
+// 保留天数两项可以在界面里改（#363，来源见下面的 *Source）；其余来自环境变量（RELAYMESH_TERMINAL_RECORD*），运行期间不能在界面里修改。
 type RetentionView struct {
 	// RecordOff 为真表示服务端全局关闭终端记录（下发给每台主机的 Agent）。
 	RecordOff bool `json:"record_off"`
@@ -180,18 +205,38 @@ type RetentionView struct {
 	// IndexDays 是已结束会话在清单里的保留天数；RunDays 是模型运行记录的保留天数。
 	IndexDays int `json:"index_days"`
 	RunDays   int `json:"run_days"`
+
+	// 下面几项说明 RecordDays / RunDays 的来源（#363）：保留天数现在可以在界面里改，界面上设置的覆盖环境变量 / 内置默认。
+	// 旧版 Hub 没有它们——界面据此判断这台 Hub 认不认识「可编辑的保留天数」。
+	// *Source 是 "env"（环境变量 / 内置默认）或 "ui"（在界面里设置的）；*Default 是「恢复默认」会回到的值。
+	RecordDaysSource  string `json:"record_days_source"`
+	RecordDaysDefault int    `json:"record_days_default"`
+	RunDaysSource     string `json:"run_days_source"`
+	RunDaysDefault    int    `json:"run_days_default"`
 }
 
 // retentionView 汇总当前生效的记录与保留策略。
-func (h *Hub) retentionView() *RetentionView {
-	return &RetentionView{
-		RecordOff:       h.opts.RecordOff,
-		RecordDays:      h.opts.RecordRetentionDays,
-		RecordSessionMB: h.opts.RecordSessionMB,
-		RecordHostMB:    h.opts.RecordHostMB,
-		IndexDays:       int(h.sessionIndexKeep().Hours() / 24),
-		RunDays:         int(execRetention.Hours() / 24),
+func (h *Hub) retentionView(ctx context.Context) *RetentionView {
+	p := h.termPrefs(ctx)
+	v := &RetentionView{
+		RecordOff:         h.opts.RecordOff,
+		RecordDays:        h.recordRetentionDays(ctx),
+		RecordSessionMB:   h.opts.RecordSessionMB,
+		RecordHostMB:      h.opts.RecordHostMB,
+		IndexDays:         int(h.sessionIndexKeep().Hours() / 24),
+		RunDays:           h.runRetentionDays(ctx),
+		RecordDaysSource:  "env",
+		RecordDaysDefault: h.opts.RecordRetentionDays,
+		RunDaysSource:     "env",
+		RunDaysDefault:    store.DefaultRunDays,
 	}
+	if p.RecordDays != nil {
+		v.RecordDaysSource = "ui"
+	}
+	if p.RunDays != nil {
+		v.RunDaysSource = "ui"
+	}
+	return v
 }
 
 // handleStatus 是唯一在总闸关闭时仍可访问的终端路由，只报告「是否可用及原因」：
@@ -222,7 +267,8 @@ func (h *Hub) handleStatus(c *gin.Context) {
 		resp.Install = h.installStatus()
 		ss := h.ssh.status()
 		resp.SSH = &ss
-		resp.Retention = h.retentionView()
+		resp.Retention = h.retentionView(ctx)
+		resp.RunStorage = h.runStorageView(ctx)
 		resp.Prefs = h.prefsView(ctx)
 	}
 	c.JSON(http.StatusOK, resp)

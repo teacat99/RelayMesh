@@ -3,7 +3,8 @@
 
 import { api } from './client'
 import { workErrorMessage } from './workItems'
-import type { AsyncModeView, AuthProfile, AuthProfileList } from './types'
+import { normalizeAsyncPreview } from '../lib/asyncPreview'
+import type { AsyncModeView, AsyncPreview, AuthProfile, AuthProfileList } from './types'
 
 export interface AuthProfileDraft {
   name?: string
@@ -37,13 +38,10 @@ export const asyncModeApi = {
     return data.async_mode
   },
 
-  /** 回复窗口（#123）：plus = 我还在，加 1 分钟；typing = 输入心跳（窗口暂停）。 */
-  async replyWindow(workflowId: string, kind: 'plus' | 'typing'): Promise<{ active: boolean; reply_window_until: string | null }> {
-    const { data } = await api.post<{ active: boolean; reply_window_until?: string | null }>(
-      `/workflows/${encodeURIComponent(workflowId)}/reply-window`,
-      { kind },
-    )
-    return { active: !!data?.active, reply_window_until: data?.reply_window_until ?? null }
+  /** 设置页「异步对话」一组的只读预览（#374）：异步智能体实际收到的回执头、各档授权的 auth: 行、降级说明与 wrapup: / stop 追问示例。 */
+  async preview(): Promise<AsyncPreview> {
+    const { data } = await api.get<{ preview: AsyncPreview }>('/async-mode/preview')
+    return normalizeAsyncPreview(data?.preview)
   },
 
   async listProfiles(): Promise<AuthProfileList> {
@@ -67,6 +65,12 @@ export const asyncModeApi = {
 
   async setDefaultProfile(id: number): Promise<AuthProfile> {
     const { data } = await api.post<{ item: AuthProfile }>(`/auth-profiles/${id}/default`)
+    return data.item
+  },
+
+  /** 把这一档的规则恢复成出厂文案、等级恢复成 L1（#388）；名称、排序与是否默认不动。 */
+  async resetProfileRules(id: number): Promise<AuthProfile> {
+    const { data } = await api.post<{ item: AuthProfile }>(`/auth-profiles/${id}/factory`)
     return data.item
   },
 

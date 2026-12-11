@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
-import type { WakeKind, WakeVarInfo } from '../api/wakePrompts'
+import type { WakeKind, WakeSessionInfo, WakeVarInfo } from '../api/wakePrompts'
 import { LAUNCHER_DEFAULT_LIMITS } from './terminal/launcher'
 import {
   WAKE_KINDS,
@@ -17,6 +17,7 @@ import {
   wakeLayerLabel,
   wakeLength,
   wakeOverrideOf,
+  wakeSessionNote,
   wakeTemplateProblem,
   wakeVarNames,
   wakeVarsFor,
@@ -48,6 +49,65 @@ describe('来源与名称', () => {
     assert.equal(wakeLayerLabel('whatever'), 'whatever')
     assert.equal(wakeLayerHint('whatever'), '')
     assert.equal(wakeLayerLabel(''), '')
+  })
+})
+
+describe('留空时跟随的是哪个会话（#410，Q360）', () => {
+  const sess = (over: Partial<WakeSessionInfo> = {}): WakeSessionInfo => ({
+    workflow_id: 'wf-web-1',
+    title: 'idcm-slot-1',
+    known: true,
+    own_resume: false,
+    own_new: false,
+    ...over,
+  })
+  it('会话没写这一格：点明是哪个会话（标题 + 编号），并按生效层说往下用的是谁；提醒核对工作流编号', () => {
+    const n = wakeSessionNote('new', 'builtin', sess())
+    assert.equal(n?.state, 'none')
+    assert.ok(n!.text.includes('「idcm-slot-1」（wf-web-1）'), n!.text)
+    assert.ok(n!.text.includes('没有写「新开对话」这一格') && n!.text.includes('用的是内置默认'), n!.text)
+    assert.ok(n!.text.includes('核对上面的工作流编号'), n!.text)
+    assert.ok(wakeSessionNote('new', 'global', sess())!.text.includes('用的是全局覆盖'))
+    assert.ok(wakeSessionNote('resume', 'builtin', sess())!.text.includes('没有写「续聊」这一格'))
+  })
+  it('续聊与新开对话各看各的那一格：写了新开对话，续聊仍是「没写」', () => {
+    const s = sess({ own_new: true })
+    assert.equal(wakeSessionNote('new', 'session', s)?.state, 'own')
+    assert.equal(wakeSessionNote('resume', 'builtin', s)?.state, 'none')
+    const r = sess({ own_resume: true })
+    assert.equal(wakeSessionNote('resume', 'session', r)?.state, 'own')
+    assert.equal(wakeSessionNote('new', 'builtin', r)?.state, 'none')
+  })
+  it('写在了另一格里（最常见的错位）：点明会话写的是哪一格、这个预设按哪一格走、对话来源怎么对应；不再让人去核对编号', () => {
+    const n = wakeSessionNote('resume', 'builtin', sess({ own_new: true }))
+    assert.equal(n?.state, 'none')
+    assert.ok(n!.text.includes('没有写「续聊」这一格') && n!.text.includes('用的是内置默认'), n!.text)
+    assert.ok(n!.text.includes('这个会话写的是「新开对话」那一格') && n!.text.includes('按「续聊」这一格走'), n!.text)
+    assert.ok(n!.text.includes('对话来源选「新会话」按「新开对话」') && n!.text.includes('「最近会话」「指定会话」按「续聊」'), n!.text)
+    assert.ok(!n!.text.includes('核对'), n!.text)
+    const m = wakeSessionNote('new', 'global', sess({ own_resume: true }))
+    assert.ok(m!.text.includes('这个会话写的是「续聊」那一格') && m!.text.includes('按「新开对话」这一格走') && m!.text.includes('用的是全局覆盖'), m!.text)
+    // 两格都没写、或两格都写了（轮到的那一格是 own）时，不出现这段话
+    assert.ok(!wakeSessionNote('new', 'builtin', sess())!.text.includes('写的是'))
+    assert.ok(!wakeSessionNote('new', 'session', sess({ own_new: true, own_resume: true }))!.text.includes('写的是'))
+  })
+  it('会话写了这一格：说明留空时用的就是它，不再提醒核对编号', () => {
+    const n = wakeSessionNote('new', 'session', sess({ own_new: true }))
+    assert.equal(n?.state, 'own')
+    assert.ok(n!.text.includes('「idcm-slot-1」（wf-web-1）') && n!.text.includes('写了「新开对话」这一格') && n!.text.includes('留空时用的就是它'), n!.text)
+    assert.ok(!n!.text.includes('核对'), n!.text)
+  })
+  it('没有标题时只写编号；Hub 里没有这个编号的会话时提示可能写错了', () => {
+    assert.ok(wakeSessionNote('new', 'builtin', sess({ title: '' }))!.text.includes('是wf-web-1：'))
+    const u = wakeSessionNote('resume', 'global', sess({ known: false, title: '' }))
+    assert.equal(u?.state, 'unknown')
+    assert.ok(u!.text.includes('还没有编号为 wf-web-1 的会话') && u!.text.includes('编号写错了') && u!.text.includes('用的是全局覆盖'), u!.text)
+  })
+  it('不显示的情形：没带编号、旧版 Hub 没给 session、不是续聊 / 新开对话', () => {
+    assert.equal(wakeSessionNote('new', 'builtin', undefined), null)
+    assert.equal(wakeSessionNote('new', 'builtin', null), null)
+    assert.equal(wakeSessionNote('new', 'builtin', sess({ workflow_id: '' })), null)
+    assert.equal(wakeSessionNote('web_start', 'builtin', sess()), null)
   })
 })
 

@@ -120,5 +120,8 @@ func (h *APIHandler) ListWorkflowCheckpoints(c *gin.Context) {
 	for i := len(cps) - 1; i >= 0; i-- {
 		views = append(views, buildCheckpointView(cps[i]))
 	}
-	c.JSON(http.StatusOK, gin.H{"workflow_id": workflowID, "checkpoints": views})
+	// 弱 ETag（#353 B）：切换工作流时每次都取一遍检查点（生产上约 24 KB），内容绝大多数时候没变
+	if err := respondJSONETag(c, gin.H{"workflow_id": workflowID, "checkpoints": views}); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+	}
 }

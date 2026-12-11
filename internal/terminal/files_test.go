@@ -939,7 +939,7 @@ func TestFilesDownloadConcurrencyCaps(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		select {
 		case <-started:
-		case <-time.After(5 * time.Second):
+		case <-time.After(slowMachineWait):
 			t.Fatal("两个下载没有同时进行")
 		}
 	}

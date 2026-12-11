@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/teacat99/RelayMesh/v2/internal/agent/holder"
 )
 
 // Windows 的升级：与 Linux / macOS 的 upgrade 同一个语义——只替换程序、只重启 Agent 的计划任务，
@@ -124,7 +126,7 @@ func doUpgradeWindows(env Env, w winOps, wantUser bool) (winUpgradeResult, error
 			res.HolderState = "kept"
 			iv := w.invocation()
 			res.Notes = append(res.Notes, "会话守护进程正在运行，没有动它（替换它会结束其中正在运行的会话）。"+
-				"想让它也换上新版本时，在合适的时机"+iv.restartAction(env, res.BinPath, ""))
+				"想让它也换上新版本时，在合适的时机"+iv.restartAction(env, res.BinPath, holder.SocketPath(scope.dataDir)))
 		} else if err := copyAsGUI(res.BinPath, holderImage); err != nil {
 			res.Notes = append(res.Notes, "会话守护进程当前没在运行，但更新它的程序失败（"+err.Error()+"）；它下次启动时仍会用旧版本。")
 		} else {

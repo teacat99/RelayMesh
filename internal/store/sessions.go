@@ -142,8 +142,17 @@ func (s *Store) CreateFeedbackSession(ctx context.Context, input CreateSessionIn
 	input.WorkflowID = workflowID
 
 	var session model.FeedbackSession
+	var released *model.WorkflowRelease
 
 	err := s.WithTx(ctx, func(tx *gorm.DB) error {
+		// 编号懒释放（#322）：这个编号上只有已归档的会话时，归档的会话不占编号——先把它们整体搬到新编号，
+		// 这一轮就是新会话的第一轮（与创建在同一个事务里，要么都做要么都不做）。别的东西还指着编号时报冲突并写明办法。
+		rel, err := releaseArchivedWorkflowTx(tx, input.WorkflowID, now)
+		if err != nil {
+			return err
+		}
+		released = rel
+
 		// D-161: 工作流项目所有权强绑定校验
 		// 若该 workflow_id 已存在历史会话，比对绑定的项目路径，严禁跨项目交叉写入或覆写
 		if input.WorkflowID != "" {
@@ -291,7 +300,7 @@ func (s *Store) CreateFeedbackSession(ctx context.Context, input CreateSessionIn
 
 		// 取走收件箱里用户提前追加的内容（秒回直取机制）：排队中的全部按时间顺序合并成一次秒回；
 		// 已被智能体读取但没确认的，随这次交互一并确认（见 inbox.go）。
-		inbox, err := consumeInboxTx(tx, input.WorkflowID, sessionID, now)
+		inbox, err := consumeInboxTx(tx, input.WorkflowID, sessionID, now, s.InboxRetention())
 		if err != nil {
 			return err
 		}
@@ -398,6 +407,7 @@ func (s *Store) CreateFeedbackSession(ctx context.Context, input CreateSessionIn
 	if err != nil {
 		return nil, err
 	}
+	session.Released = released
 	return &session, nil
 }
 
@@ -574,7 +584,15 @@ func (s *Store) CreateNoticeSession(ctx context.Context, input CreateSessionInpu
 	}
 
 	var session model.FeedbackSession
+	var released *model.WorkflowRelease
 	err := s.WithTx(ctx, func(tx *gorm.DB) error {
+		// 与汇报一致的编号懒释放（#322）：编号上只有已归档的会话时先把它们搬走，这条通知是新会话的第一条。
+		rel, err := releaseArchivedWorkflowTx(tx, workflowID, now)
+		if err != nil {
+			return err
+		}
+		released = rel
+
 		// 与汇报一致的项目所有权校验（D-161）：同一个 workflow_id 不能被另一个项目交叉写入。
 		var first model.FeedbackSession
 		if err := tx.Where("workflow_id = ?", workflowID).Order("id asc").First(&first).Error; err == nil {
@@ -670,6 +688,7 @@ func (s *Store) CreateNoticeSession(ctx context.Context, input CreateSessionInpu
 	if err != nil {
 		return nil, err
 	}
+	session.Released = released
 	return &session, nil
 }
 
@@ -761,6 +780,9 @@ type RevokedFeedbackResult struct {
 	// AgentNotified：撤回时智能体已经知道这条追加存在（读取过全文，或被 hook / 提示行提醒过），它会被告知忽略这一条（#199）。
 	// 比 Delivered 宽：只被提醒过、还没读的也算；界面据此提示「已撤回，会告知忽略」。
 	AgentNotified bool `json:"agent_notified,omitempty"`
+	// AlreadyRevoked：这条追加早先已经被撤回过，这一次是幂等重放（#382）——网页上一次撤回的响应丢了（重连、超时），重发拿回同一份内容。
+	// 重放不改库里的任何东西，也不再广播事件。
+	AlreadyRevoked bool `json:"already_revoked,omitempty"`
 }
 
 func (s *Store) RevokeSessionFeedback(ctx context.Context, sessionID string) (*RevokedFeedbackResult, *model.FeedbackSession, error) {
@@ -917,7 +939,7 @@ func (s *Store) listFeedbackSessions(ctx context.Context, projectDir, status str
 // briefSessionColumns 是轻量会话列表读的列：不含 summary / response_text / user_messages / images 等大体积正文。
 // 「最新 N 行」与「每个工作流补一行」两条查询共用同一份，免得其中一条漏列。
 var briefSessionColumns = []string{
-	"id", "workflow_id", "host_name", "project_directory", "title", "status", "consumed_by_ai",
+	"id", "workflow_id", "original_workflow_id", "host_name", "project_directory", "title", "status", "consumed_by_ai",
 	"timeout_seconds", "no_feedback_checks", "max_no_feedback_checks", "prompt_wait_minutes",
 	"wait_countdown_minutes", "wait_countdown_seconds", "deadline_at", "git_commit", "git_subject",
 	"created_at", "updated_at",
@@ -1506,21 +1528,29 @@ func (s *Store) UpdateSessionWaitCountdown(ctx context.Context, idOrWorkflow str
 }
 
 func (s *Store) UnarchiveFeedbackSession(ctx context.Context, idOrWorkflow string) (*model.FeedbackSession, error) {
+	res, err := s.UnarchiveFeedbackSessionDetailed(ctx, idOrWorkflow)
+	if err != nil {
+		return nil, err
+	}
+	return res.Session, nil
+}
+
+// UnarchiveFeedbackSessionDetailed 取消归档，并带回编号上的变化（#322）：
+// 这条会话若曾因为编号被新会话用掉而改名（<原编号>.arch-<时间>），原编号现在空闲就整体改回去；原编号已被占用就用现在的编号恢复，不合并。
+func (s *Store) UnarchiveFeedbackSessionDetailed(ctx context.Context, idOrWorkflow string) (*UnarchiveResult, error) {
 	var session model.FeedbackSession
+	var out UnarchiveResult
 	err := s.WithTx(ctx, func(tx *gorm.DB) error {
 		now := time.Now()
 		// 1. 优先按 session_id 查找
 		if err := tx.Where("id = ?", idOrWorkflow).First(&session).Error; err == nil {
 			if session.WorkflowID != "" {
-				// 级联取消归档该工作流下所有已归档轮次
-				if err := tx.Model(&model.FeedbackSession{}).
-					Where("workflow_id = ? AND status = 'archived'", session.WorkflowID).
-					Updates(map[string]interface{}{
-						"status":     "completed",
-						"updated_at": now,
-					}).Error; err != nil {
+				// 级联取消归档该工作流下所有已归档轮次（必要时先把被腾走的编号改回来）
+				restored, renamedFrom, notice, err := unarchiveWorkflowTx(tx, session.WorkflowID, now)
+				if err != nil {
 					return err
 				}
+				out = UnarchiveResult{WorkflowID: restored, RenamedFrom: renamedFrom, Notice: notice}
 			} else {
 				session.Status = "completed"
 				session.UpdatedAt = now
@@ -1540,21 +1570,22 @@ func (s *Store) UnarchiveFeedbackSession(ctx context.Context, idOrWorkflow strin
 			return NewNotFoundError(fmt.Sprintf("session or workflow %q not found", idOrWorkflow))
 		}
 
-		if err := tx.Model(&model.FeedbackSession{}).
-			Where("workflow_id = ? AND status = 'archived'", idOrWorkflow).
-			Updates(map[string]interface{}{
-				"status":     "completed",
-				"updated_at": now,
-			}).Error; err != nil {
+		restored, renamedFrom, notice, err := unarchiveWorkflowTx(tx, idOrWorkflow, now)
+		if err != nil {
 			return err
 		}
+		out = UnarchiveResult{WorkflowID: restored, RenamedFrom: renamedFrom, Notice: notice}
 
-		return tx.Where("workflow_id = ?", idOrWorkflow).Order("created_at DESC").First(&session).Error
+		return tx.Where("workflow_id = ?", restored).Order("created_at DESC").First(&session).Error
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &session, nil
+	if out.WorkflowID == "" {
+		out.WorkflowID = session.WorkflowID
+	}
+	out.Session = &session
+	return &out, nil
 }
 
 // DeleteFeedbackSession 物理删除会话记录，维护工作流状态并级联清理（D-159）

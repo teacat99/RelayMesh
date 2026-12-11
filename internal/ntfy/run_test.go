@@ -14,7 +14,7 @@ func intp(v int) *int { return &v }
 // okRun 是一条「跑了 5 分钟、成功结束」的运行，各测试在它的基础上改。
 func okRun() RunInfo {
 	return RunInfo{
-		RunID: "r1", State: model.RunSucceeded, Machine: "RM-AAAA-BBBB",
+		RunID: "r1", ThreadKey: "t1ab", State: model.RunSucceeded, Machine: "RM-AAAA-BBBB",
 		Description: "跑全量回归测试", Command: "go test ./... -count=1",
 		ExitCode: intp(0), Duration: 5 * time.Minute,
 		WorkflowID: "wf", ProjectDirectory: "/home/dev/RelayMesh",
@@ -52,7 +52,7 @@ func TestBuildRunMessage_OutcomeTitlesTagsAndPriority(t *testing.T) {
 			if m.Priority != tc.wantPriority {
 				t.Errorf("优先级不对：%d，想要 %d", m.Priority, tc.wantPriority)
 			}
-			if m.Click != "https://rm.example.com/" {
+			if m.Click != "https://rm.example.com/exec/r/t1ab?run=r1" {
 				t.Errorf("点击地址不对：%q", m.Click)
 			}
 		})
@@ -233,5 +233,30 @@ func TestRunInfo_WorthNotifying(t *testing.T) {
 				t.Errorf("WorthNotifying = %v，想要 %v（%+v）", got, tc.want, tc.in)
 			}
 		})
+	}
+}
+
+// 运行结束推送点开后落在那次运行所在的模型线程页并点名这次运行（#332）；没有线程键（老数据）退回终端页，没配对外地址就没有点击动作。
+func TestBuildRunMessage_ClickPointsAtTheRun(t *testing.T) {
+	cfg := Config{Priority: 3, ClickURL: "https://rm.example.com/"}.Normalize()
+
+	in := okRun()
+	if m := BuildRunMessage(cfg, in, "", 0); m.Click != "https://rm.example.com/exec/r/t1ab?run=r1" {
+		t.Errorf("应打开线程页并点名这次运行：%q", m.Click)
+	}
+
+	in.ThreadKey = ""
+	if m := BuildRunMessage(cfg, in, "", 0); m.Click != "https://rm.example.com/exec" {
+		t.Errorf("没有线程键应退回终端页：%q", m.Click)
+	}
+
+	in = okRun()
+	in.RunID = "run with space/中"
+	if m := BuildRunMessage(cfg, in, "", 0); m.Click != "https://rm.example.com/exec/r/t1ab?run=run+with+space%2F%E4%B8%AD" {
+		t.Errorf("运行编号里的特殊字符应转义：%q", m.Click)
+	}
+
+	if m := BuildRunMessage(Config{Priority: 3}.Normalize(), okRun(), "", 0); m.Click != "" {
+		t.Errorf("没配对外地址时不该有点击动作：%q", m.Click)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,6 +17,15 @@ import (
 // branch 工具是智能体一侧的入口：list 看关系、create 建分支、say 给对方发话（不阻塞）、read 读分支的历史（主会话）、close 结束分支（主会话）。
 // 权限与 chat 同一档（Feedback 或 Sessions）；每个动作的「谁能做什么」由 store 层的同一批不变量把关，这里只做参数与呈现。
 // 与分支无关的工作流调用 list 只会得到 role: none，其余动作报明确的错；回执里没有任何分支关系时一个字都不多（INV-2）。
+
+// fillBranchLimits 把 branch 工具说明里的占位符换成服务端真正执行的上限：{{max_active}} 是一个主会话同时最多几个活动分支，
+// {{create_per_hour}} 是它每小时最多新建几个。说明文字与 store 里的常量同源，以后调整上限只改常量，说明不会再对不上。
+func fillBranchLimits(desc string) string {
+	return strings.NewReplacer(
+		"{{max_active}}", strconv.Itoa(store.MaxActiveBranches),
+		"{{create_per_hour}}", strconv.Itoa(store.BranchCreatePerHour),
+	).Replace(desc)
+}
 
 type branchArgs struct {
 	Action     string   `json:"action,omitempty"`
@@ -392,6 +402,7 @@ func (s *Server) branchCreate(ctx context.Context, a branchArgs) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	s.notifyReleased(res.Session.Released)
 	s.emitBranchEvent(branchChangedEvent, map[string]any{"parent": a.WorkflowID, "branch": res.Session.WorkflowID, "change": "created"})
 	out := map[string]any{
 		"ok":           true,
@@ -403,6 +414,11 @@ func (s *Server) branchCreate(ctx context.Context, a branchArgs) (any, error) {
 	}
 	if res.Session.ProjectDirectory != "" {
 		out["project_directory"] = res.Session.ProjectDirectory
+	}
+	if rel := res.Session.Released; rel != nil {
+		// 分支编号上原来有一条已归档的会话（#322）：已被整体移走，新分支是这个编号上全新的会话。
+		out["released"] = rel
+		out["released_note"] = releasedNote(rel)
 	}
 	// 新分支此刻哪些能力还没就绪（多半是用户才能在网页里打开的开放范围，或目录不在同一个项目里导致不同板）：建完当场告诉主会话，不用再去 list 里找。
 	if briefs := s.store.BranchBriefs(ctx, []model.WorkflowBranch{*res.Branch}); len(briefs) == 1 {

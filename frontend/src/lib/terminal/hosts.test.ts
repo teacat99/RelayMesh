@@ -338,6 +338,25 @@ describe('主机卡片的收起摘要', () => {
     assert.equal(parts[0].text, '离线，最后在线 3 小时前')
     assert.equal(hostSummary({ ...agent, online: false }, off)[0].text, '离线')
     assert.ok(!summaryText(parts).includes('运行中'))
+    // 普通主机的离线没有悬停说明。
+    assert.equal(parts[0].title, undefined)
+  })
+
+  it('Android 主机（#355）：多一段权限提供者；离线时悬停说明常见原因（省电策略）', () => {
+    const phone = { ...agent, os: 'Android 14 (API 34)', arch: 'arm64', privilege: 'user', env: 'android', prov: 'native' }
+    const online = hostSummary(phone, off)
+    assert.equal(summaryText(online), 'Android 14 (API 34) · arm64 · 普通用户 · 普通 App 权限 · 空闲不回收 · 终端记录开启')
+    const prov = online.find(p => p.text === '普通 App 权限')
+    assert.ok(prov?.title?.includes('碰不到其他 App 的数据'))
+
+    const lastSeen = new Date(NOW - 2 * 3600 * 1000).toISOString()
+    const offline = hostSummary({ ...phone, online: false, last_seen_at: lastSeen }, off)
+    assert.equal(offline[0].text, '离线，最后在线 2 小时前')
+    assert.match(offline[0].title ?? '', /电池优化/)
+    // su 提供者按自己的说法标出来。
+    assert.ok(hostSummary({ ...phone, prov: 'su' }, off).some(p => p.text === 'Root 权限（su）'))
+    // 没有 env 的主机（即使碰巧报了 prov）不出现这一段。
+    assert.ok(!summaryText(hostSummary({ ...agent, prov: 'su' }, off)).includes('Root'))
   })
 
   it('默认生命周期与终端记录如实反映（服务端关闭优先于单机关闭）', () => {
@@ -392,8 +411,27 @@ describe('主机卡片的收起摘要', () => {
     assert.ok(!summaryText(supported).includes('不支持'))
   })
 
-  it('临时启用的主机不支持模型访问，摘要里不提', () => {
-    assert.ok(!summaryText(hostSummary({ ...agent, temporary: true, allow_model: true }, on)).includes('模型'))
+  it('临时启用的主机也能给模型用（#352）：摘要与持久主机同一套说法，默认不允许', () => {
+    assert.match(summaryText(hostSummary({ ...agent, temporary: true }, on)), /不允许模型使用$/)
+    assert.match(summaryText(hostSummary({ ...agent, temporary: true, allow_model: true, exec_mode: 'approve' }, on)), /模型可用（需批准）$/)
+    assert.match(summaryText(hostSummary({ ...agent, temporary: true, allow_model: true, model_paused: true }, on)), /模型已暂停$/)
+    // 服务端没有启用「模型执行」时，界面上没有模型相关的开关，摘要里也不出现
+    assert.ok(!summaryText(hostSummary({ ...agent, temporary: true, allow_model: true }, off)).includes('模型'))
+  })
+
+  it('旧版本的临时 Agent 没有保存运行输出的位置：如实说不支持，并说明要用新版程序重新运行（临时身份不能原地升级）', () => {
+    const legacy = hostSummary({ ...agent, temporary: true, allow_model: true, holder: { state: 'ready', persistent: false } }, on)
+    const last = legacy[legacy.length - 1]
+    assert.equal(last.text, 'Agent 不支持模型执行')
+    assert.equal(last.tone, 'warn')
+    assert.match(last.title ?? '', /重新运行/)
+    assert.ok(!(last.title ?? '').includes('请升级'), '临时身份不能原地升级，不该叫人去升级')
+    // 持久主机的说法不变
+    const persistent = hostSummary({ ...agent, allow_model: true, holder: { state: 'ready', persistent: true } }, on)
+    assert.match(persistent[persistent.length - 1].title ?? '', /请升级/)
+    // 新版本的临时 Agent 报了 exec 能力：不再提示
+    const modern = hostSummary({ ...agent, temporary: true, allow_model: true, holder: { state: 'ready', persistent: false, exec: {} } }, on)
+    assert.ok(!summaryText(modern).includes('不支持'))
   })
 
   it('SSH 主机：连接信息、认证方式，凭据缺失时告警；没有生命周期与记录', () => {

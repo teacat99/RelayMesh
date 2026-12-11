@@ -1,7 +1,11 @@
 <script setup lang="ts">
 import { useSettingsStore } from '@/stores/settings'
 import InboxSettings from './InboxSettings.vue'
+import CapsuleReminderSettings from './CapsuleReminderSettings.vue'
 import BranchRoutingSettings from './BranchRoutingSettings.vue'
+import UpgradeHoldSettings from './UpgradeHoldSettings.vue'
+import AsyncDefaultPref from './AsyncDefaultPref.vue'
+import ModeSection from './ModeSection.vue'
 import {
   Laptop,
   Clock,
@@ -20,7 +24,9 @@ function resetWaitingSettings() {
     defaultWaitCountdownSeconds: 60,
     maxNoFeedbackChecks: 6,
     promptWaitMinutes: 2,
-    defaultTimeoutSeconds: 120
+    defaultTimeoutSeconds: 120,
+    // 升级前置门的等待时长回到「没设过」（按默认 30 秒）
+    upgradeHoldSeconds: -1
   })
 }
 
@@ -72,11 +78,13 @@ const promptWaitOptions = [
     <div class="flex items-center justify-between pb-1.5 border-b border-border/70">
       <div class="flex items-center gap-1.5">
         <Clock class="w-3.5 h-3.5 text-primary" />
-        <span class="text-xs font-bold font-mono text-foreground">等待与超时参数设定</span>
+        <span class="text-xs font-bold font-mono text-foreground">等待策略</span>
       </div>
       <button
         type="button"
         class="text-[10px] font-mono text-muted-foreground hover:text-foreground underline underline-offset-2 flex items-center gap-1 cursor-pointer transition-colors"
+        title="把本页的等待数字（包括「同步 1:1」里折叠着的几项）与升级前置门恢复为默认"
+        data-testid="waiting-reset"
         @click="resetWaitingSettings"
       >
         <RotateCcw class="w-2.5 h-2.5" />
@@ -84,6 +92,8 @@ const promptWaitOptions = [
       </button>
     </div>
 
+    <!-- 共用：两种对话模式都生效（#374）。focus-key：会话页黄条的「设置」按钮跳到这里时，共用组被折叠着也要自动展开（#394） -->
+    <ModeSection scope="waiting" mode="shared" focus-key="capsule-reminder">
     <!-- 主机名配置 -->
     <div class="p-3 rounded-xs border border-border/70 bg-card/60 space-y-2">
       <div class="flex items-center justify-between text-xs font-mono font-medium text-foreground">
@@ -107,6 +117,27 @@ const promptWaitOptions = [
       </p>
     </div>
 
+    <!-- 追加指令收件箱：智能体工作期间（没在等反馈时）你追加的指令如何被它发现 -->
+    <InboxSettings />
+
+    <!-- 恢复胶囊的主动提醒（#348；#394 起从「外观与通知」搬到这里，用户 #20698）：多久没更新就提醒智能体 / 提醒你。同步与异步对话的回执里都会出现 capsule: 行，所以放「共用」组 -->
+    <CapsuleReminderSettings />
+
+    <!-- 分支会话里智能体的请示：先交给主会话定夺，多久没人答复转给您，L2 要不要禁止代答（#236 P2） -->
+    <BranchRoutingSettings />
+
+    <!-- 升级前置门：热更期间到达的请求先等 Hub 起来再送达，最多等多久（#341） -->
+    <UpgradeHoldSettings />
+    </ModeSection>
+
+    <!-- 异步对话：智能体汇报默认不阻塞（#374 起单独成组） -->
+    <ModeSection scope="waiting" mode="async">
+      <!-- 异步对话下智能体汇报默认不阻塞：没写 wait 的汇报按通知发布，不让智能体空等；关掉就回到一律阻塞（#369 / E1） -->
+      <AsyncDefaultPref />
+    </ModeSection>
+
+    <!-- 同步 1:1（兼容）：智能体阻塞等你回复时才用到的四个等待数字，默认折叠 -->
+    <ModeSection scope="waiting" mode="sync">
     <!-- 参数选择网格 -->
     <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
       <!-- 提示词指导等待时间 -->
@@ -199,11 +230,6 @@ const promptWaitOptions = [
         </div>
       </div>
     </div>
-
-    <!-- 追加指令收件箱：智能体工作期间（没在等反馈时）你追加的指令如何被它发现 -->
-    <InboxSettings />
-
-    <!-- 分支会话里智能体的请示：先交给主会话定夺，多久没人答复转给您，L2 要不要禁止代答（#236 P2） -->
-    <BranchRoutingSettings />
+    </ModeSection>
   </div>
 </template>

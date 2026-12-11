@@ -65,27 +65,42 @@ type env struct {
 	withUpdates  bool
 }
 
+// unreadState 是算「未读数」要用的那部分状态：已读游标，以及要不要把任务进展算进去（起算时间）。
+type unreadState struct {
+	readMs       int64
+	updatesSince time.Time
+	withUpdates  bool
+}
+
+// loadUnreadState 取一个工作流算未读数所需的状态（2～3 条小查询，不碰消息正文）。
+func (s *Service) loadUnreadState(ctx context.Context, workflowID string) (unreadState, error) {
+	readMs, err := s.readMs(ctx, workflowID)
+	if err != nil {
+		return unreadState{}, err
+	}
+	u := unreadState{readMs: readMs}
+	// 任务进展只显示「开启异步之后」的变化（与问答视图口径一致）：从没开启过的工作流不带进展。
+	if info, err := s.Store.WorkflowModeInfo(ctx, workflowID, s.Now()); err == nil {
+		if info.Row.EnabledAt != nil {
+			u.updatesSince, u.withUpdates = *info.Row.EnabledAt, true
+		} else if info.Row.EverEnabled || info.Row.AsyncEnabled {
+			u.withUpdates = true
+		}
+	}
+	return u, nil
+}
+
 // load 取一个工作流的合成上下文。
 func (s *Service) load(ctx context.Context, workflowID string) (env, error) {
-	now := s.Now()
 	name := ""
-	if list, err := s.Store.ListAgentSessions(ctx, store.AgentSessionFilter{WorkflowID: workflowID, Limit: 1}, now); err == nil && len(list) > 0 {
+	if list, err := s.Store.ListAgentSessions(ctx, store.AgentSessionFilter{WorkflowID: workflowID, Limit: 1}, s.Now()); err == nil && len(list) > 0 {
 		name = list[0].IdentityLabel
 	}
-	readMs, err := s.readMs(ctx, workflowID)
+	u, err := s.loadUnreadState(ctx, workflowID)
 	if err != nil {
 		return env{}, err
 	}
-	e := env{b: NewBuilder(workflowID, name, readMs), readMs: readMs}
-	// 任务进展只显示「开启异步之后」的变化（与问答视图口径一致）：从没开启过的工作流不带进展。
-	if info, err := s.Store.WorkflowModeInfo(ctx, workflowID, now); err == nil {
-		if info.Row.EnabledAt != nil {
-			e.updatesSince, e.withUpdates = *info.Row.EnabledAt, true
-		} else if info.Row.EverEnabled || info.Row.AsyncEnabled {
-			e.withUpdates = true
-		}
-	}
-	return e, nil
+	return env{b: NewBuilder(workflowID, name, u.readMs), readMs: u.readMs, updatesSince: u.updatesSince, withUpdates: u.withUpdates}, nil
 }
 
 // readMs 是你的有效已读游标：游标本身与「已读纪元」取较大者。
@@ -527,6 +542,29 @@ func (s *Service) Summaries(ctx context.Context, workflowIDs []string) ([]Summar
 			sum.Preview = Preview(last, 80)
 		}
 		out = append(out, sum)
+	}
+	return out, nil
+}
+
+// UnreadSummaries 只取一批工作流的未读数（不带最后一条预览）。侧栏的徽标只要这个数字：
+// 完整的 Summaries 要为每个工作流合并六路消息流（四十多条查询、读几 MB），而未读数只要「已读游标 + 一次计数」。
+// 对同一个工作流，这里的 Unread 与 Summaries / List 给出的一致（同一份已读状态、同一个计数函数）。
+func (s *Service) UnreadSummaries(ctx context.Context, workflowIDs []string) ([]Summary, error) {
+	out := make([]Summary, 0, len(workflowIDs))
+	for _, wf := range workflowIDs {
+		wf = strings.TrimSpace(wf)
+		if wf == "" {
+			continue
+		}
+		u, err := s.loadUnreadState(ctx, wf)
+		if err != nil {
+			return nil, err
+		}
+		n, err := s.Store.CountUnreadAgentMessages(ctx, wf, u.readMs, u.updatesSince, u.withUpdates)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, Summary{ID: DirectID(wf), WorkflowID: wf, Unread: n})
 	}
 	return out, nil
 }

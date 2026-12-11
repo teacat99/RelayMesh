@@ -4,7 +4,8 @@ import { jobActive, jobIsAuto, jobNotice } from './webUpgrade'
 
 // 「Agent 自动升级」的纯逻辑：主机卡片上的小标签与悬停说明。
 // 三条原则要在文案里讲清楚，免得人误会它「会自己改我的主机」：
-//   ① 开关只在主机上——服务端无法替主人打开，这里只展示主机上的选择；
+//   ① 同意由主机保管——它写在主机本地，服务端既不碰也看不到；这里的标签只展示主机声明的模式。管理员可以请「支持远程设置」的 Agent
+//      改模式（#362，见 autoUpgradeRemote.ts，由 Agent 自己写、只改模式），不支持的 Agent 仍只能在主机上用命令设置；
 //   ② 提示模式只做提醒：Agent 定期问服务端有没有新版本，不下载、不升级；
 //   ③ 服务端另有一道总闸，默认关；关着时主机即使开了也不会有任何检查结果。
 // 静默模式（主机所有者在本机选了 silent）是 Agent 自己发起升级：服务端有更高版本、带发布签名、主机上没有会损失的会话时，
@@ -213,14 +214,23 @@ export interface AutoUpgradeNote {
  * 展开的主机详情里的「自动升级：关」。只对声明了这项能力、但主机所有者没有开启的 Agent 显示——
  * 让人知道这件事存在、以及要在哪里打开（开关只在主机上）；已开启的由徽标行里的标签表达，不重复。
  */
-export function autoUpgradeNote(h: Pick<HostView, 'auto_upgrade'>): AutoUpgradeNote | null {
+export function autoUpgradeNote(h: Pick<HostView, 'auto_upgrade' | 'auto_upgrade_remote'>): AutoUpgradeNote | null {
   if (h.auto_upgrade !== 'off') return null
+  const silentNote = `需要无人值守升级时用 --mode silent（要求服务端分发的程序带发布签名，且主机信任签名公钥，详见「${AUTO_UPGRADE_SWITCH_PLACE}」的说明）。`
+  if (h.auto_upgrade_remote) {
+    // 支持远程设置的 Agent：管理员可以在卡片下方的「自动升级…」里切换模式（由 Agent 自己写在主机上，只改模式）。
+    return {
+      text: '自动升级：关',
+      title:
+        '这台主机现在没有开启自动升级。可以点卡片下方的「自动升级…」把模式改成提示或静默（Agent 会自己把模式写在主机上，时间段与信任公钥仍只能在主机上改）；' +
+        `也可以在这台主机上执行：${AUTO_UPGRADE_ENABLE_COMMAND}。${silentNote}服务端的总闸也要打开。`,
+    }
+  }
   return {
     text: '自动升级：关',
     title:
       `主机所有者没有在本机开启自动升级。要开启请在这台主机上执行：${AUTO_UPGRADE_ENABLE_COMMAND}（只提示、不升级）；` +
-      `需要无人值守升级时用 --mode silent（要求服务端分发的程序带发布签名，且主机信任签名公钥，详见「${AUTO_UPGRADE_SWITCH_PLACE}」的说明）。` +
-      '服务端的总闸也要打开。服务端无法替主机开启。',
+      `${silentNote}服务端的总闸也要打开。这台主机上的 Agent 版本较早，服务端无法替主机开启。`,
   }
 }
 

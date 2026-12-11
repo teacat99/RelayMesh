@@ -281,6 +281,7 @@ func TestInstallAutoUpgradeOpts(t *testing.T) {
 
 // 参数不合规时 install 在动手之前就退出（用法错误 2）：不创建身份、不写任何文件。
 func TestInstallRejectsBadAutoUpgradeBeforeTouchingTheSystem(t *testing.T) {
+	useReadOnlyRealSys(t)
 	for name, extra := range map[string][]string{
 		"模式不认识":       {"--auto-upgrade", "bogus"},
 		"只有时间段":       {"--auto-window", "03:00-05:00"},
@@ -469,6 +470,73 @@ func TestAutoUpgradeStatusWarnsWhenSilentCannotWork(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("应有 %q:\n%s", want, out)
 		}
+	}
+}
+
+// Hub 的管理员远程设置（#362）之后，所有者在本机用 status 必须能看出「这是 Hub 设的」，以及远程关闭时他原来的设置还在。
+func TestAutoUpgradeStatusSaysWhenTheHubSetTheMode(t *testing.T) {
+	status := func(dataDir string) string {
+		t.Helper()
+		env := testEnv(t)
+		if code := cmdAutoUpgrade(context.Background(), []string{"status", "--data-dir", dataDir}, env); code != 0 {
+			t.Fatalf("status 应成功: %d %s", code, env.Stderr.(*syncBuffer).String())
+		}
+		return env.Stdout.(*syncBuffer).String()
+	}
+	const at = 1_800_000_000
+	remote := time.Unix(at, 0).Format("2006-01-02 15:04:05")
+
+	// 所有者自己开启的：不出现「来源」。
+	own := t.TempDir()
+	if err := agent.WriteAutoUpgrade(own, agent.AutoUpgradeConfig{Mode: termproto.AutoUpgradeNotify}); err != nil {
+		t.Fatal(err)
+	}
+	if out := status(own); strings.Contains(out, "来源:") || strings.Contains(out, "Hub 的管理员") {
+		t.Errorf("所有者自己开启的同意不应出现来源说明:\n%s", out)
+	}
+
+	// Hub 远程设为提示：说明来源，并强调时间段 / 公钥仍由所有者在本机决定。
+	viaHub := t.TempDir()
+	if _, err := agent.ApplyRemoteAutoUpgrade(viaHub, termproto.AutoUpgradeNotify, time.Unix(at, 0)); err != nil {
+		t.Fatal(err)
+	}
+	out := status(viaHub)
+	for _, want := range []string{"自动升级: 已开启 · 提示模式", "来源: 由 Hub 的管理员在 Web 上远程设置", "仍由你在本机决定"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("远程设置后 status 里应有 %q:\n%s", want, out)
+		}
+	}
+
+	// 远程关闭：status 说明是 Hub 关的、哪天关的，以及原来的设置还留着、怎么一并清除。
+	if _, err := agent.ApplyRemoteAutoUpgrade(viaHub, termproto.AutoUpgradeOff, time.Unix(at, 0)); err != nil {
+		t.Fatal(err)
+	}
+	out = status(viaHub)
+	for _, want := range []string{"自动升级: 未开启（" + remote + " 起被 Hub 的管理员在 Web 上远程关闭）", "还留在同意文件里", "auto-upgrade disable"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("远程关闭后 status 里应有 %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "未开启（默认）") {
+		t.Errorf("远程关闭不是「默认」:\n%s", out)
+	}
+
+	// 所有者在本机 disable 会清掉休眠标记（回到「默认」）；enable 会整份替换（来源清空）。
+	h, _ := installedHost(t, "linux", 0, common{})
+	if _, err := doAutoUpgrade(h.sys, "disable", "", viaHub, false); err != nil {
+		t.Fatal(err)
+	}
+	if out = status(viaHub); !strings.Contains(out, "未开启（默认）") || strings.Contains(out, "Hub 的管理员") {
+		t.Errorf("disable 之后应回到默认:\n%s", out)
+	}
+	if _, err := agent.ApplyRemoteAutoUpgrade(viaHub, termproto.AutoUpgradeNotify, time.Unix(at, 0)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := doAutoUpgrade(h.sys, "enable", termproto.AutoUpgradeNotify, viaHub, false); err != nil {
+		t.Fatal(err)
+	}
+	if out = status(viaHub); strings.Contains(out, "来源:") {
+		t.Errorf("所有者在本机重新开启后，来源应清空:\n%s", out)
 	}
 }
 

@@ -46,6 +46,12 @@ type workflowContextArgs struct {
 	Module        *string   `json:"module,omitempty"`  // 模块路径（须是已存在的，如 终端/历史日志）；task_update 传 "" 取消归类
 	Percent       *looseInt `json:"percent,omitempty"` // 完成度 0–100；-1 清除（回到由状态推导）
 	Stage         *string   `json:"stage,omitempty"`   // 阶段 assess / plan / dev / improve；task_update 传 "" 清除（回到未标注）
+	// 计划字段（#330 R2）：截止时间、「不早于」时间、前置（任务 #12、确认项 Q23）；task_update 传 "" / [] 清除。
+	DueAt     *string        `json:"due_at,omitempty"`
+	NotBefore *string        `json:"not_before,omitempty"`
+	BlockedBy *looseBlockers `json:"blocked_by,omitempty"`
+	// ResumeWhen 是暂缓任务的恢复条件（#424，≤ 300 字）：置 shelved 必须写明怎么回来（resume_when / blocked_by / not_before 至少一项）；task_update 传 "" 清除。
+	ResumeWhen *string `json:"resume_when,omitempty"`
 	// 共享任务板的协作（#175 B2）：assignee 在 task_create / task_update 里是指派（"" 撤销），在 task_list 里是过滤（me / none / 工作流编号）；
 	// claim 是 task_update 的显式协作动作（accept / decline / deliver / accept_delivery / reject_delivery）。
 	Assignee *string `json:"assignee,omitempty"`
@@ -59,6 +65,9 @@ type workflowContextArgs struct {
 	Source   string      `json:"source,omitempty"`   // inbox_peek：调用方自报来源——hook（编辑器 hook 的轮询）/ check（安装检查）；智能体自己调用时不用填
 	// inbox_peek（source=hook）：hook 所在的 Cursor 对话编号。对话被 Hub 发起的运行认领时，提醒要查认领它的工作流的收件箱（#182）。
 	ConversationID string `json:"conversation_id,omitempty"`
+	// inbox_peek（source=hook，stop 事件）：编辑器报告的「这一轮已经被追问过几次」（#376）。有它表示新版 hook 请服务端决定
+	// 要不要再拦一次（回复里的 stop_followup）；没有它就是旧版 hook，只看 stop_message。
+	LoopCount *looseInt `json:"loop_count,omitempty"`
 }
 
 func (s *Server) handleWorkflowContext(ctx context.Context, raw json.RawMessage) (any, error) {

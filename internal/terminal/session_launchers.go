@@ -47,6 +47,11 @@ type SessionLauncherView struct {
 	Mode    string `json:"mode,omitempty"`
 	Model   string `json:"model,omitempty"`
 	Posture string `json:"posture"`
+	// Engine 是这个预设用的引擎（#384）：sdk = Cursor SDK 垫片；CLI 引擎为空（不输出）。
+	Engine string `json:"engine,omitempty"`
+	// KeyHub 为真表示这个预设的 Cursor API Key 由 Hub 保管、运行时凭一次性票据取（#384 二期）；其余预设不输出。
+	// Command 里的票据只是占位（真票据在提交运行的那一刻才签发）。
+	KeyHub bool `json:"key_hub,omitempty"`
 	// MaxRunSeconds 是这次运行的最长运行时间（秒）。
 	MaxRunSeconds int `json:"max_run_seconds"`
 	// Command 是拼出的整行命令（只读预览；缺对话编号时为空）。
@@ -174,7 +179,7 @@ func (g *guardService) sessionLauncherOf(ctx context.Context, p store.TerminalLa
 	pin := g.inspectLauncher(ctx, p, now)
 	it := SessionLauncherView{
 		ID: p.ID, Name: p.Name, Host: p.Host, HostTitle: p.Host, Dir: p.Dir, ConversationID: pin.conv, Mode: pin.modeName(),
-		Model: pin.run.Model, Posture: pin.run.EffectivePosture(), MaxRunSeconds: pin.maxRunSec,
+		Model: pin.run.Model, Posture: pin.run.EffectivePosture(), Engine: engineTag(pin.run), KeyHub: keyHubOf(pin.run), MaxRunSeconds: pin.maxRunSec,
 		Command: pin.command, Warnings: pin.warnings, CanRun: len(pin.errs) == 0,
 	}
 	if pin.host != nil {
@@ -183,7 +188,7 @@ func (g *guardService) sessionLauncherOf(ctx context.Context, p store.TerminalLa
 			it.Warnings = append(it.Warnings, "这台主机的执行模式是「需批准」：运行会先停在待批准，要到 ExecMesh 里批准之后才会开始")
 		}
 	}
-	if it.Posture == store.HeadlessPostureAllowlist {
+	if it.Posture == store.HeadlessPostureAllowlist && !pin.run.IsSDK() { // 白名单是 CLI 的概念，SDK 引擎不适用
 		it.Warnings = append(it.Warnings, allowlistRunWarning)
 	}
 	for _, e := range pin.errs {
@@ -203,8 +208,8 @@ func (g *guardService) sessionLauncherOf(ctx context.Context, p store.TerminalLa
 func (g *guardService) suggestSessionLauncher(in *sessionRunInspect, v *SessionLaunchersView, launchers []store.TerminalLauncher) {
 	// 原因文字都在这里写：会话页运行接口（session-run）的提示是写给接口调用方的（让请求带上 dir / conversation_id），不适合直接放进预设界面。
 	switch {
-	case len(launchers) >= store.MaxTerminalLaunchers:
-		v.Reason = fmt.Sprintf("启动预设已经有 %d 个（到上限了）：先删掉一个不用的，再为这个会话创建续聊预设", store.MaxTerminalLaunchers)
+	case len(launchers) >= g.h.store.TerminalLauncherLimit():
+		v.Reason = fmt.Sprintf("启动预设已经有 %d 个，到了防自动化失控的安全上限：先删掉不用的，再为这个会话创建续聊预设", len(launchers))
 		return
 	case v.Dir == "":
 		if d := strings.TrimSpace(in.dir); d != "" {

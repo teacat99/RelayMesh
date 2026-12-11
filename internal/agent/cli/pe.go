@@ -77,7 +77,7 @@ func copyAsGUI(src, dst string) error {
 		cleanup()
 		return err
 	}
-	if err := os.Rename(name, dst); err != nil {
+	if err := renameReplace(name, dst); err != nil {
 		cleanup()
 		return err
 	}

@@ -24,6 +24,7 @@ import {
   stripScreenControls,
   toAsciicast,
   toPlainText,
+  unreadableRecordText,
   type Item,
   type RecSegInfo,
 } from './record'
@@ -285,6 +286,30 @@ describe('记录描述与文案', () => {
     assert.equal(endReasonLabel('weird'), 'weird')
     assert.equal(gapReasonLabel('disk_low'), '磁盘剩余空间不足')
     assert.equal(gapReasonLabel(''), '原因不明')
+  })
+
+  it('加密策略缺口（#329）有自己的中文说明，不显示成裸代码', () => {
+    const label = gapReasonLabel('enc_policy')
+    assert.notEqual(label, 'enc_policy')
+    assert.match(label, /加密/)
+    assert.match(label, /暂停/)
+  })
+
+  it('加密记录解不开：按原因说清楚该怎么办，且不建议下载原始文件（下载同样要经 Hub 解密）', () => {
+    const noKey = unreadableRecordText('这段记录已加密，当前 Hub 没有可用的记录密钥，解不开', 'no_key')
+    assert.match(noKey, /RELAYMESH_RECORD_KEY/)
+    assert.match(noKey, /keys\/records\.key/)
+    const mismatch = unreadableRecordText('这段记录已加密，当前 Hub 的记录密钥与加密它时用的不是同一把，解不开。', 'key_mismatch')
+    assert.match(mismatch, /指纹/)
+    assert.match(mismatch, /不要用新密钥覆盖旧密钥/)
+    assert.doesNotMatch(mismatch, /。。/)
+    const corrupt = unreadableRecordText('这段记录已加密，解密校验没有通过，解不开', 'corrupt')
+    assert.match(corrupt, /不要覆盖或清理主机上的记录目录/)
+    // 未知原因同样走保守的说明；任何一种都不建议下载。
+    for (const text of [noKey, mismatch, corrupt, unreadableRecordText('x', undefined), unreadableRecordText('x', 42)]) {
+      assert.doesNotMatch(text, /下载/)
+    }
+    assert.match(unreadableRecordText('x', 'whatever'), /保留原文件/)
   })
 
   it('录制状态文案', () => {

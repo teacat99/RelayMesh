@@ -640,11 +640,14 @@ func TestShutdownClosesEverythingGracefully(t *testing.T) {
 }
 
 func TestWebSocketsSurviveHTTPServerTimeouts(t *testing.T) {
-	// 生产服务器 ReadTimeout=30s / WriteTimeout=600s；这里缩到 300ms 验证被劫持的 WebSocket 不受它们影响。
-	e := newTestEnv(t, withHTTPTimeouts(300*time.Millisecond, 300*time.Millisecond))
+	// 生产服务器 ReadTimeout=30s / WriteTimeout=600s；这里缩到 3 秒验证被劫持的 WebSocket 不受它们影响。
+	// 不能缩得太短：读超时同时是空闲连接的回收时间（IdleTimeout 默认取它），而准备阶段的几个请求之间会隔上几百毫秒；
+	// 负载高时（-race、同时跑着一大堆包）服务器先关掉了客户端正要复用的连接，POST 就拿到 EOF——原来的 300ms
+	// 在两份并发预检里各栽过一次。
+	e := newTestEnv(t, withHTTPTimeouts(3*time.Second, 3*time.Second))
 	s := e.attachedSession(0)
 
-	time.Sleep(900 * time.Millisecond) // 超过读 / 写超时的 3 倍
+	time.Sleep(4 * time.Second) // 超过读 / 写超时：被劫持的连接若还受它们管，到这时已经断了
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	if err := s.ws.Write(ctx, websocket.MessageBinary, termproto.EncodeBrowserInput([]byte("still alive"))); err != nil {

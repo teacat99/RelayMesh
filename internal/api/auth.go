@@ -123,15 +123,23 @@ type ChangeCredentialsRequest struct {
 // 会被误判成「无需登录」。此时 ok=false，调用方必须拒绝请求（失败即关闭），而不是放行。
 // 环境变量里有密码时保持既有行为：读取失败仍回退到它，鉴权不会被绕过。
 func (a *AuthHandler) credentialsOrUnavailable(c *gin.Context) (username string, password string, ok bool) {
-	username, password, err := a.EffectiveCredentials(c.Request.Context())
+	username, password, _, ok = a.credentialsStampOrUnavailable(c)
+	return username, password, ok
+}
+
+// credentialsStampOrUnavailable 是 credentialsOrUnavailable 的完整形态：同一次读取里多带回网页登录令牌的「分界线」
+// （Unix 秒，见 store.AuthCredentials.TokensValidAfter）。鉴权中间件用它：每个请求本来就要读一次凭据，
+// 顺带拿到分界线，吊销检查不增加读库次数。
+func (a *AuthHandler) credentialsStampOrUnavailable(c *gin.Context) (username string, password string, validAfter int64, ok bool) {
+	username, password, validAfter, err := a.effectiveCredentialsStamp(c.Request.Context())
 	if err != nil && password == "" {
 		now := time.Now().UnixNano()
 		if last := a.lastCredUnavailableLog.Load(); now-last >= int64(credUnavailableLogEvery) && a.lastCredUnavailableLog.CompareAndSwap(last, now) {
 			log.Printf("[auth] 读取登录凭据失败且没有环境变量兜底，请求按失败即关闭处理（此日志每 %s 最多一条）: %v", credUnavailableLogEvery, err)
 		}
-		return username, "", false
+		return username, "", 0, false
 	}
-	return username, password, true
+	return username, password, validAfter, true
 }
 
 // respondCredentialsUnavailable 统一的「凭据暂不可用」响应：503 而不是 401，让客户端知道这是服务端的暂时故障而不是账号密码错误。
@@ -147,6 +155,13 @@ func respondCredentialsUnavailable(c *gin.Context) {
 // 返回的 error 表示数据库读取或解析失败：此时 username/password 仍是「环境变量兜底值」，
 // 但调用方若据此做安全放行（如终端总闸）必须把 error 当作失败处理。
 func (a *AuthHandler) EffectiveCredentials(ctx context.Context) (username string, password string, err error) {
+	username, password, _, err = a.effectiveCredentialsStamp(ctx)
+	return username, password, err
+}
+
+// effectiveCredentialsStamp 与 EffectiveCredentials 是同一次读取，另外带回网页登录令牌的「分界线」
+// （Unix 秒，见 store.AuthCredentials.TokensValidAfter；库里没有凭据记录、或读取失败时为 0）。
+func (a *AuthHandler) effectiveCredentialsStamp(ctx context.Context) (username string, password string, validAfter int64, err error) {
 	// 默认环境变量值
 	username = a.cfg.WebUsername
 	if username == "" {
@@ -157,7 +172,7 @@ func (a *AuthHandler) EffectiveCredentials(ctx context.Context) (username string
 	if a.store != nil {
 		dbCreds, dbErr := a.store.GetAuthCredentials(ctx)
 		if dbErr != nil {
-			return username, password, dbErr
+			return username, password, 0, dbErr
 		}
 		if dbCreds != nil {
 			if dbCreds.Username != "" {
@@ -166,9 +181,10 @@ func (a *AuthHandler) EffectiveCredentials(ctx context.Context) (username string
 			if dbCreds.Password != "" {
 				password = dbCreds.Password
 			}
+			validAfter = dbCreds.TokensValidAfter
 		}
 	}
-	return username, password, nil
+	return username, password, validAfter, nil
 }
 
 func (a *AuthHandler) Login(c *gin.Context) {
@@ -275,28 +291,47 @@ func (a *AuthHandler) Login(c *gin.Context) {
 func (a *AuthHandler) Status(c *gin.Context) {
 	// 注意：这是匿名可访问的端点，刻意不返回任何终端相关状态（终端是否启用属于登录后才应知道的信息，
 	// 见 GET /api/v1/terminal/status）。
-	effectiveUser, effectivePass, credsOK := a.credentialsOrUnavailable(c)
+	effectiveUser, effectivePass, validAfter, credsOK := a.credentialsStampOrUnavailable(c)
 	isCustomized := false
 	if a.store != nil {
-		if dbCreds, err := a.store.GetAuthCredentials(c.Request.Context()); err == nil && dbCreds != nil {
+		// 「改过」= 库里有账号或密码；重置后留下的只有令牌分界线的墓碑记录不算（见 store.ResetAuthCredentials）。
+		if dbCreds, err := a.store.GetAuthCredentials(c.Request.Context()); err == nil && dbCreds != nil &&
+			(dbCreds.Username != "" || dbCreds.Password != "") {
 			isCustomized = true
 		}
 	}
 
-	c.JSON(http.StatusOK, gin.H{
+	resp := gin.H{
 		// 读不到凭据（且没有环境变量兜底）时按「需要登录」报告：前端据此显示登录框，随后的登录请求会得到明确的 503，
 		// 而不是把一次数据库故障展示成「无需登录」。
 		"auth_required":     effectivePass != "" || !credsOK,
 		"mcp_auth_required": a.cfg.MCPToken != "" || a.cfg.ConfigureToken != "" || a.cfg.ExecutionToken != "",
 		"project_id":        a.cfg.ProjectID,
-		"host_name":         a.cfg.HostName,
-		"current_username":  effectiveUser,
 		"is_customized":     isCustomized,
-		"version":           a.cfg.Version,
+		// 版本号保持匿名可读：部署脚本的健康探测与版本核验、发布门禁、监控都靠它（项目开源，版本号本身不是机密）。
+		"version": a.cfg.Version,
 		// 运行方式：serve（常驻服务）/ stdio（由 AI 客户端拉起的直驱进程）。前端据此调整首次打开的默认布局
 		// （stdio 单窗口时默认收起侧栏）；只是个公开的枚举值，不含任何机密。
 		"run_mode": runModeName(a.cfg.Mode),
-	})
+	}
+	// 管理员用户名与本机主机名只给已登录的人（#366）：此前匿名返回用户名，等于替猜口令的人省掉一半工作。
+	// 没有设置口令（免密模式）时没有「登录」可言，照旧返回，保持兼容。
+	if credsOK && (effectivePass == "" || a.requestHasValidToken(c, validAfter)) {
+		resp["host_name"] = a.cfg.HostName
+		resp["current_username"] = effectiveUser
+	}
+	c.JSON(http.StatusOK, resp)
+}
+
+// requestHasValidToken 判断请求头里是否带着一个有效、且没有被口令改动吊销的网页登录 JWT（只看 Authorization 头）。
+// 供匿名端点按「登录与否」决定多给不多给一点信息；不影响请求本身的放行与否。
+func (a *AuthHandler) requestHasValidToken(c *gin.Context, validAfter int64) bool {
+	authHeader := c.GetHeader("Authorization")
+	if !strings.HasPrefix(authHeader, "Bearer ") {
+		return false
+	}
+	claims, ok := a.parseJWT(strings.TrimPrefix(authHeader, "Bearer "))
+	return ok && !tokenRevoked(claims, validAfter)
 }
 
 // runModeName 把配置里的运行方式规整成对外公开的两个取值，未知或空都按 serve。
@@ -423,8 +458,31 @@ func (a *AuthHandler) ClearAllBlockedIPs(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"status": "ok", "message": "all blocked ips cleared"})
 }
 
-// VerifyJWTToken 校验 JWT 并返回 claims
+// VerifyJWTToken 校验 JWT（签名、算法、有效期），并核对改 / 重置口令之后的吊销分界线，返回 claims。
+// 分界线要读一次库（单行查询）；库读不到且没有环境变量口令兜底时按失败即关闭处理，令牌不放行
+// （与 credentialsOrUnavailable 同一口径）。鉴权中间件在同一次读凭据时已经拿到分界线，直接用
+// parseJWT + tokenRevoked，不走这里；终端等其它调用方走这里。
 func (a *AuthHandler) VerifyJWTToken(tokenString string) (*jwt.MapClaims, bool) {
+	claims, ok := a.parseJWT(tokenString)
+	if !ok {
+		return nil, false
+	}
+	if a.store != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_, password, validAfter, err := a.effectiveCredentialsStamp(ctx)
+		if err != nil && password == "" {
+			return nil, false
+		}
+		if tokenRevoked(claims, validAfter) {
+			return nil, false
+		}
+	}
+	return claims, true
+}
+
+// parseJWT 只做密码学与有效期校验，不查库。
+func (a *AuthHandler) parseJWT(tokenString string) (*jwt.MapClaims, bool) {
 	// 只接受本系统签发所用的 HS256，杜绝算法混淆（如声明为 none / 非对称算法）。
 	token, err := jwt.Parse(tokenString, func(t *jwt.Token) (interface{}, error) {
 		return []byte(a.cfg.JWTSecret), nil
@@ -435,6 +493,18 @@ func (a *AuthHandler) VerifyJWTToken(tokenString string) (*jwt.MapClaims, bool) 
 		}
 	}
 	return nil, false
+}
+
+// tokenRevoked 判断一个已通过签名校验的令牌是否被口令改动吊销：分界线（validAfter，Unix 秒）大于 0 时，
+// 签发时间（iat）早于它的令牌作废；没有 iat 的令牌无法证明自己晚于分界线，同样作废。
+// 分界线为 0（从来没改过口令，或口令只来自环境变量）时不吊销任何令牌，部署本身不会把已登录的人踢下线。
+// 改口令那一刻签发的新令牌 iat 与分界线同一秒（>= 不吊销），当前会话照常继续。
+func tokenRevoked(claims *jwt.MapClaims, validAfter int64) bool {
+	if validAfter <= 0 {
+		return false
+	}
+	iat, _ := (*claims)["iat"].(float64)
+	return int64(iat) < validAfter
 }
 
 // VerifyHumanJWT 只认「Web 登录签发的管理员 JWT」：不接受 MCP 令牌、凭据库令牌或任何其他来源。
@@ -533,7 +603,7 @@ func (a *AuthHandler) StreamMiddleware() gin.HandlerFunc {
 
 func (a *AuthHandler) authMiddleware(stream bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		_, currentPass, credsOK := a.credentialsOrUnavailable(c)
+		_, currentPass, validAfter, credsOK := a.credentialsStampOrUnavailable(c)
 		if !credsOK {
 			respondCredentialsUnavailable(c)
 			return
@@ -570,8 +640,9 @@ func (a *AuthHandler) authMiddleware(stream bool) gin.HandlerFunc {
 			}
 		}
 
-		// 校验 JWT 并支持 D-160 响应头静默滑动延期 (Sliding Expiration)
-		if claims, ok := a.VerifyJWTToken(tokenString); ok {
+		// 校验 JWT 并支持 D-160 响应头静默滑动延期 (Sliding Expiration)；
+		// 改 / 重置口令之前签发的令牌（iat 早于分界线）不放行，也不会被续期（#366）。
+		if claims, ok := a.parseJWT(tokenString); ok && !tokenRevoked(claims, validAfter) {
 			if sub, _ := (*claims)["sub"].(string); sub != "" {
 				c.Set("auth_subject", sub)
 			}

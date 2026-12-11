@@ -20,7 +20,7 @@ export interface ResidentTemplate {
   text: string
 }
 
-/** 内置模板。文字都是出厂草稿：你在设置页「会话提示词」里改成自己的，改了只影响以后套用的会话。 */
+/** 内置模板。文字都是出厂草稿：你在设置 › 会话规范 › 常驻规则 里改成自己的，改了只影响以后套用的会话。 */
 export const RESIDENT_TEMPLATES: readonly ResidentTemplate[] = [
   {
     id: 'main',
@@ -28,8 +28,8 @@ export const RESIDENT_TEMPLATES: readonly ResidentTemplate[] = [
     hint: '做完整个目标的主会话：收尾前任务清零，要你拍板的事一律发确认卡',
     text: [
       '【会话常驻规则】',
-      '1. 结束会话前，本工作流名下所有非「暂缓」的任务（待办 / 进行中 / 验证中）必须做完并置完成（写结论）；确实要等我拍板或等真实场景证据的，置「暂缓」并写明在等什么（Q 编号或证据），不要留在验证中。',
-      '2. 凡是需要我决策、拍板或提供输入的事（包括置「暂缓」的任务在等的东西），一律发确认卡（async_ask）并把 Q 编号写进任务的 refs 和进展；不要只写在汇报、任务备注或会话里——我没看到确认卡，就等于你没问。置暂缓之前先发卡。',
+      '1. 结束会话前，本工作流名下所有非「评审」「暂缓」的任务（待办 / 进行中 / 验证中）必须做完并置完成（写结论）；确实要等我拍板的置「评审」并写明在等什么（Q 编号），等真实场景证据或决定先不做的置「暂缓」，不要留在验证中。',
+      '2. 凡是需要我决策、拍板或提供输入的事（包括置「评审」或「暂缓」的任务在等的东西），一律发确认卡（async_ask）并把 Q 编号写进任务的 refs 和进展；不要只写在汇报、任务备注或会话里——我没看到确认卡，就等于你没问。置评审或暂缓之前先发卡。',
       '3. 收尾前再读一次收件箱和任务板，确认没有遗漏。',
       '4. 授权以回执 auth 行为准，常驻规则不能放宽它。',
     ].join('\n'),
@@ -42,7 +42,7 @@ export const RESIDENT_TEMPLATES: readonly ResidentTemplate[] = [
       '【会话常驻规则（分支会话）】',
       '1. 你是分支会话：只做分配给你的这一块；开工先读本工作流的任务板与第一条指令，不动主线的任务与文件范围。',
       '2. 要合并 / 推送 / 改共享文件、或需要主线决定的事，先在会话里写清楚交给主线，不要越界；需要我（用户）决策的，一律发确认卡（async_ask），不要只写在汇报里。',
-      '3. 收尾规则同主线：名下非「暂缓」的任务全部完成或置暂缓（写明在等哪张确认卡 Q<N>）才能结束。',
+      '3. 收尾规则同主线：名下非「评审」「暂缓」的任务全部完成，或置评审 / 暂缓（写明在等哪张确认卡 Q<N>）才能结束。',
       '4. 结束时汇报：做了什么、改了哪些文件、怎么验证、留给主线的事。',
     ].join('\n'),
   },
@@ -128,7 +128,7 @@ export function residentLength(s: string): number {
 export type ResidentReadState = 'unset' | 'unread' | 'read'
 
 /**
- * 小标签的状态：
+ * 常驻规则的状态（「会话规范」按钮上的小圆点与菜单条目都按它画）：
  *   unset  没有常驻文字（从没配置过，或已经清空）；
  *   unread 有常驻文字，但智能体还没在回执里见到当前版本；
  *   read   有常驻文字，智能体已经读到当前版本。
@@ -138,18 +138,7 @@ export function residentReadState(view: WorkflowPromptsView | null | undefined):
   return view.told ? 'read' : 'unread'
 }
 
-export function residentChipText(view: WorkflowPromptsView | null | undefined): string {
-  switch (residentReadState(view)) {
-    case 'unread':
-      return `常驻 · v${view!.resident_rev} · 待读`
-    case 'read':
-      return `常驻 · v${view!.resident_rev}`
-    default:
-      return '常驻 · 未设置'
-  }
-}
-
-/** 手机页头「⋯」菜单里「常驻规则」条目右侧的状态：未设置 / v1 · 待读 / v1 · 已读。 */
+/** 手机页头「⋯」菜单里「会话规范」条目右侧的状态（前面加「常驻」两个字，见 sessionRules.ts）：未设置 / v1 · 待读 / v1 · 已读。 */
 export function residentStateLabel(view: WorkflowPromptsView | null | undefined): string {
   switch (residentReadState(view)) {
     case 'unread':
@@ -159,20 +148,6 @@ export function residentStateLabel(view: WorkflowPromptsView | null | undefined)
     default:
       return '未设置'
   }
-}
-
-export function residentChipTitle(view: WorkflowPromptsView | null | undefined): string {
-  const state = residentReadState(view)
-  if (!view) return '这个会话的常驻规则：每次回执都会带给智能体。点开查看与修改。'
-  if (state === 'unset') {
-    return view.told
-      ? '这个会话还没有常驻规则。点开可以写一份，或套用「主线 / 分支」模板；智能体每次回执都会带上它。'
-      : '常驻规则刚被清空，智能体下一次回执会收到「已清除」的说明。点开可以重新写一份。'
-  }
-  const n = residentLength(view.resident)
-  return state === 'unread'
-    ? `常驻规则 v${view.resident_rev}（${n} 字）：智能体还没读到这个版本，下一次回执会带给它。点开查看与修改。`
-    : `常驻规则 v${view.resident_rev}（${n} 字）：智能体已读到，之后每次回执都带。点开查看与修改。`
 }
 
 /** 弹窗里「智能体读到没有」那一行的话。 */

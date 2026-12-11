@@ -192,6 +192,7 @@ type taskSpec struct {
 	User        string // DOMAIN\user（仅用户级）
 	Highest     bool   // 仅用户级：以最高权限运行（管理员账户登录时带完整管理员令牌，且无 UAC 弹窗）；false 为最低权限
 	OnDemand    bool   // true：没有任何触发器，只能被 /Run 手动启动（远程卸载用的一次性任务）
+	StartOnly   bool   // true：只有开机（用户级为登录）触发器，没有看门狗的定时重复触发——升级器用，只为让主机重启后补跑一次；OnDemand 为真时无效
 	Command     string // 要启动的可执行文件（绝对路径）
 	Arguments   string // 已按 Windows 规则引用好的参数串
 	Start       time.Time
@@ -228,7 +229,9 @@ func renderTaskXML(s taskSpec) string {
 		} else {
 			fmt.Fprintf(&b, "    <LogonTrigger>\n      <Enabled>true</Enabled>\n      <UserId>%s</UserId>\n    </LogonTrigger>\n", xmlText(s.User))
 		}
-		fmt.Fprintf(&b, "    <TimeTrigger>\n      <Repetition>\n        <Interval>%s</Interval>\n      </Repetition>\n      <StartBoundary>%s</StartBoundary>\n      <Enabled>true</Enabled>\n    </TimeTrigger>\n", winWatchdogEvery, start)
+		if !s.StartOnly { // 看门狗：定时重复触发，进程没了就拉起来；一次性的升级器不要它
+			fmt.Fprintf(&b, "    <TimeTrigger>\n      <Repetition>\n        <Interval>%s</Interval>\n      </Repetition>\n      <StartBoundary>%s</StartBoundary>\n      <Enabled>true</Enabled>\n    </TimeTrigger>\n", winWatchdogEvery, start)
+		}
 		b.WriteString("  </Triggers>\n")
 	}
 
@@ -412,7 +415,7 @@ func doInstallWindows(env Env, c common, w winOps) (winInstallResult, error) {
 			// 正在运行的守护进程持有着它的映像文件（也不该被打断）：保留当前版本，新版本留待 holder restart。
 			iv := w.invocation()
 			res.Notes = append(res.Notes, "会话守护进程正在运行，安装保留了它当前的可执行文件与启动参数（替换它会结束其中的会话）。"+
-				"想换上新版本 / 新配置时，在合适的时机"+iv.restartAction(env, res.BinPath, ""))
+				"想换上新版本 / 新配置时，在合适的时机"+iv.restartAction(env, res.BinPath, holder.SocketPath(res.DataDir)))
 		} else if err := copyAsGUI(res.BinPath, res.HolderTaskBinPath); err != nil {
 			return res, fmt.Errorf("生成守护进程的无窗口版本失败: %w", err)
 		}
@@ -564,6 +567,17 @@ func doUninstallWindows(env Env, c common, purge bool, cfg resolved, w winOps) (
 	if _, err := w.run("schtasks", "/Query", "/TN", oneShot); err == nil {
 		_, _ = w.run("schtasks", "/Delete", "/TN", oneShot, "/F")
 	}
+	// Web 一键升级留下的东西：升级结束时升级器会自己删掉任务与映像、备份也会清理，只有升级器被打断才会残留。
+	// 卸载要把它们收拾干净，否则安装目录删不空；若升级器恰好还在运行，先结束它并等它退出（映像才删得掉）。
+	updTask, updBin := winUpdaterTaskName(scope), winUpdaterImagePath(scope, name)
+	if _, err := w.run("schtasks", "/Query", "/TN", updTask); err == nil {
+		res.Commands = append(res.Commands, "schtasks /End /TN "+updTask, "schtasks /Delete /TN "+updTask+" /F")
+		_, _ = w.run("schtasks", "/End", "/TN", updTask)
+		w.waitGone(updBin, 8*time.Second)
+		if _, err := w.run("schtasks", "/Delete", "/TN", updTask, "/F"); err == nil {
+			res.Removed = append(res.Removed, "计划任务 "+updTask)
+		}
+	}
 	// 守护进程不是由计划任务直接管理的情形（例如任务已被手动删除，但进程还在）：仍要结束，否则映像文件删不掉。
 	if w.procs != nil && len(w.procs(holderBin)) > 0 {
 		_, _ = w.run("schtasks", "/End", "/TN", scope.holderTaskName)
@@ -575,7 +589,9 @@ func doUninstallWindows(env Env, c common, purge bool, cfg resolved, w winOps) (
 		remove = removeOrMoveAside
 	}
 	var movedAside []string
-	for _, p := range []string{guiBin, holderBin, conBin} {
+	// 后五个只在升级或重启守护进程过后才会有：升级器映像、Agent 两个映像的备份、换上之前的临时文件、
+	// 守护进程映像的备份（holder restart 换映像时留下，#364）。
+	for _, p := range []string{guiBin, holderBin, conBin, updBin, guiBin + prevSuffix, conBin + prevSuffix, guiBin + winNewImageSuffix, holderBin + prevSuffix} {
 		if removed, moved := remove(p); removed {
 			res.Found = true
 			if moved {
@@ -588,11 +604,14 @@ func doUninstallWindows(env Env, c common, purge bool, cfg resolved, w winOps) (
 	cleanStaleBinaries(scope.binDir)
 	_ = os.Remove(scope.binDir) // 只有目录已空才会成功
 
+	dataDir := c.dataDir
+	if dataDir == "" {
+		dataDir = scope.dataDir
+	}
+	// 升级机制的产物跟着程序走，每次卸载都清（不论 --purge）：升级目录与升级器日志（#343 F8；三个映像的 .prev 备份在上面已删）。
+	removeUpgradeArtifacts(&res, dataDir)
+
 	if purge {
-		dataDir := c.dataDir
-		if dataDir == "" {
-			dataDir = scope.dataDir
-		}
 		if err := agent.RemoveIdentity(dataDir); err != nil {
 			return res, err
 		}
@@ -610,6 +629,8 @@ func doUninstallWindows(env Env, c common, purge bool, cfg resolved, w winOps) (
 				res.Removed = append(res.Removed, p)
 			}
 		}
+		// Agent 在数据目录里创建的其余已知内容：同意标记与设置、GUI 唤醒的文件、命令输出、终端记录、SSH 网关的密钥与凭据。
+		purgeData(&res, dataDir)
 		_ = os.Remove(dataDir)
 		_ = os.Remove(filepath.Dir(dataDir)) // RelayMesh 上级目录，空了才会成功
 	}

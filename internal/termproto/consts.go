@@ -148,3 +148,19 @@ const (
 	KindPersistent = "persistent"
 	KindTemporary  = "temporary"
 )
+
+// Agent 的运行环境（hello.meta.env，自报，只用于界面徽标与提示，不参与任何授权判断）。
+// 空串表示「没有声明」（旧版本，或普通的 Linux / macOS / Windows 主机）；新的取值要先加到这里，Sanitized 只放行已知的。
+const (
+	// EnvAndroid：Agent 运行在 Android App 的进程里（原生 Agent，评估见 #355）。
+	// 在 Android 上的 Linux 用户空间（Termux / DroidDeck）里运行的 linux-arm64 Agent 不属于它。
+	EnvAndroid = "android"
+)
+
+// Agent 的权限提供者（hello.meta.prov，自报）：本机上这个 Agent 用什么身份执行命令。
+// 只在 Env 非空时有意义；它由本机的使用者选择，Hub 没有任何接口能改，也不会因为它放宽任何授权。
+const (
+	ProvNative  = "native"  // App 自己的身份（无需 root / Shizuku）
+	ProvShizuku = "shizuku" // 经 Shizuku 的 shell 身份（预留，阶段 2）
+	ProvSU      = "su"      // 经 su / Magisk / KernelSU 的 root 身份（预留，阶段 2）
+)

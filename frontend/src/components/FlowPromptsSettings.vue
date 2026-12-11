@@ -1,36 +1,19 @@
 <script setup lang="ts">
-import { ref } from 'vue'
-import { useSettingsStore, DEFAULT_SERVER_INSTRUCTIONS, type FlowPromptsConfig } from '../stores/settings'
+// 同步 1:1 的两段回执提示词（#374 拆分后只剩这两段）：智能体阻塞等你回复时，等待轮询与反馈超时两种回执里的指令。
+// 原来这张卡还装着「MCP 服务指引」，它两种模式都读，已经拆到 settings/ServerInstructionsCard.vue 放进「共用」一组；
+// 「恢复默认」也跟着拆开：这里只清空这两段自定义提示词，不再顺带重置服务指引。
+import { useSettingsStore } from '../stores/settings'
 import {
   RotateCcw,
   Clock,
   PauseCircle,
-  FileText,
-  Radio,
-  HelpCircle,
-  ChevronDown,
-  ChevronRight,
-  ShieldCheck
+  FileText
 } from 'lucide-vue-next'
-import Button from './ui/button/Button.vue'
 
 const settingsStore = useSettingsStore()
-const isOpen = ref(false)
 
-const PLACEHOLDER_HINTS: Record<string, string> = {
-  'online.waitPollPrompt': '留空使用系统默认：调用 AwaitShell 等待 → continue_feedback_session 轮询 → 按 === 标记 === 判断下一步',
-  'online.exhaustedPrompt': '留空使用系统默认：终端盘点清理 → 汇总进度 → 通过 interactive_feedback 汇报最终状态',
-}
-
-function handleServerInstructionsChange(value: string) {
-  settingsStore.settings.serverInstructions = value
-  settingsStore.triggerSaveStatus()
-}
-
-function handleResetServerInstructions() {
-  settingsStore.resetServerInstructions()
-}
-
+// 输入时只改内存里的值（下面「默认提示词（只读）」随之显示 / 隐藏）；输入框提交（失焦）时才真正保存，与设置页里其它文本框一致（@change → updateSettings）。
+// 原来这里调的是 triggerSaveStatus：它只翻「已自动保存」的指示，并不保存——改了提示词、没动别的设置就刷新，改动会丢（#374 的 e2e 抓到）。
 function handlePromptChange(section: 'online', key: string, value: string) {
   if (!settingsStore.settings.flowPrompts) {
     settingsStore.settings.flowPrompts = {
@@ -41,24 +24,20 @@ function handlePromptChange(section: 'online', key: string, value: string) {
     (settingsStore.settings.flowPrompts as any)[section] = {}
   }
   (settingsStore.settings.flowPrompts[section] as any)[key] = value
-  settingsStore.triggerSaveStatus()
+}
+
+function commitPrompts() {
+  settingsStore.updateSettings({ flowPrompts: settingsStore.settings.flowPrompts })
 }
 
 function insertVariable(section: 'online', key: string, variableName: string) {
   const current = (settingsStore.settings.flowPrompts?.[section] as any)?.[key] || ''
   handlePromptChange(section, key, current + `{${variableName}}`)
+  commitPrompts()
 }
 
-function handleResetAllPrompts() {
-  settingsStore.settings.flowPrompts = {
-    online: { waitPollPrompt: '', exhaustedPrompt: '' }
-  }
-  settingsStore.settings.serverInstructions = DEFAULT_SERVER_INSTRUCTIONS
-  settingsStore.triggerSaveStatus()
-}
-
-function getPlaceholder(section: string, key: string): string {
-  return PLACEHOLDER_HINTS[`${section}.${key}`] || '留空使用系统默认提示词'
+function handleResetSyncPrompts() {
+  settingsStore.resetFlowPrompts('online')
 }
 
 const DEFAULT_FLOW_PROMPTS: Record<string, string> = {
@@ -77,82 +56,34 @@ function isPromptEmpty(section: 'online', key: string): boolean {
 </script>
 
 <template>
-  <div class="rounded-xs border border-border/80 bg-card/40 font-mono text-xs">
-    <!-- Header (collapsible toggle) -->
-    <button
-      type="button"
-      class="w-full flex items-center gap-2 p-4 pb-3 text-left cursor-pointer hover:bg-muted/30 transition-colors select-none"
-      @click="isOpen = !isOpen"
-    >
-      <component :is="isOpen ? ChevronDown : ChevronRight" class="w-3.5 h-3.5 text-muted-foreground shrink-0 transition-transform" />
+  <div class="rounded-xs border border-border/80 bg-card/40 font-mono text-xs" data-testid="sync-prompts-card">
+    <div class="flex items-center gap-2 p-4 pb-3 border-b border-border/70">
       <FileText class="w-3.5 h-3.5 text-foreground shrink-0" />
       <div class="flex-1 min-w-0">
-        <span class="font-bold text-xs sm:text-sm text-foreground tracking-tight">状态流转系统提示词配置 (System Prompts)</span>
+        <span class="font-bold text-xs sm:text-sm text-foreground tracking-tight">同步等待提示词 (Sync Prompts)</span>
         <p class="text-[10px] text-muted-foreground font-sans mt-0.5">
-          精细化定义 AI 客户端在等待你回复、以及反馈超时的时候收到的系统回执指令
+          智能体阻塞等你回复时收到的两种回执指令：等待轮询、反馈超时。异步对话里不阻塞的汇报用不到它们
         </p>
       </div>
-      <span
-        class="shrink-0 px-2 py-0.5 rounded-sm text-[10px] font-mono text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
-        title="清空所有自定义提示词，恢复为系统默认"
-        @click.stop="handleResetAllPrompts"
+      <button
+        type="button"
+        class="shrink-0 flex items-center gap-1 px-2 py-0.5 rounded-sm text-[10px] font-mono text-muted-foreground hover:text-foreground hover:bg-muted transition-colors cursor-pointer"
+        title="清空这两段自定义提示词，恢复为系统默认（不影响 MCP 服务指引）"
+        data-testid="sync-prompts-reset"
+        @click="handleResetSyncPrompts"
       >
-        <RotateCcw class="w-3 h-3 inline-block" />
-      </span>
-    </button>
+        <RotateCcw class="w-3 h-3" />
+        <span>恢复默认</span>
+      </button>
+    </div>
 
-    <div v-show="isOpen" class="space-y-4 px-4 pb-4 border-t border-border/70 pt-3">
-      <!-- 0. MCP 协议层系统治理指令 (Server Instructions) -->
-      <div class="space-y-3 pb-3 border-b border-border/60">
-        <div class="flex items-center justify-between gap-1.5 text-xs font-bold text-foreground">
-          <div class="flex items-center gap-1.5">
-            <ShieldCheck class="w-3.5 h-3.5 text-indigo-500 shrink-0" />
-            <span>00 · MCP 协议层系统治理指令 (Server Instructions)</span>
-          </div>
-          <button
-            type="button"
-            class="text-[10px] font-mono px-2 py-0.5 rounded-2xs bg-muted/80 text-foreground border border-border/80 hover:bg-muted cursor-pointer flex items-center gap-1 transition-colors"
-            @click="handleResetServerInstructions"
-            title="恢复官方推荐默认治理指令"
-          >
-            <RotateCcw class="w-2.5 h-2.5" />
-            <span>恢复默认</span>
-          </button>
-        </div>
-
-        <div class="p-3 rounded-xs border border-border/80 bg-background space-y-2">
-          <div class="text-[11px] text-muted-foreground leading-relaxed">
-            AI 智能体连接 RelayMesh 时通过 MCP 协议握手（<code class="text-primary font-mono text-[10px] bg-muted/60 px-1 py-0.5 rounded-2xs">initialize.instructions</code>）自动注入的全局最高行为准则。涵盖自然中文表达、C-PLAN/C-RT 工程纪律、反馈交互契约、阶段行为约束与高危操作硬停底线。
-          </div>
-
-          <textarea
-            :value="settingsStore.settings.serverInstructions"
-            class="w-full text-xs font-mono p-2.5 rounded-xs bg-card border border-border/80 focus:border-primary focus:outline-none transition-colors resize-y min-h-[140px] leading-relaxed text-foreground placeholder:text-muted-foreground/50"
-            rows="8"
-            placeholder="留空则自动回退官方默认指令。保存后将在智能体下次连接握手时生效。"
-            @input="e => handleServerInstructionsChange((e.target as HTMLTextAreaElement).value)"
-          ></textarea>
-
-          <div class="flex items-center justify-between text-[10px] text-muted-foreground">
-            <span>留空自动使用官方推荐指令；修改后无需重启，MCP 客户端重新握手时热更新生效。</span>
-            <span class="font-mono">{{ (settingsStore.settings.serverInstructions || '').length }} 字符</span>
-          </div>
-        </div>
-      </div>
-
-    <!-- 1. 在线交互模式提示词 (Online Mode) -->
-    <div class="space-y-3">
-      <div class="flex items-center gap-1.5 text-xs font-bold text-foreground">
-        <Radio class="w-3.5 h-3.5 text-emerald-500 shrink-0" />
-        <span>01 · 在线模式流转提示词 (Online Prompts)</span>
-      </div>
-
-      <!-- 1.1 等待回执提示词 (wait_instruction / 单次探测等待) -->
+    <div class="space-y-3 p-4">
+      <!-- 等待回执提示词 (wait_instruction / 单次探测等待) -->
       <div class="p-3 rounded-xs border border-border/80 bg-background space-y-2">
         <div class="flex flex-wrap items-center justify-between gap-1.5">
           <label class="text-xs font-bold text-foreground flex items-center gap-1.5">
             <Clock class="w-3.5 h-3.5 text-muted-foreground" />
-            <span>在线等待轮询提示词 (=== 等待回执 ===)</span>
+            <span>等待轮询提示词 (=== 等待回执 ===)</span>
           </label>
           <div class="flex items-center gap-1">
             <span class="text-[10px] text-muted-foreground">插入变量:</span>
@@ -173,6 +104,7 @@ function isPromptEmpty(section: 'online', key: string): boolean {
           rows="2"
           placeholder="留空则使用默认提示词。输入自定义内容将覆盖默认。"
           @input="e => handlePromptChange('online', 'waitPollPrompt', (e.target as HTMLTextAreaElement).value)"
+          @change="commitPrompts"
         ></textarea>
         <div
           v-if="isPromptEmpty('online', 'waitPollPrompt') && getDefaultPrompt('online', 'waitPollPrompt')"
@@ -183,29 +115,29 @@ function isPromptEmpty(section: 'online', key: string): boolean {
         </div>
       </div>
 
-      <!-- 1.2 反馈超时提示词 (exhausted_instruction / 超限挂起) -->
+      <!-- 反馈超时提示词 (exhausted_instruction / 超限挂起) -->
       <div class="p-3 rounded-xs border border-border/80 bg-background space-y-2">
         <div class="flex flex-wrap items-center justify-between gap-1.5">
           <label class="text-xs font-bold text-foreground flex items-center gap-1.5">
             <PauseCircle class="w-3.5 h-3.5 text-muted-foreground" />
-            <span>在线超限终态提示词 (=== 反馈超时 ===)</span>
+            <span>超限终态提示词 (=== 反馈超时 ===)</span>
           </label>
         </div>
 
-          <textarea
-            :value="settingsStore.settings.flowPrompts?.online?.exhaustedPrompt"
-            class="w-full text-xs font-mono p-2.5 rounded-xs bg-card border border-border/80 focus:border-primary focus:outline-none transition-colors resize-y min-h-[68px] leading-relaxed text-foreground placeholder:text-muted-foreground/50"
-            rows="2"
-            placeholder="留空则使用默认提示词。输入自定义内容将覆盖默认。"
-            @input="e => handlePromptChange('online', 'exhaustedPrompt', (e.target as HTMLTextAreaElement).value)"
-          ></textarea>
-          <div
-            v-if="isPromptEmpty('online', 'exhaustedPrompt') && getDefaultPrompt('online', 'exhaustedPrompt')"
-            class="px-2.5 py-2 rounded-sm border border-border/40 bg-muted/30 text-[11px] font-mono text-muted-foreground leading-relaxed select-text max-h-24 overflow-y-auto whitespace-pre-wrap"
-          >
-            <span class="text-[10px] font-bold uppercase tracking-wider text-muted-foreground/70 block mb-1">默认提示词（只读）</span>
-            {{ getDefaultPrompt('online', 'exhaustedPrompt') }}
-          </div>
+        <textarea
+          :value="settingsStore.settings.flowPrompts?.online?.exhaustedPrompt"
+          class="w-full text-xs font-mono p-2.5 rounded-xs bg-card border border-border/80 focus:border-primary focus:outline-none transition-colors resize-y min-h-[68px] leading-relaxed text-foreground placeholder:text-muted-foreground/50"
+          rows="2"
+          placeholder="留空则使用默认提示词。输入自定义内容将覆盖默认。"
+          @input="e => handlePromptChange('online', 'exhaustedPrompt', (e.target as HTMLTextAreaElement).value)"
+          @change="commitPrompts"
+        ></textarea>
+        <div
+          v-if="isPromptEmpty('online', 'exhaustedPrompt') && getDefaultPrompt('online', 'exhaustedPrompt')"
+          class="px-2.5 py-2 rounded-sm border border-border/40 bg-muted/30 text-[11px] font-mono text-muted-foreground leading-relaxed select-text max-h-24 overflow-y-auto whitespace-pre-wrap"
+        >
+          <span class="text-[10px] font-bold uppercase tracking-wider text-muted-foreground/70 block mb-1">默认提示词（只读）</span>
+          {{ getDefaultPrompt('online', 'exhaustedPrompt') }}
         </div>
       </div>
     </div>

@@ -2,7 +2,8 @@
 // 守护「页脚快捷条里的芯片不因为文字变化而抖」（#197）。
 // 背景：快捷条是一行靠左排的 flex，前面某个芯片的宽度变了，后面所有芯片都会被推着走（窄屏是横滑条，宽屏还可能换行）。
 // 在真实会话里量到两处最频繁的来源：Agent 子活动文字（几秒换一次，宽度差最多十几 em）与收件箱芯片的「hook N 秒前」。
-// 做法：收件箱芯片的随时间变的文字预留固定宽度；Agent 子活动文字当时也预留了（固定 10em 的盒子），但那个盒子带来芯片里的空白
+// #375 起收件箱芯片并进了首个状态条，图标旁的时间改成紧凑写法（3s / 5m / 3h / 99d，最多 3 个字符），预留的是 3ch。
+// 做法：收件箱段的随时间变的文字预留固定宽度；Agent 子活动文字当时也预留了（固定 10em 的盒子），但那个盒子带来芯片里的空白
 // （#222 / #833），用户确认项 Q74 选 b：宁可后面的芯片随文字挪动，也不要空白——所以子活动现在宽度完全跟着文字走，这里守住「不再预留」。
 // 其余芯片的文字按现在的格式宽度本来就不变，这里用断言把「为什么不用预留」钉住，以后谁改了格式让宽度开始变，测试会提醒他补预留。
 import assert from 'node:assert/strict'
@@ -11,8 +12,8 @@ import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import type { InboxConfig, InboxConfigView } from '../api/types'
 import { subText } from './agentState'
-import { INBOX_CHIP_TIMED_TEXT_MIN_EM, inboxChipTextIsTimed, inboxChipView, type InboxChipView } from './inbox'
-import { windowView } from './replyWindow'
+import { INBOX_SEGMENT_TIME_MIN_CH, inboxChipTextIsTimed, inboxChipView, inboxSegmentView, type InboxChipView, type InboxSegmentView } from './inbox'
+import { wrapupChip } from './wrapupGate'
 
 /** 单测是编译到缓存目录里跑的，不能用 import.meta.url 找源码；从当前目录往 frontend/src 找。 */
 function srcDir(): string {
@@ -39,12 +40,14 @@ const cfgView = (over: Partial<InboxConfig> = {}, envOff = false): InboxConfigVi
 }
 const chip = (over: { cfg?: InboxConfigView; hookSeenAt?: string | null }): InboxChipView =>
   inboxChipView({ cfg: over.cfg ?? cfgView(), hookSeenAt: over.hookSeenAt ?? null, activityAt: null, items: [], nowMs: NOW })!
+const segment = (over: { cfg?: InboxConfigView; hookSeenAt?: string | null }): InboxSegmentView =>
+  inboxSegmentView({ cfg: over.cfg ?? cfgView(), hookSeenAt: over.hookSeenAt ?? null, activityAt: null, items: [], nowMs: NOW })!
 
 /** 「hook 来问过」的各种新鲜度：刚刚、秒、分钟、小时、天的边界与最宽的写法。 */
 const AGES_SEC = [0, 3, 5, 9, 10, 59, 60, 61, 599, 600, 3599, 3600, 47 * 3600, 47 * 3600 + 3599, 48 * 3600, 99 * 86400, 100 * 86400]
 const TIMED_TEXT = /^hook (刚刚|\d+ (秒|分钟|小时|天)前)$/
 
-describe('收件箱芯片：随时间变的文字预留固定宽度', () => {
+describe('收件箱段（并入首个状态条，#375）：随时间变的时间预留固定宽度', () => {
   it('inboxChipTextIsTimed 只对「hook 来问过」的三档为真', () => {
     assert.equal(inboxChipTextIsTimed('active'), true)
     assert.equal(inboxChipTextIsTimed('recent'), true)
@@ -73,30 +76,55 @@ describe('收件箱芯片：随时间变的文字预留固定宽度', () => {
     }
   })
 
-  it('预留的宽度装得下最宽的写法，又不浪费一整个字符以上', () => {
-    const widths = AGES_SEC.map(s => widthEm(chip({ hookSeenAt: at(s) }).text))
+  it('状态条上的时间是紧凑写法（#375）：每一档都是「一到两位数字 + 一个字母」，宽度不超过预留的 3ch', () => {
+    // 状态条是 font-mono：每个字符都是 1ch，所以预留 3ch 恰好装下最宽的写法（99d / 59m / 23h / 59s），也不浪费
+    const widths = AGES_SEC.map(s => segment({ hookSeenAt: at(s) }).time.length)
     const widest = Math.max(...widths)
-    assert.ok(widest <= INBOX_CHIP_TIMED_TEXT_MIN_EM, `最宽 ${widest}em 超过预留的 ${INBOX_CHIP_TIMED_TEXT_MIN_EM}em`)
-    assert.ok(INBOX_CHIP_TIMED_TEXT_MIN_EM - widest < 1, `预留 ${INBOX_CHIP_TIMED_TEXT_MIN_EM}em 比最宽的 ${widest}em 宽出一个字符以上`)
-    // 明确点名两个最宽的真实场景：59 分钟前、47 小时前。
-    assert.ok(Math.abs(widthEm('hook 59 分钟前') - 7.8) < 1e-9)
-    assert.ok(widthEm('hook 47 小时前') <= INBOX_CHIP_TIMED_TEXT_MIN_EM)
+    assert.ok(widest <= INBOX_SEGMENT_TIME_MIN_CH, `最宽 ${widest}ch 超过预留的 ${INBOX_SEGMENT_TIME_MIN_CH}ch`)
+    assert.equal(widest, INBOX_SEGMENT_TIME_MIN_CH, '预留比最宽的写法还宽（浪费）')
+    for (const s of AGES_SEC) assert.match(segment({ hookSeenAt: at(s) }).time, /^\d{1,2}[smhd]$/, `${s} 秒前`)
+    // 100 天以上也封顶在 99d，宽度不会再变
+    assert.equal(segment({ hookSeenAt: at(100 * 86400) }).time, '99d')
+    assert.equal(segment({ hookSeenAt: at(5000 * 86400) }).time, '99d')
   })
 
-  it('模板里用的是字面量类名 min-w-[8em]，与常量一致，并且只在 timed 时加', () => {
-    const vue = read('components/feedback/InboxStatusChip.vue')
-    assert.match(vue, new RegExp(`min-w-\\[${INBOX_CHIP_TIMED_TEXT_MIN_EM}em\\]`), '模板里没有与常量一致的 min-w 类名')
-    const line = vue.split('\n').find(l => l.includes('data-testid="inbox-chip-text"')) ?? ''
-    assert.ok(line.includes('inboxChipTextIsTimed(view.level)'), '预留宽度必须由 inboxChipTextIsTimed(view.level) 决定')
-    assert.match(line, /inboxChipTextIsTimed\(view\.level\) \? 'min-w-\[\d+em\]' : ''/, '写法应是条件类名：timed 才加，其余留空')
+  it('模板里用的是字面量类名 min-w-[3ch]，与常量一致，并且只在 timed 时加（Tailwind 只认源码里完整出现的类名）', () => {
+    const vue = read('components/feedback/AgentStatusChip.vue')
+    assert.match(vue, new RegExp(`min-w-\\[${INBOX_SEGMENT_TIME_MIN_CH}ch\\]`), '模板里没有与常量一致的 min-w 类名')
+    const block = vue.slice(vue.indexOf('data-testid="inbox-chip-time"') - 200, vue.indexOf('data-testid="inbox-chip-time"') + 400)
+    assert.ok(/:class="inboxTimeTimed \? 'min-w-\[\d+ch\]' : ''"/.test(block), '写法应是条件类名：timed 才加，其余留空')
+    assert.ok(vue.includes('inboxChipTextIsTimed(inbox.value.level)'), 'timed 必须由 inboxChipTextIsTimed 决定')
   })
 
-  it('预留宽度的盒子里文字必须靠左：不写 text-left 会继承 <button> 默认的居中，盒子两边各空一截（#222 / #833）', () => {
-    const vue = read('components/feedback/InboxStatusChip.vue')
-    const line = vue.split('\n').find(l => l.includes('data-testid="inbox-chip-text"')) ?? ''
-    const m = line.match(/class="([^"]*)"/)
-    assert.ok(m, '找不到收件箱芯片文字的 class')
-    assert.ok(m![1]!.split(/\s+/).includes('text-left'), `收件箱芯片文字缺少 text-left（现有：${m![1]}）`)
+  it('时间文字必须靠左并用等宽数字：不写 text-left 会继承 <button> 默认的居中，盒子两边各空一截（#222 / #833）', () => {
+    const vue = read('components/feedback/AgentStatusChip.vue')
+    const at0 = vue.indexOf('data-testid="inbox-chip-time"')
+    assert.ok(at0 > 0, '找不到收件箱时间的 span')
+    const m = vue.slice(at0, at0 + 300).match(/class="([^"]*)"/)
+    assert.ok(m, '找不到收件箱时间的 class')
+    const classes = m![1]!.split(/\s+/)
+    assert.ok(classes.includes('text-left'), `收件箱时间缺少 text-left（现有：${classes.join(' ')}）`)
+    assert.ok(classes.includes('tabular-nums'), `收件箱时间缺少 tabular-nums（现有：${classes.join(' ')}）`)
+  })
+
+  it('原来独立的 hook 状态条已并入首个状态条：组件文件与输入区里的用法都不在了，收件箱段与浮层小节在 AgentStatusChip 里', () => {
+    assert.ok(!existsSync(join(srcDir(), 'components/feedback/InboxStatusChip.vue')), '独立的 InboxStatusChip 应已删除')
+    assert.ok(!read('components/feedback/FeedbackInputDock.vue').includes('InboxStatusChip'), '输入区里不该再有 InboxStatusChip')
+    const vue = read('components/feedback/AgentStatusChip.vue')
+    assert.ok(vue.includes('data-testid="inbox-chip"'), '收件箱段在首个状态条里')
+    assert.ok(vue.includes('<InboxPanel'), '浮层里接着收件箱一节')
+    assert.ok(existsSync(join(srcDir(), 'components/feedback/InboxPanel.vue')))
+  })
+
+  it('#246 的占位：只在有 Agent 会话时才记住芯片的整体宽度（没有会话时画的是只有收件箱段的小芯片，被记住的话，空会话下次放行前会多出一块空位）', () => {
+    const vue = read('components/feedback/AgentStatusChip.vue')
+    const at0 = vue.indexOf('rememberTimer = setTimeout(')
+    assert.ok(at0 > 0, '找不到记住宽度的定时器')
+    const body = vue.slice(at0, at0 + 900)
+    const guard = body.indexOf('if (!session.value) return')
+    const patch = body.indexOf('patchShellHint(')
+    assert.ok(guard > 0, '记住宽度之前必须先判断有没有 Agent 会话（#375 的 shell-shift 回归：只有收件箱段的小芯片被记成了占位）')
+    assert.ok(patch > guard, '这个判断必须在 patchShellHint 之前')
   })
 })
 
@@ -127,16 +155,17 @@ describe('Agent 状态芯片：子活动文字的宽度完全跟着文字走（Q
   })
 })
 
-describe('回复窗口倒计时的宽度本来就不变（不需要预留，改格式时由这里提醒）', () => {
-  it('回复窗口倒计时：一小时内总是 mm:ss 五个字符', () => {
-    const nowMs = NOW
-    const untilIn = (s: number) => new Date(nowMs + s * 1000).toISOString()
-    for (const s of [1, 9, 10, 59, 60, 61, 599, 600, 3599]) {
-      const v = windowView({ until: untilIn(s) }, nowMs)
-      assert.equal(v.kind, 'running')
-      assert.match(v.text, /^\d\d:\d\d$/, `${s} 秒：${v.text}`)
-    }
-    // 过了一小时才变成 h:mm:ss；这是一次性的档位切换，不是抖动
-    assert.match(windowView({ until: untilIn(3600) }, nowMs).text, /^\d:\d\d:\d\d$/)
+describe('收尾芯片的文字没有随时间变化的部分（不需要预留宽度，改格式时由这里提醒）', () => {
+  it('收尾芯片：文字只在任务 / 收件箱 / 放行事件发生时才变，没有倒计时', () => {
+    const w = (over: Record<string, unknown>) => wrapupChip({ strict_wrapup: true, wrapup: { state: 'blocked', line: '', ...over } as never })!
+    const texts = [
+      w({ state: 'ready' }).text,
+      w({ state: 'released', waived: 12 }).text,
+      ...[1, 9, 10, 99].map(n => w({ pending: n }).text),
+      ...[1, 9, 10, 99].map(n => w({ pending: 0, unread: n }).text),
+    ]
+    for (const t of texts) assert.doesNotMatch(t, /\d:\d\d|倒计时/, `文字里不该有倒计时：${t}`)
+    // 个数最多两位时芯片文字不超过「未完成 99」这个宽度（等宽字体里估算）
+    for (const t of texts) assert.ok(widthEm(t) <= widthEm('未完成 99'), `${t} 比「未完成 99」还宽`)
   })
 })

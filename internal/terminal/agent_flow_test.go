@@ -167,8 +167,9 @@ func TestAgentHandshakeFailures(t *testing.T) {
 	}
 }
 
+// 单来源的并发上限本身（排队关闭：并发满立刻 429，也是 #398 之前的行为）。排队开着时的行为见 preauth_queue_test.go。
 func TestPreAuthConcurrencyCapPerIP(t *testing.T) {
-	e := newTestEnv(t)
+	e := newTestEnv(t, withPreAuthQueueWait(-1))
 	var conns []*websocket.Conn
 	defer func() {
 		for _, c := range conns {
@@ -608,7 +609,7 @@ func TestTemporaryHostIsMemoryOnly(t *testing.T) {
 	}
 	select {
 	case <-a.approved:
-	case <-time.After(3 * time.Second):
+	case <-time.After(slowMachineWait):
 		t.Fatal("临时 Agent 未收到 approved")
 	}
 	if recs, _ := e.store.ListTerminalHosts(t.Context()); len(recs) != 0 {
@@ -626,7 +627,10 @@ func TestTemporaryHostIsMemoryOnly(t *testing.T) {
 	eventually(t, 2*time.Second, "离线", func() bool { return e.hub.onlineAgent(a.code) == nil })
 	e.clock.Advance(3 * time.Minute)
 	b := e.connectEnabled(priv, meta)
-	_ = b
+	// 握手在 Hub 写出 welcome 时就算完成，而 Hub 登记「在线」在这之后：等它登记完再停用。否则停用可能先摘掉
+	// 临时条目、再轮到 bringOnline 发现条目没了，按「临时启用已过期」以 CloseUnknownMachine（4405）关掉这条连接，
+	// 而不是 CloseDisabled；kickAgent 在那一刻也找不到在线的连接，没有机会发出 CloseDisabled。
+	eventually(t, 2*time.Second, "重连的连接在 Hub 登记为在线", func() bool { return e.hub.onlineAgent(b.code) != nil })
 
 	// 禁用 = 移除
 	if res := e.call("POST", "/api/v1/terminal/hosts/"+a.code+"/disable", nil, hdr...); res.Status != 200 {
@@ -657,7 +661,7 @@ func TestTemporaryHostExpires(t *testing.T) {
 	_ = e.call("POST", "/api/v1/terminal/hosts/"+a.code+"/enable", nil, hdr...)
 	select {
 	case <-a.approved:
-	case <-time.After(3 * time.Second):
+	case <-time.After(slowMachineWait):
 		t.Fatal("未收到 approved")
 	}
 	eventually(t, 2*time.Second, "在线", func() bool { return e.hub.onlineAgent(a.code) != nil })

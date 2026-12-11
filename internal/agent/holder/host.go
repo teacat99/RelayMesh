@@ -47,6 +47,9 @@ type HostOptions struct {
 	Exec *ExecOptions
 	Logf func(string, ...any)
 	Now  func() time.Time
+	// PID 只给测试用：非零时代替本进程的进程号经 ipc_hello / ipc_status 报告，
+	// 让一个测试进程里能模拟「守护进程被换成了另一个进程」（Agent 靠进程号变化判断守护进程换过）。
+	PID int
 }
 
 // Host 是「会话守护」的核心：持有 Manager，接受控制端连接，并（外置模式下）把状态落盘。
@@ -60,6 +63,7 @@ type Host struct {
 	version    string
 	rev        string
 	persistent bool
+	pid        int
 	logf       func(string, ...any)
 	now        func() time.Time
 
@@ -124,6 +128,7 @@ func NewHost(opts HostOptions) (*Host, error) {
 		version:    opts.Version,
 		rev:        opts.Rev,
 		persistent: opts.Persistent,
+		pid:        pidOrSelf(opts.PID),
 		logf:       opts.Logf,
 		now:        opts.Now,
 		started:    opts.Now(),
@@ -152,6 +157,7 @@ func NewHost(opts HostOptions) (*Host, error) {
 			p := *old.Policy
 			h.policy = &p
 			h.mgr.ApplyPolicy(p)
+			h.exec.ApplyPolicy(p) // exec 为 nil 时是空操作
 		}
 		for _, l := range h.lost {
 			h.logf("上次遗留的会话 %s（%s）已不存在：%s", shortSID(l.SID), l.Name, DescribeLost(l.Reason))
@@ -224,7 +230,7 @@ func (h *Host) Hello() IPCHello {
 		Holder:     h.version,
 		Rev:        h.rev,
 		BootID:     h.bootID,
-		PID:        os.Getpid(),
+		PID:        h.pid,
 		Started:    h.started.Unix(),
 		Persistent: h.persistent,
 		Caps:       DefaultCaps(),
@@ -268,6 +274,7 @@ func (h *Host) ApplyPolicy(p termproto.Policy) {
 	h.policy = &cp
 	h.mu.Unlock()
 	h.mgr.ApplyPolicy(p)
+	h.exec.ApplyPolicy(p) // exec 为 nil 时是空操作
 	h.scheduleSave()
 }
 
@@ -289,6 +296,11 @@ func (h *Host) RequestShutdown(mode string) {
 	default:
 		return
 	}
+	h.pushShutdown(mode)
+}
+
+// pushShutdown 把关停请求交给运行循环（通道只有一格：已经有待处理的请求时，立即关停挤掉它，排空则不重复排队）。
+func (h *Host) pushShutdown(mode string) {
 	select {
 	case h.shutdown <- mode:
 	default:
@@ -304,6 +316,74 @@ func (h *Host) RequestShutdown(mode string) {
 			}
 		}
 	}
+}
+
+// RequestDrainIfIdle 仅在「没有运行中的会话、也没有运行中的模型命令」时进入排空（#337 M4：守护进程空闲换新用它）。
+// 满足就和普通的排空请求一样（不再接受新会话与新命令、交给运行循环收尾退出），否则任何状态都不动。
+// 两个管理器各有一把锁：先关会话的门，再关命令的门，任何一边忙就把已经关上的门重新打开。
+func (h *Host) RequestDrainIfIdle() IPCDrainReply {
+	reply := IPCDrainReply{T: TIPCDrainReply}
+	if !h.persistent {
+		reply.Reason = DrainNotPersistent
+		return reply
+	}
+	h.mu.Lock()
+	already := h.draining
+	h.mu.Unlock()
+	if already {
+		reply.Sessions, reply.Runs = h.RunningWork()
+		reply.Draining, reply.Reason = true, DrainAlready
+		return reply
+	}
+	ok, sessions := h.mgr.DrainIfIdle()
+	if !ok {
+		reply.Sessions = sessions
+		_, reply.Runs = h.RunningWork()
+		reply.Reason = DrainBusy
+		return reply
+	}
+	if h.exec != nil {
+		if ok, runs := h.exec.DrainIfIdle(); !ok {
+			h.mgr.ClearDraining()
+			reply.Runs = runs
+			reply.Sessions, _ = h.RunningWork()
+			reply.Reason = DrainBusy
+			return reply
+		}
+	}
+	h.mu.Lock()
+	h.draining = true
+	h.mu.Unlock()
+	h.pushShutdown(ShutdownDrain)
+	reply.Accepted, reply.Draining = true, true
+	return reply
+}
+
+// CancelDrain 撤销一次排空：重新接受新会话与新命令，运行循环发现排空已撤销就不再等着退出。
+// 本来就不在排空时什么也不做（Reason 为 DrainNotDraining）。已经退出的守护进程当然撤销不了——
+// 调用方在撤销之后应当再确认一次守护进程的状态。
+func (h *Host) CancelDrain() IPCDrainReply {
+	reply := IPCDrainReply{T: TIPCDrainReply}
+	if !h.persistent {
+		reply.Reason = DrainNotPersistent
+		return reply
+	}
+	h.mu.Lock()
+	was := h.draining
+	h.draining = false
+	h.mu.Unlock()
+	if !was {
+		reply.Sessions, reply.Runs = h.RunningWork()
+		reply.Reason = DrainNotDraining
+		return reply
+	}
+	h.mgr.ClearDraining()
+	if h.exec != nil {
+		h.exec.ClearDraining()
+	}
+	reply.Sessions, reply.Runs = h.RunningWork()
+	reply.Accepted = true
+	return reply
 }
 
 // ShutdownRequests 返回关停请求通道（运行循环消费）。
@@ -354,7 +434,7 @@ func (h *Host) snapshotState(clean bool) *persistedState {
 	st := &persistedState{
 		BootID:   h.bootID,
 		BootTime: h.bootTime,
-		PID:      os.Getpid(),
+		PID:      h.pid,
 		Started:  h.started.Unix(),
 		Clean:    clean,
 		Lost:     append([]Lost(nil), h.lost...),
@@ -581,12 +661,39 @@ func (h *Host) serveAdmin(ctx context.Context, conn Conn) error {
 		case TIPCShutdown:
 			var m IPCShutdown
 			if json.Unmarshal(data, &m) == nil {
+				if reply, handled := h.drainControl(m); handled {
+					// 条件式排空与撤销排空要把结果告诉对方，不能用「守护进程正在关停」的告别代替。
+					raw, err := json.Marshal(reply)
+					if err != nil {
+						return err
+					}
+					wctx, wcancel := context.WithTimeout(actx, writeTimeout)
+					err = conn.Write(wctx, MsgText, raw)
+					wcancel()
+					return err
+				}
 				h.RequestShutdown(m.Mode)
 			}
 			sendBye(conn, ByeShutdown)
 			return nil
 		}
 	}
+}
+
+// drainControl 处理管理端的条件式排空与撤销排空（#337 M4）；不属于这两类的关停请求返回 handled=false，走原来的路径。
+// IfIdle 与 Mode 的其他组合（比如 IfIdle + now）一律拒绝、什么也不做：绝不能因为多带了一个字段就变成无条件的关停。
+func (h *Host) drainControl(m IPCShutdown) (reply IPCDrainReply, handled bool) {
+	switch {
+	case m.Mode == ShutdownCancelDrain:
+		return h.CancelDrain(), true
+	case m.IfIdle && m.Mode == ShutdownDrain:
+		return h.RequestDrainIfIdle(), true
+	case m.IfIdle:
+		reply = IPCDrainReply{T: TIPCDrainReply, Reason: DrainUnsupported}
+		reply.Sessions, reply.Runs = h.RunningWork()
+		return reply, true
+	}
+	return IPCDrainReply{}, false
 }
 
 func sendBye(conn Conn, reason string) {
@@ -608,3 +715,11 @@ func (l *ctrl) bye(reason string) {
 
 // supersede 在新的控制端到来时结束本连接：先静默清场通道（不发 detached，新控制端会重新对账），再告知原因。
 func (l *ctrl) supersede() { l.bye(ByeSuperseded) }
+
+// pidOrSelf 返回 pid；没给（0）就是本进程的进程号。
+func pidOrSelf(pid int) int {
+	if pid > 0 {
+		return pid
+	}
+	return os.Getpid()
+}

@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/teacat99/RelayMesh/v2/internal/deeplink"
 	"github.com/teacat99/RelayMesh/v2/internal/model"
 )
 
@@ -26,6 +27,8 @@ const (
 // 由接线处（api）把终端的运行结束事件翻译成它，ntfy 因此始终是只依赖标准库与 model 的叶子包。
 type RunInfo struct {
 	RunID string
+	// ThreadKey 是这次运行所在的模型线程（ExecMesh /exec/r/<键>）；点开推送时据此打开线程页并点名这次运行，没有就退回终端页。
+	ThreadKey string
 	// State 是运行的终态，取值见 model.Run*。
 	State string
 	// Machine 是机器码；主机的显示名由接线处在真正发送前解析（见 Options.HostName），免得短命令也去查库。
@@ -106,7 +109,7 @@ func BuildRunMessage(cfg Config, in RunInfo, host string, merged int) Message {
 		Body:     strings.Join(lines, "\n"),
 		Priority: cfg.msgPriority(runKind(in.State)),
 		Tags:     []string{tag},
-		Click:    cfg.ClickURL,
+		Click:    deeplink.Join(cfg.ClickURL, deeplink.ExecRun(in.ThreadKey, in.RunID)),
 	}
 }
 

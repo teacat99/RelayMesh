@@ -1,6 +1,6 @@
-import type { LauncherOtherRun, SessionLauncherSuggest, SessionLauncherView, SessionLaunchersView, TerminalLauncher } from '../../api/terminal'
+import type { LauncherEngine, LauncherOtherRun, LauncherRunView, SessionLauncherSuggest, SessionLauncherView, SessionLaunchersView, TerminalLauncher } from '../../api/terminal'
 import { runLimitText, shortCode } from './format'
-import { blankRunDraft, newLauncherId, toLauncher, type LauncherDraft } from './launcher'
+import { blankRunDraft, blankSdkDraft, newLauncherId, toLauncher, type LauncherDraft } from './launcher'
 import { DEFAULT_RUN_LIMIT_SEC, RUN_POLL_ACTIVE_MS } from './launcherRun'
 
 // 会话页底部的「运行」按钮与启动器的「本项目」标签（#140）：不碰界面的那一部分。
@@ -11,11 +11,29 @@ import { DEFAULT_RUN_LIMIT_SEC, RUN_POLL_ACTIVE_MS } from './launcherRun'
 /** 这些状态下这个对话还在运行：不显示「运行」（状态块已经在说它正在工作，再续聊同一个对话会和它打架）。 */
 const LIVE_STATE_KEYS: ReadonlySet<string> = new Set(['working', 'waiting_you', 'waiting_approval'])
 
-/** 底部「运行」按钮此刻的样子：不出现 / 可点（一条或多条预设可选）/ 灰掉并写明原因。 */
+/**
+ * 底部「运行」按钮此刻的样子：不出现 / 有预设的运行正在进行（换成「停止」，#408）/ 可点（一条或多条预设可选）/ 灰掉并写明原因。
+ * running 时 run 是进行中的那次运行（待批准也算：停止它叫「撤回」）。
+ */
 export type QuickRun =
   | { mode: 'hidden' }
+  | { mode: 'running'; preset: SessionLauncherView; run: LauncherRunView }
   | { mode: 'ready'; presets: SessionLauncherView[] }
   | { mode: 'blocked'; reason: string; preset: SessionLauncherView }
+
+/**
+ * 这个会话对应的预设里，正在进行的那次运行（含待批准）；没有返回 null。
+ * 同时有几次（极少见：两条预设都在跑）取最近开始的那次，其余的到启动器里停。
+ */
+export function activeRunOf(view: SessionLaunchersView | null | undefined): { preset: SessionLauncherView; run: LauncherRunView } | null {
+  let best: { preset: SessionLauncherView; run: LauncherRunView } | null = null
+  for (const preset of view?.presets ?? []) {
+    const run = preset.last_run
+    if (!run?.active) continue
+    if (!best || run.created_at > best.run.created_at) best = { preset, run }
+  }
+  return best
+}
 
 /** 一条预设此刻不能运行的第一个原因（也就是点了运行会被拒绝的那个）。 */
 export function firstReason(p: SessionLauncherView): string {
@@ -23,11 +41,16 @@ export function firstReason(p: SessionLauncherView): string {
 }
 
 /**
- * 底部「运行」按钮：没有对应预设、对话还在运行（智能体状态是工作中 / 等你回答 / 等批准）、
+ * 底部「运行」按钮：对应预设的运行正在进行时换成「停止」（running，#408）；
+ * 没有对应预设、对话还在运行（智能体状态是工作中 / 等你回答 / 等批准，运行之外的原因：编辑器里在聊）、
  * 或每条预设都「忙」（对话在运行 / 上一次运行没结束）时不出现；有可运行的预设时可点；
  * 其余原因（主机离线、对话编号未知、命令拼不出来……）灰掉并把原因放进提示，免得用户不知道为什么没有按钮可点。
  */
 export function quickRun(view: SessionLaunchersView | null | undefined, agentKey: string): QuickRun {
+  // 预设的运行正在进行：最优先。运行一开始智能体状态就会变成「工作中」（状态来自运行输出），
+  // 所以必须在下面「对话还在运行就不出现」之前判断，否则这时候既没有「运行」也没有地方停它（#408）。
+  const active = activeRunOf(view)
+  if (active) return { mode: 'running', ...active }
   if (!view || !view.presets?.length || LIVE_STATE_KEYS.has(agentKey)) return { mode: 'hidden' }
   const idle = view.presets.filter(p => !p.busy)
   if (!idle.length) return { mode: 'hidden' }
@@ -43,15 +66,16 @@ export interface RunFacts {
   options: string
 }
 
-/** 「接着对话」那一行（#191）：新会话没有可接的对话、最近会话由 Cursor CLI 决定，都不是「还不知道」。 */
+/** 「接着对话」那一行（#191）：新会话没有可接的对话、最近会话由 Cursor CLI（SDK 引擎是垫片）决定，都不是「还不知道」。 */
 function conversationFact(p: SessionLauncherView): string {
   if (p.mode === 'new') return '新开一个对话（运行后记下它的编号）'
-  if (p.mode === 'continue') return '目录里最近动过的对话（由 Cursor CLI 决定，可能不是这个会话的）'
+  if (p.mode === 'continue') return `目录里最近动过的对话（由 ${p.engine === 'sdk' ? 'SDK 垫片' : 'Cursor CLI'} 决定，可能不是这个会话的）`
   return p.conversation_id ? `${p.conversation_id.slice(0, 8)}…` : '还不知道'
 }
 
 export function runFacts(p: SessionLauncherView): RunFacts {
-  const parts = [p.model || '默认模型', p.posture === 'force' ? '放开全部命令（--force）' : '只放行白名单内的操作']
+  // SDK 引擎没有权限姿态（垫片忽略 --force / 白名单）：写引擎名，不写会误导的姿态（#384）。
+  const parts = [p.model || '默认模型', p.engine === 'sdk' ? 'Cursor SDK 引擎' : p.posture === 'force' ? '放开全部命令（--force）' : '只放行白名单内的操作']
   // 设了时限才写（默认的 7 天不是用户的选择，不占位置）。
   if (p.max_run_seconds > 0 && p.max_run_seconds < DEFAULT_RUN_LIMIT_SEC) parts.push(`最长运行 ${runLimitText(p.max_run_seconds)}`)
   return {
@@ -130,23 +154,33 @@ export function resolveTab(choice: TabChoice, counts: { project: number }, hasSu
 
 // ---------- 没有对应预设时的建议 ----------
 
-/** 建议 → 表单草稿：名字、目录、工作流和权限姿态已填好，主机留给调用方（建议里没有唯一主机时让人选）。 */
-export function suggestDraft(s: SessionLauncherSuggest, host: string = s.host ?? ''): LauncherDraft {
+/**
+ * 建议 → 表单草稿：名字、目录、工作流和权限姿态已填好，主机留给调用方（建议里没有唯一主机时让人选）。
+ * engine = sdk（Cursor SDK 页上的建议，#384）：同一份建议，引擎预选 SDK、开关取默认；不给就是 CLI，草稿与以前一个键都不差。
+ */
+export function suggestDraft(s: SessionLauncherSuggest, host: string = s.host ?? '', engine: LauncherEngine = 'cli'): LauncherDraft {
   const run = blankRunDraft()
   run.workflow = s.workflow_id
   run.posture = s.posture === 'force' ? 'force' : 'allowlist'
+  if (engine === 'sdk') {
+    run.engine = 'sdk'
+    run.sdk = blankSdkDraft()
+  }
   return { id: newLauncherId(), name: s.name, host, dir: s.dir, run }
 }
 
 /** 建议 → 可以直接保存的预设（主机必须已经唯一确定）。 */
-export function suggestLauncher(s: SessionLauncherSuggest): TerminalLauncher {
-  return toLauncher(suggestDraft(s))
+export function suggestLauncher(s: SessionLauncherSuggest, engine: LauncherEngine = 'cli'): TerminalLauncher {
+  return toLauncher(suggestDraft(s, s.host ?? '', engine))
 }
 
-/** 建议卡上的一句话：会创建什么。 */
-export function suggestSummary(s: SessionLauncherSuggest): string {
+/** 建议卡上的一句话：会创建什么。SDK 引擎没有权限姿态，结尾写引擎名。 */
+export function suggestSummary(s: SessionLauncherSuggest, engine: LauncherEngine = 'cli'): string {
   const where = s.needs_host ? `${s.dir}（主机待选）` : `${s.host_title || shortCode(s.host ?? '')} · ${s.dir}`
-  return `${where} · 接着工作流 ${s.workflow_id} 里最近的对话 · ${s.posture === 'force' ? '放开全部命令' : '只放行白名单内的操作'}`
+  const tail = engine === 'sdk' ? 'Cursor SDK 引擎（垫片 relaymesh-sdk-agent）' : s.posture === 'force' ? '放开全部命令' : '只放行白名单内的操作'
+  // SDK 只认自己建的对话（#396）：接的是工作流里 SDK 记着的对话，不是编辑器 / CLI 里最近的那个。
+  const conv = engine === 'sdk' ? '里 SDK 记着的对话' : '里最近的对话'
+  return `${where} · 接着工作流 ${s.workflow_id} ${conv} · ${tail}`
 }
 
 // ---------- 刷新节奏 ----------

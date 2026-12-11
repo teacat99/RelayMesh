@@ -4,9 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"github.com/teacat99/RelayMesh/v2/internal/chat"
@@ -59,6 +58,16 @@ type APIHandler struct {
 
 	// browserDiag 是浏览器自报崩溃入口的限流状态（browser_diag.go）；只在内存里，零值可用。
 	browserDiag browserDiagState
+
+	// imageMisses 是匿名图片直链「未命中」的限流状态（image_access.go）；只在内存里，零值可用。
+	imageMisses imageMissState
+
+	// lane 是重接口分道（lane.go）；NewServer 里接线，诊断接口读它的统计（可为 nil：测试里直接构造的 handler 不接）。
+	lane *Lane
+
+	// bundleEngine 是「合并请求」（open_bundle.go）用来走整个引擎的入口：NewServer 里接成 Gin 引擎本身，
+	// 这样包里的每一项都与单独请求走同一套鉴权、分道与 handler。nil（测试里直接构造的 handler）时接口回 503。
+	bundleEngine http.Handler
 }
 
 func NewAPIHandler(cfg *config.Config, st *store.Store, mcpServer *mcp.Server, broker *SSEBroker) *APIHandler {
@@ -169,10 +178,13 @@ func (h *APIHandler) GetWorkflowSessions(c *gin.Context) {
 		return
 	}
 
-	// ?light=1[&tail=N]：较早的行只带首行预览（见 sessions_light.go）；不带参数时与以前逐字节一致。
-	// 先轻量化再装饰：轻量行没有图片，省掉对它们的图片投影。
-	if wantsLight(c) {
+	// ?light=1[&tail=N]：较早的行只带首行预览；?light=2[&tail=N]：只有最新的若干张通知与最新的若干轮带正文（见 sessions_light.go）；
+	// 不带参数时与以前逐字节一致。先轻量化再装饰：轻量行没有图片，省掉对它们的图片投影。
+	switch lightLevel(c) {
+	case 1:
 		lightenSessions(sessions, lightTailParam(c))
+	case 2:
+		lightenSessions2(sessions, lightTailParam(c))
 	}
 
 	for i := range sessions {
@@ -296,14 +308,9 @@ func projectSessionImages(session *model.FeedbackSession) {
 	}
 	for i := range session.Images {
 		img := &session.Images[i]
-		hash := img.Hash
-		if hash == "" && img.Data != "" {
-			raw := strings.TrimSpace(img.Data)
-			if commaIdx := strings.Index(raw, ","); commaIdx != -1 {
-				raw = raw[commaIdx+1:]
-			}
-			sum := sha256.Sum256([]byte(raw))
-			hash = hex.EncodeToString(sum[:8])
+		// 链接里的哈希必须与图片接口核对时用的是同一个值（存的哈希合格就用存的，否则按正文现算），见 SessionImage.ContentHash。
+		hash := img.ContentHash()
+		if img.Hash == "" {
 			img.Hash = hash
 		}
 		if img.URL == "" {
@@ -314,6 +321,13 @@ func projectSessionImages(session *model.FeedbackSession) {
 	}
 }
 
+// GetSessionImage 是匿名的图片直链（网页 <img> 与智能体直链都带不了登录头）。
+//
+// #366 起，链接里的 ?hash= 就是取图凭据：必须与这张图片自己的内容哈希一致才给图；缺失、不一致、编号不存在
+// 一律回同样的 404（不暴露「这个编号有没有图」），并计入每个来源地址的未命中限额。否则追加指令收件箱的连续编号、
+// 8 位十六进制的会话编号都可以被匿名枚举——生产上实证过，任何人能直接取到追加消息里的截图。
+// 服务端生成的所有图片链接都带哈希（model.BuildSessionImageRelativeURL）；历史上没带哈希的旧直链现在取不到，
+// 紧急情况下可用 RELAYMESH_IMAGE_LEGACY_ANON=true 临时恢复旧行为。
 func (h *APIHandler) GetSessionImage(c *gin.Context) {
 	id := c.Param("id")
 	indexStr := c.Param("index")
@@ -323,27 +337,35 @@ func (h *APIHandler) GetSessionImage(c *gin.Context) {
 		return
 	}
 
+	legacyAnon := h.cfg != nil && h.cfg.ImageLegacyAnon
+	gotHash := strings.TrimSpace(c.Query("hash"))
+	if !legacyAnon && !model.PlausibleImageHash(gotHash) {
+		// 没带哈希（或形状不对）：连库都不用读，直接按未命中处理，匿名扫描因此没有读库的放大效应。
+		h.imageNotFound(c)
+		return
+	}
+
 	var images []model.SessionImage
 	queuedID, isInbox := store.ParseInboxSessionID(id)
 	if isInbox {
 		// 追加指令收件箱里的图片：inbox-<编号> 当作「会话编号」寻址，供智能体按直链取图。
 		q, err := h.store.GetQueuedFeedback(c.Request.Context(), queuedID)
 		if err != nil || q == nil {
-			c.JSON(http.StatusNotFound, gin.H{"error": "inbox message not found"})
+			h.imageNotFound(c)
 			return
 		}
 		images = q.Images
 	} else {
 		session, err := h.store.GetFeedbackSession(c.Request.Context(), id)
 		if err != nil || session == nil {
-			c.JSON(http.StatusNotFound, gin.H{"error": "session not found"})
+			h.imageNotFound(c)
 			return
 		}
 		images = session.Images
 	}
 
 	if idx >= len(images) {
-		c.JSON(http.StatusNotFound, gin.H{"error": "image index out of range"})
+		h.imageNotFound(c)
 		return
 	}
 
@@ -368,7 +390,14 @@ func (h *APIHandler) GetSessionImage(c *gin.Context) {
 	}
 
 	if raw == "" {
-		c.JSON(http.StatusNotFound, gin.H{"error": "image data not available"})
+		h.imageNotFound(c)
+		return
+	}
+
+	// 核对链接里的哈希（常量时间比较）：哈希按「存了就用存的、没存就按正文现算」取，与链接生成处同一套算法。
+	hash := img.ContentHash()
+	if !legacyAnon && (hash == "" || subtle.ConstantTimeCompare([]byte(gotHash), []byte(hash)) != 1) {
+		h.imageNotFound(c)
 		return
 	}
 
@@ -394,22 +423,19 @@ func (h *APIHandler) GetSessionImage(c *gin.Context) {
 		contentType = "image/svg+xml"
 	}
 
-	// 1. 计算不可变哈希并处理 ETag 快速协商
-	hash := img.Hash
-	if hash == "" {
-		sum := sha256.Sum256(decoded)
-		hash = hex.EncodeToString(sum[:8])
-	}
+	// 1. 不可变哈希就是 ETag（上面已经核对过链接里的哈希），处理 ETag 快速协商
 	eTag := fmt.Sprintf("%q", hash)
 	c.Header("ETag", eTag)
+	setImageSafetyHeaders(c, contentType)
 	if match := c.GetHeader("If-None-Match"); match == eTag {
 		c.Status(http.StatusNotModified)
 		return
 	}
 
-	// 2. 注入标准不可变强缓存头，浏览器后续 100% 走磁盘缓存 (from disk cache)
+	// 2. 注入标准不可变强缓存头，浏览器后续 100% 走磁盘缓存 (from disk cache)。
+	// private：链接本身就是凭据，共享缓存（反代 / CDN）不该替别人留存它（#366；此前是 public，可被存一年且无法撤回）。
 	c.Header("Content-Type", contentType)
-	c.Header("Cache-Control", "public, max-age=31536000, immutable")
+	c.Header("Cache-Control", "private, max-age=31536000, immutable")
 	c.Header("Content-Length", strconv.Itoa(len(decoded)))
 
 	// 3. 检查流式限速 (默认 0 不限速，支持 128/256/512 等档位)
@@ -435,12 +461,7 @@ func fillImageHashes(images []model.SessionImage) {
 	for i := range images {
 		img := &images[i]
 		if img.Hash == "" && img.Data != "" {
-			raw := strings.TrimSpace(img.Data)
-			if commaIdx := strings.Index(raw, ","); commaIdx != -1 {
-				raw = raw[commaIdx+1:]
-			}
-			sum := sha256.Sum256([]byte(raw))
-			img.Hash = hex.EncodeToString(sum[:8])
+			img.Hash = model.ImageContentHash(img.Data)
 		}
 	}
 }
@@ -462,24 +483,28 @@ func (h *APIHandler) SubmitFeedback(c *gin.Context) {
 		return
 	}
 
+	// 写入用户刚提交的内容：与浏览器的连接脱钩（用户刷新 / 崩溃不会把一半写入掐断，见 detachedWriteCtx）
+	ctx, cancel := detachedWriteCtx(c)
+	defer cancel()
+
 	// 草稿图片已经在粘贴时上传过：这里直接复用服务器上的那份，不再让浏览器重传一遍
 	draftWorkflowID := strings.TrimSpace(req.DraftWorkflowID)
 	if draftWorkflowID == "" && hasDraftKeys(req.Images) {
-		if sess, err := h.store.GetFeedbackSession(c.Request.Context(), id); err == nil && sess != nil {
+		if sess, err := h.store.GetFeedbackSession(ctx, id); err == nil && sess != nil {
 			draftWorkflowID = sess.WorkflowID
 			if draftWorkflowID == "" {
 				draftWorkflowID = sess.ID
 			}
 		}
 	}
-	images, consumed, err := h.resolveFeedbackImages(c.Request.Context(), draftWorkflowID, req.Images)
+	images, consumed, err := h.resolveFeedbackImages(ctx, draftWorkflowID, req.Images)
 	if err != nil {
 		writeResolveError(c, err)
 		return
 	}
 	fillImageHashes(images)
 
-	session, err := h.store.SubmitFeedback(c.Request.Context(), store.SubmitFeedbackInput{
+	session, err := h.store.SubmitFeedback(ctx, store.SubmitFeedbackInput{
 		SessionID:    id,
 		ResponseText: req.ResponseText,
 		UserMessages: req.UserMessages,
@@ -489,9 +514,9 @@ func (h *APIHandler) SubmitFeedback(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	h.releaseConsumedDraftImages(c.Request.Context(), draftWorkflowID, consumed)
+	h.releaseConsumedDraftImages(ctx, draftWorkflowID, consumed)
 	// 这个会话是分支且开了抄送：把用户的话抄送给主会话（#236；不是分支就什么都不做）。
-	h.ccBranchNote(c.Request.Context(), session.WorkflowID, req.ResponseText, req.UserMessages, len(images))
+	h.ccBranchNote(ctx, session.WorkflowID, req.ResponseText, req.UserMessages, len(images))
 
 	// 先取快照再唤醒 MCP 等待者：等待者协程会把同一个 session 对象标记为已消费，
 	// 先复制既避免数据竞争，也保证「已完成」事件先于「已消费」事件发出（后者 updated_at 更新，前端据此去重）。
@@ -532,19 +557,23 @@ func (h *APIHandler) AppendWorkflowFeedback(c *gin.Context) {
 		return
 	}
 
+	// 写入用户刚提交的内容：与浏览器的连接脱钩（用户刷新 / 崩溃不会把一半写入掐断，见 detachedWriteCtx）
+	ctx, cancel := detachedWriteCtx(c)
+	defer cancel()
+
 	// 草稿图片已经在粘贴时上传过：直接复用服务器上的那份，不再让浏览器重传
 	draftWorkflowID := strings.TrimSpace(req.DraftWorkflowID)
 	if draftWorkflowID == "" {
 		draftWorkflowID = workflowID
 	}
-	images, consumed, err := h.resolveFeedbackImages(c.Request.Context(), draftWorkflowID, req.Images)
+	images, consumed, err := h.resolveFeedbackImages(ctx, draftWorkflowID, req.Images)
 	if err != nil {
 		writeResolveError(c, err)
 		return
 	}
 	fillImageHashes(images)
 
-	d, err := h.deliverWorkflowFeedback(c.Request.Context(), workflowID, workflowFeedbackInput{
+	d, err := h.deliverWorkflowFeedback(ctx, workflowID, workflowFeedbackInput{
 		ResponseText: req.ResponseText,
 		UserMessages: req.UserMessages,
 		Images:       images,
@@ -555,7 +584,7 @@ func (h *APIHandler) AppendWorkflowFeedback(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	h.releaseConsumedDraftImages(c.Request.Context(), draftWorkflowID, consumed)
+	h.releaseConsumedDraftImages(ctx, draftWorkflowID, consumed)
 
 	if d.Session != nil {
 		c.JSON(http.StatusOK, gin.H{"status": "ok", "type": "session", "session": d.Session})
@@ -648,8 +677,31 @@ func (h *APIHandler) RevokeQueuedFeedback(c *gin.Context) {
 		return
 	}
 
-	h.broker.Broadcast("queued_feedback_revoked", gin.H{"id": id, "workflow_id": res.WorkflowID, "delivered": res.Delivered, "agent_notified": res.AgentNotified})
+	// 幂等重放（res.AlreadyRevoked：网页上一次撤回的响应丢了、重发拿回同一份内容）什么都没改，不再广播：别的页面第一次已经收到，
+	// 没收到的（重连中）会在重连后整表校准。
+	if !res.AlreadyRevoked {
+		h.broker.Broadcast("queued_feedback_revoked", gin.H{"id": id, "workflow_id": res.WorkflowID, "delivered": res.Delivered, "agent_notified": res.AgentNotified})
+	}
 	c.JSON(http.StatusOK, gin.H{"status": "ok", "revoked": res})
+}
+
+// RequeueQueuedFeedback 把一条已过期、智能体始终没读到的追加复制成一条新的追加重新排队（Q257 c）：
+// 保留期从现在重新计，原来那条保持「已过期」。入参不合规 / 不是已过期的追加 → 409，找不到 → 404。
+func (h *APIHandler) RequeueQueuedFeedback(c *gin.Context) {
+	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid queued feedback id"})
+		return
+	}
+	q, err := h.store.RequeueExpiredFeedback(c.Request.Context(), uint(id))
+	if err != nil {
+		writeWebWorkflowError(c, err)
+		return
+	}
+	// 与普通追加一致：事件里只带标识与状态，收到事件的页面自己重新拉取收件箱。
+	h.broker.Broadcast("queued_feedback_updated", gin.H{"workflow_id": q.WorkflowID, "id": q.ID, "state": q.State})
+	h.startHints(q.WorkflowID, q.ResponseText, q.ID, "") // 相关线索（#303 D）：后台算，不等
+	c.JSON(http.StatusOK, gin.H{"status": "ok", "requeued": q, "from_id": id})
 }
 
 // Workflow Drafts Handlers
@@ -1077,14 +1129,27 @@ func (h *APIHandler) TranscribeAudio(c *gin.Context) {
 
 func (h *APIHandler) UnarchiveSession(c *gin.Context) {
 	id := c.Param("id")
-	session, err := h.store.UnarchiveFeedbackSession(c.Request.Context(), id)
+	res, err := h.store.UnarchiveFeedbackSessionDetailed(c.Request.Context(), id)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	session := res.Session
 
+	// 编号被改回了原编号（#322）：别的页面里本地缓存着旧编号下的几轮，要整体丢掉重取，光补丁这一轮不够。
+	if res.RenamedFrom != "" {
+		h.broadcastWorkflowIDsChanged("unarchived", res.RenamedFrom, res.WorkflowID)
+	}
 	h.broadcastSession("session_unarchived", session)
-	c.JSON(http.StatusOK, gin.H{"status": "ok", "session": session})
+	out := gin.H{"status": "ok", "session": session, "workflow_id": res.WorkflowID}
+	if res.Notice != "" {
+		// 编号上发生了变化（改回原编号，或原编号被占用、用现在的编号恢复）：说明写成一句话，界面原样提示。
+		out["notice"] = res.Notice
+	}
+	if res.RenamedFrom != "" {
+		out["renamed_from"] = res.RenamedFrom
+	}
+	c.JSON(http.StatusOK, out)
 }
 
 // Task APIs
@@ -1323,10 +1388,36 @@ func (h *APIHandler) UpdateSettings(c *gin.Context) {
 		payload["wakeTemplates"] = clean
 	}
 
+	// 升级前置门的等待时长（#341）：0～120 的整数秒；-1 / null 表示恢复默认。格式不对直接拒绝，不让坏值进库。
+	if raw, ok := payload["upgradeHoldSeconds"]; ok {
+		n, err := parseUpgradeHold(raw)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		payload["upgradeHoldSeconds"] = n
+	} else {
+		// 设置是「整份覆盖」保存的：没带这个键的客户端（旧版网页缓存、第三方脚本）不知道它的存在，
+		// 不能因此悄悄把用户设过的等待时长丢回默认，沿用库里现有的值。
+		h.keepUpgradeHold(c.Request.Context(), payload)
+	}
+
+	// 「异步下默认不阻塞」开关（#369 / E1）：必须是布尔（null = 恢复默认）；没带这个键就沿用库里现有的值，
+	// 免得旧客户端的整份覆盖保存把用户关掉的开关悄悄丢回默认。
+	if present, err := normalizeAsyncDefault(payload); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	} else if !present {
+		h.keepAsyncDefault(c.Request.Context(), payload)
+	}
+
 	if err := h.store.SaveSettings(c.Request.Context(), payload); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
+
+	// 保存成功后把等待时长同步给升级前置门（没部署前置门时什么都不做；失败只记日志，设置已经保存）。
+	h.syncFrontConfigLogged(c.Request.Context())
 
 	h.broker.Broadcast("settings_updated", payload)
 	c.JSON(http.StatusOK, gin.H{"status": "ok", "settings": payload})

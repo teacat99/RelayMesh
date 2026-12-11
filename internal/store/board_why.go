@@ -1,6 +1,10 @@
 package store
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/teacat99/RelayMesh/v2/internal/model"
+)
 
 // 归板原因的说明文字。这里只写事实（落在哪张板、为什么）与各出口共用的「下一步」；
 // 具体怎么调工具、点哪个按钮，由各个出口（branch list、任务页、指派被拒）按自己的场景补。
@@ -49,6 +53,9 @@ func (w BoardWhy) Text(who string) string {
 			return who + "的会话目录属于已归档的项目 " + w.Archived + "（归档的项目不再算项目任务板），所以落在自己的独立任务板上"
 		}
 		return who + "的会话目录没有登记进任何项目，所以落在自己的独立任务板上"
+	case BoardWhyOwnBoard:
+		return who + "是主会话 " + w.From + " 的分支，用户把它的任务板设成了「独立」，所以用自己的独立任务板（不和主会话共用，也派不了单；" +
+			"要共用，需要用户在分支的任务页切回「继承主会话任务板」）"
 	case BoardWhyInherited:
 		board := "项目任务板（" + w.Key + "）"
 		switch {
@@ -56,6 +63,9 @@ func (w BoardWhy) Text(who string) string {
 			board = "项目 " + w.KeyProject + " 的任务板"
 		case !isProjectBoard(w.Key):
 			board = "主会话自己的独立任务板"
+		}
+		if w.Mode == model.BoardModeInherit {
+			return who + "是主会话 " + w.From + " 的分支，用户把它的任务板设成了「继承主会话」，所以用主会话所在的任务板（" + board + "）"
 		}
 		return who + "是主会话 " + w.From + " 的分支，会话目录没有登记进别的项目，所以沿用主会话所在的任务板（" + board + "）"
 	case BoardWhyPinnedByTasks, BoardWhyPinnedByModules:
@@ -86,6 +96,10 @@ func (a *BranchAssign) NotSharedAdvice(proj string) string {
 		return "请用户在项目页把主会话的会话目录登记进项目，并把分支的会话目录登记进同一个项目，之后才能派单"
 	}
 	switch a.BoardReason {
+	case BoardWhyOwnBoard:
+		// 用户显式选的（#379）：问题不在目录登记，登记也改不了；只有用户在分支的任务页切回「继承」才共板。
+		return "用户把这个分支的任务板设成了「独立」，所以它和主会话不共用任务板、派不了单；要派单需要用户在分支的任务页把任务板切回「继承主会话任务板」" +
+			"（切换时它独立板上已有的任务，由用户选择合并进主会话的板或删除）"
 	case BoardWhyInherited:
 		return "分支沿用的是主会话的板，而主会话自己不在项目任务板上：请用户在项目页把主会话的会话目录登记进项目，之后才能派单"
 	case BoardWhyNoSessionDir:

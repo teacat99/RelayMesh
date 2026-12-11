@@ -89,13 +89,13 @@ func TestPolicy_PageScriptsHaveNoNetworkStorageNavigationOrSyntheticInput(t *tes
 	}
 	checked := 0
 	for _, l := range sourceLiterals(t) {
-		if l.file != "scripts.go" {
+		if l.file != "scripts.go" && l.file != "survey_script.go" {
 			continue
 		}
 		checked++
 		for _, b := range banned {
 			if strings.Contains(l.value, b) {
-				t.Errorf("scripts.go 的页面脚本里出现了 %q：页面脚本只许读事实、聚焦与滚动；输入与点击一律走 CDP 的受信任输入", b)
+				t.Errorf("%s 的页面脚本里出现了 %q：页面脚本只许读事实、聚焦与滚动；输入与点击一律走 CDP 的受信任输入", l.file, b)
 			}
 		}
 	}

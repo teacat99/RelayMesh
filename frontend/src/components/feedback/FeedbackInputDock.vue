@@ -45,13 +45,11 @@ import QuickPresetEditDialog from './QuickPresetEditDialog.vue'
 import QuoteChips from './QuoteChips.vue'
 import PhaseSlider from './PhaseSlider.vue'
 import SessionExecChip from './SessionExecChip.vue'
-import ReplyWindowChip from './ReplyWindowChip.vue'
+import WrapupChip from './WrapupChip.vue'
 import AgentStatusChip from './AgentStatusChip.vue'
 import SessionQuickRun from './SessionQuickRun.vue'
 import SessionEnableAgent from './SessionEnableAgent.vue'
-import InboxStatusChip from './InboxStatusChip.vue'
-import AuthProfileChip from './AuthProfileChip.vue'
-import ResidentPromptChip from './ResidentPromptChip.vue'
+import SessionRulesChip from './SessionRulesChip.vue'
 import ConfirmPendingChip from '../confirms/ConfirmPendingChip.vue'
 import type { QuickPresetItem } from '../../stores/settings'
 import type { SessionImage } from '../../api/types'
@@ -70,6 +68,7 @@ import { sharedDraftImages } from '../../utils/draftImageStore'
 import { sharedDraftImageCloud } from '../../utils/draftImageCloudShared'
 import { imageKeysOf, serializeDraftForServer, unreferencedKeys, type CloudImageState } from '../../utils/draftImageCloud'
 import { contentSignature, decideAdopt, isBlankUnsynced, parseServerTime } from '../../utils/draftAdopt'
+import { startPrefetch, takePrefetch, type Prefetch } from '../../utils/prefetch'
 import { insertImageRef, moveMapper, remapImageRefs, removalMapper } from '../../utils/imageRefs'
 import { insertQuoteRef } from '../../lib/replyRef'
 import { useReplyQuoteStore } from '../../stores/replyQuote'
@@ -95,7 +94,9 @@ const props = withDefaults(defineProps<{
 })
 
 const emit = defineEmits<{
-  (e: 'submit', data: { text: string; presets: string[]; images: SessionImage[] }): void
+  // draft：用户在输入区里的原始输入（未拼追加规则、未去空白）。发送失败 / 页面中途死亡后「放回输入框」要用它，
+  // 用发送文本（text 已经拼进了追加规则）放回去会让规则重复追加（#345 发送队列）。
+  (e: 'submit', data: { text: string; presets: string[]; images: SessionImage[]; draft?: { text: string; presets: string[] } }): void
   (e: 'scroll-to-bottom'): void
   (e: 'open-settings'): void
   (e: 'resize-delta', delta: number): void
@@ -121,7 +122,7 @@ const currentBindingWorkflowId = computed(() => {
 const activeSession = computed(() => sessionStore.selectedSession || sessionStore.currentSession)
 
 const phaseSliderRef = ref<InstanceType<typeof PhaseSlider> | null>(null)
-// 异步对话真正生效（开关开着 且 hook 在线）时隐藏阶段滑块、显示授权档位；降级回同步时滑块自动回来
+// 异步开关开着时隐藏阶段滑块、显示收尾门；只有开关关着，滑块才回来（#421：按开关，不看 hook 此刻在不在线，智能体离线时形态不再掉回同步）
 const phaseSliderVisible = computed(() => showPhaseSlider(sessionStore.asyncMode))
 const currentWorkflowId = computed(() => {
   return activeSession.value?.workflow_id || activeSession.value?.session_id || sessionStore.currentSession?.workflow_id || sessionStore.currentSession?.session_id || sessionStore.selectedSession?.workflow_id || sessionStore.selectedSession?.session_id || ''
@@ -622,13 +623,24 @@ function recordSynced(wId: string, serverAt: number | null) {
 // - 本机没有记录 → 采纳服务端草稿；
 // - 本机自上次同步以来没有改动、服务端更新且内容不同 → 采纳；
 // - 本机有未同步的改动 → 保留本机（之后的上传以本机为准）。
-async function adoptNewerRemoteDraft(wId: string, seq: number, hasLocalRecord: boolean): Promise<void> {
+type RemoteDraftResponse = Awaited<ReturnType<typeof draftsApi.get>>
+// 提前读取放得太久（中间补图片花了好几秒）就不够新了，照旧现在重新读；正常情况下它与云端图片键的读取同一时刻发出、同一个包返回，远小于这个值。
+const REMOTE_DRAFT_PREFETCH_MAX_AGE_MS = 3000
+
+// prefetched：对账开头与云端图片键同一时刻发出的服务端草稿读取（#365 三期 S11，见 reconcileAfterLoad）。
+// 它只改变请求发出的时刻：用户输入的保护基线仍在这里取（图片补回之后），决策规则与原来一字不差；没有或已过期就在这里现读。
+async function adoptNewerRemoteDraft(
+  wId: string,
+  seq: number,
+  hasLocalRecord: boolean,
+  prefetched?: Prefetch<RemoteDraftResponse> | null,
+): Promise<void> {
   const isStale = () => seq !== loadSeq || boundWorkflowId !== wId
   syncActiveSlotFromInputs()
   const signatureBefore = draftSignature(multiDrafts.value)
-  let res: Awaited<ReturnType<typeof draftsApi.get>> | null = null
+  let res: RemoteDraftResponse | null = null
   try {
-    res = await draftsApi.get(wId)
+    res = await (takePrefetch(prefetched, REMOTE_DRAFT_PREFETCH_MAX_AGE_MS) ?? draftsApi.get(wId))
   } catch (err) {
     console.warn('Failed to fetch draft from server db:', err)
     return
@@ -692,6 +704,10 @@ async function adoptNewerRemoteDraft(wId: string, seq: number, hasLocalRecord: b
 // 载入之后的云端对账：云端已有哪些图片 → 补回正文缺失的图片 → 服务端是否有更新的草稿 → 补传云端还没有的图片。
 async function reconcileAfterLoad(wId: string, seq: number, hasLocalRecord: boolean): Promise<void> {
   const isStale = () => seq !== loadSeq || boundWorkflowId !== wId
+  // 服务端草稿与云端图片键同一时刻发出（#365 三期 S11）：两个读取互不依赖，原来串行只是代码顺序的结果——
+  // 后一个总是晚一步，落不进前一个所在的请求合并窗口，多出一个单独请求、也多等一段往返。现在它们一起进包、一起返回。
+  // 只提前「发出」：后面的对账顺序（先补图片、再决策）与决策规则都不变，读到的结果超过 3 秒还没用上就作废、现读一次。
+  const remote = startPrefetch(() => draftsApi.get(wId))
   try {
     // 读一次云端已有的图片键：已经在云端的不再重复上传（读取失败不致命，ensure 是幂等的）
     await draftImageCloud.loadRemoteKeys(wId)
@@ -700,7 +716,7 @@ async function reconcileAfterLoad(wId: string, seq: number, hasLocalRecord: bool
     reconcileSyncedFlags()
     await hydrateImagesFor(wId, seq)
     if (isStale()) return
-    await adoptNewerRemoteDraft(wId, seq, hasLocalRecord)
+    await adoptNewerRemoteDraft(wId, seq, hasLocalRecord, remote)
     if (isStale()) return
     reconcileSyncedFlags()
     ensureCloudImages()
@@ -1032,6 +1048,15 @@ function loadSpecificContent(data: { text: string; presets?: string[]; images?: 
   images.value = data.images || []
   saveDrafts()
   followFilledText()
+}
+
+// 把一条没发出去的内容放回输入区（#345 发送队列：请求失败 / 页面在请求途中死了）。
+// 只放进「它所属的工作流」的输入区：此刻绑定的是别的工作流就拒绝（返回 false），不能把 A 会话的话塞进 B 会话的输入框；
+// 放得进去的走 loadSpecificContent（输入区已有内容时自动新开一个草稿卡槽，不覆盖用户正在写的）。
+function restoreFor(wId: string, data: { text: string; presets?: string[]; images?: SessionImage[] }): boolean {
+  if (!wId || boundWorkflowId !== wId) return false
+  loadSpecificContent(data)
+  return true
 }
 
 // 打字高频触发：仅保存纯文本与预设草稿，避免任何深度遍历
@@ -1493,7 +1518,8 @@ function handleSubmit() {
   emit('submit', {
     text: mainText,
     presets: [],
-    images: outgoing
+    images: outgoing,
+    draft: { text: responseText.value, presets: [...selectedPresets.value] }
   })
 }
 
@@ -1776,7 +1802,7 @@ onUnmounted(() => {
     }
   })
 
-  // 状态条里「会话相关芯片整体」的占位（#246 第二版）：Agent 状态、回复窗口、收件箱、阶段滑块 / 授权档位、常驻规则……这一批芯片都要等
+  // 状态条里「会话相关芯片整体」的占位（#246 第二版）：Agent 状态、收尾、收件箱、阶段滑块 / 授权档位、常驻规则……这一批芯片都要等
   // 目标会话解析出来才挂载。深链接冷打开时目标要等简略会话列表回来才知道（生产约 +0.85 秒，与第一轮内容同一帧），晚到的那一刻
   // 后面的预设按钮被推右约 670px，有时还折成两行（状态条高 26 → 58）。所以记住上次这批芯片整体多宽（lib/shellHints.ts 的 lead），
   // 芯片到齐之前给它们的容器留同样的最小宽度：预设按钮从第一帧起就在最终位置上，芯片挂载进预留的空位，不再推开任何东西。
@@ -1853,6 +1879,7 @@ onUnmounted(() => {
     resetForm,
     clearDraft,
     loadSpecificContent,
+    restoreFor,
     images
   })
 </script>
@@ -2041,29 +2068,25 @@ onUnmounted(() => {
         ></span>
         <!-- 0. 执行状态块：22:28 · 1/6 · 5m（状态图标 + 计时 · 空回执 · 提示词等待）；右键 / 点击展开快捷设置与「我的状态」 -->
         <!-- 交互式（异步）场景只有「剩余等待回复时间」；1:1 场景才有挂起倒计时 / 空回执 / 提示词等待（#123） -->
-        <!-- Agent 状态：上线点 · 状态图标 · 运行时间 · token（#81）；点开是身份卡（改名 / 唤醒）。没有 hook 汇报时不出现 -->
+        <!-- 首个状态条（#375 起合并了原来的 hook 条）：状态 · 收件箱图标 时间 · 工具类型（#81 / D-212）；点开的浮层上半是身份卡（改名 / 唤醒），
+             下半是收件箱（提醒方式、hook 状态与安装命令、异步对话开关与授权档位）。没有会话时只有收件箱段 -->
         <AgentStatusChip v-if="currentWorkflowId" :workflow-id="currentWorkflowId" />
         <!-- 「运行」（#140）：这个会话有对应的非交互续聊预设、对话已停下来时，一点就在预设的主机上接着这个对话运行一次；不满足时不出现 -->
         <SessionQuickRun v-if="currentWorkflowId" :workflow-id="currentWorkflowId" />
         <!-- 「启用 Agent」（#176）：网页新建、智能体还没接入（待接入）的会话，一点就在主机上无人值守地新开一个 Cursor CLI 对话接入它；接入后自己消失 -->
         <SessionEnableAgent v-if="currentWorkflowId" :workflow-id="currentWorkflowId" />
-        <ReplyWindowChip v-if="currentWorkflowId && !phaseSliderVisible" />
+        <WrapupChip v-if="currentWorkflowId && !phaseSliderVisible" />
         <SessionExecChip v-else-if="activeSession" />
-
-        <!-- 收件箱状态块（D-212）：hook 最近一次来问收件箱的时间 + 排队 / 待确认条数；点开看 Agent 活动、提醒方式与 hook 安装命令 -->
-        <InboxStatusChip v-if="currentWorkflowId" :workflow-id="currentWorkflowId" />
 
         <!-- 待答复徽标（#50）：智能体的提问 / 授权 / 计划确认还没答复的数量；点开定位到对话里那张卡。没有待答复的事时不出现 -->
         <ConfirmPendingChip v-if="currentWorkflowId" :workflow-id="currentWorkflowId" />
 
-        <!-- 异步对话生效时，阶段滑块让位给授权档位（异步模式里不再注入阶段提示词） -->
-        <AuthProfileChip v-if="currentWorkflowId && !phaseSliderVisible" :workflow-id="currentWorkflowId" />
-
-        <!-- Phase Slider (收件箱状态块之后) -->
+        <!-- Phase Slider（待答复徽标之后）：同步对话里的阶段控制；异步开关一开就让位给收尾门，授权在下面「会话规范」按钮里（异步模式里不再注入阶段提示词；#421 起只看开关，不看 hook 是否新鲜） -->
         <PhaseSlider v-if="currentWorkflowId && phaseSliderVisible" ref="phaseSliderRef" :workflow-id="currentWorkflowId" />
 
-        <!-- 常驻规则（#232）：这个会话里智能体每次回执都会读到的规则；同步 / 异步会话都有，点开编辑，「已读到 / 待读」一眼可见 -->
-        <ResidentPromptChip v-if="currentWorkflowId" :workflow-id="currentWorkflowId" />
+        <!-- 会话规范（#232 / #388 / #422）：授权与常驻合并成一个按钮，标题固定为「会话规范」，授权、常驻、唤醒词是同一个弹窗的三个页签；
+             状态点只表达常驻规则的「待读 / 已读」，授权与常驻的现状写在悬停说明里 -->
+        <SessionRulesChip v-if="currentWorkflowId" :workflow-id="currentWorkflowId" />
         </div>
 
         <!-- 3..N Quick Preset Pills (支持点击填充、勾选追加在文字之后、右键编辑弹窗) -->

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/teacat99/RelayMesh/v2/internal/capsule"
 )
 
 // Policy 是某个会话的通知策略。
@@ -43,6 +45,14 @@ const (
 	BoardStaleMaxMinutes     = 24 * 60
 )
 
+// 「进行中久未更新」追踪行的阈值范围（#330 R1）：本会话名下进行中 / 验证中的任务超过这么久没有更新进展，
+// 异步会话的回执（track: 行）、inbox 与 task_board overview 就会点名提醒补一句进展。
+const (
+	TrackStaleDefaultMinutes = 180
+	TrackStaleMinMinutes     = 30
+	TrackStaleMaxMinutes     = 24 * 60
+)
+
 const (
 	// MaxConversations 是会话级偏好条目的上限：偏好存在一个 JSON 值里，不能无限长大。
 	MaxConversations = 500
@@ -71,8 +81,73 @@ type Prefs struct {
 	BoardStaleOff bool `json:"board_stale_off,omitempty"`
 	// BoardStaleMinutes 是「久无人接」的阈值（分钟，30~1440）；0 = 没设置过，按默认 120。
 	// 存「用户选的值」而不是「生效的值」，这样以后调整默认值时，没改过的人跟着走，不会冻结在旧值上。
-	BoardStaleMinutes int                 `json:"board_stale_minutes,omitempty"`
-	Conversations     map[string]ConvPref `json:"conversations,omitempty"`
+	BoardStaleMinutes int `json:"board_stale_minutes,omitempty"`
+	// TrackOff 为真表示不再往异步会话的回执 / inbox / overview 里放追踪行（track:：久未更新、孤儿父任务、在等什么）。
+	// 同样取反存放：没有这个字段的旧偏好自然落在出厂默认（开）上。
+	TrackOff bool `json:"track_off,omitempty"`
+	// TrackStaleMinutes 是「进行中久未更新」的阈值（分钟，30~1440）；0 = 没设置过，按默认 180。存用户选的值，不存生效值。
+	TrackStaleMinutes int `json:"track_stale_minutes,omitempty"`
+	// Capsule 是「恢复胶囊主动提醒」（#348）的全局配置；nil = 从没改过，按出厂默认（capsule.Defaults()）。
+	// 存「用户保存过的整份配置」：JSON 里缺的字段（旧版本写的、手改的、以后新增的）在解码时落在出厂默认上，所以不需要迁移。
+	Capsule *capsule.Settings `json:"capsule,omitempty"`
+	// CapsuleOverrides 是单个工作流对全局配置的覆盖（键 = 工作流编号，至多 capsule.MaxOverrides 条）：
+	// 只有出现的字段才覆盖，其余跟着全局走。
+	CapsuleOverrides map[string]capsule.Override `json:"capsule_overrides,omitempty"`
+	Conversations    map[string]ConvPref         `json:"conversations,omitempty"`
+}
+
+// CapsuleSettings 返回生效的全局恢复胶囊提醒配置：没改过的是出厂默认；改过的先规整（越界收进范围、非法时刻丢掉）。
+// 返回的是副本，调用方随便改。
+func (p Prefs) CapsuleSettings() capsule.Settings {
+	if p.Capsule == nil {
+		return capsule.Defaults()
+	}
+	return p.Capsule.Normalize()
+}
+
+// CapsuleFor 返回某个工作流实际生效的恢复胶囊提醒配置：全局配置叠上它自己的覆盖（没有覆盖就是全局本身）。
+func (p Prefs) CapsuleFor(workflowID string) capsule.Settings {
+	g := p.CapsuleSettings()
+	if o, ok := p.CapsuleOverrides[workflowID]; ok {
+		return g.Effective(&o)
+	}
+	return g.Effective(nil)
+}
+
+// ValidCapsuleWorkflowID 检查恢复胶囊覆盖的键（工作流编号）的形状：非空、不含控制字符、长度有限，与会话级偏好用同一套规则。
+func ValidCapsuleWorkflowID(id string) bool {
+	return id == strings.TrimSpace(id) && ValidConversation(conversationPrefixWorkflow+id)
+}
+
+// ValidTrackStaleMinutes 报告用户提交的追踪阈值是否可以接受：0（恢复默认）或 30~1440 分钟。
+func ValidTrackStaleMinutes(m int) bool {
+	return m == 0 || (m >= TrackStaleMinMinutes && m <= TrackStaleMaxMinutes)
+}
+
+// clampTrackStale 与 clampBoardStale 同理：没设置过（0）或负数当作没设置，越界的收到边界上。
+func clampTrackStale(m int) int {
+	switch {
+	case m <= 0:
+		return 0
+	case m < TrackStaleMinMinutes:
+		return TrackStaleMinMinutes
+	case m > TrackStaleMaxMinutes:
+		return TrackStaleMaxMinutes
+	}
+	return m
+}
+
+// TrackStaleAfterMinutes 返回生效的「进行中久未更新」阈值（分钟）：没设置过的按默认。
+func (p Prefs) TrackStaleAfterMinutes() int {
+	if m := clampTrackStale(p.TrackStaleMinutes); m > 0 {
+		return m
+	}
+	return TrackStaleDefaultMinutes
+}
+
+// TrackStaleAfter 返回生效的「进行中久未更新」阈值。
+func (p Prefs) TrackStaleAfter() time.Duration {
+	return time.Duration(p.TrackStaleAfterMinutes()) * time.Minute
 }
 
 // ValidBoardStaleMinutes 报告用户提交的阈值是否可以接受：0（恢复默认）或 30~1440 分钟。
@@ -151,9 +226,26 @@ func (p Prefs) PolicyFor(conversation string, now time.Time) Policy {
 // Normalize 返回规整后的副本（不改动接收者）：补默认预览模式；丢掉非法条目、已过期的静音、
 // 以及与默认策略相同且没有期限的冗余条目；muted 以外的策略不带期限。
 func (p Prefs) Normalize(now time.Time) Prefs {
-	out := Prefs{DND: p.DND, NtfyPreview: p.NtfyPreview, BoardStaleOff: p.BoardStaleOff, BoardStaleMinutes: clampBoardStale(p.BoardStaleMinutes)}
+	out := Prefs{DND: p.DND, NtfyPreview: p.NtfyPreview, BoardStaleOff: p.BoardStaleOff, BoardStaleMinutes: clampBoardStale(p.BoardStaleMinutes),
+		TrackOff: p.TrackOff, TrackStaleMinutes: clampTrackStale(p.TrackStaleMinutes)}
 	if !out.NtfyPreview.Valid() {
 		out.NtfyPreview = PreviewAuto
+	}
+	if p.Capsule != nil {
+		c := p.Capsule.Normalize()
+		out.Capsule = &c
+	}
+	for id, o := range p.CapsuleOverrides {
+		if !ValidCapsuleWorkflowID(id) {
+			continue
+		}
+		if o = o.Normalize(); o.IsZero() {
+			continue // 一项覆盖都没有：不必占位置
+		}
+		if out.CapsuleOverrides == nil {
+			out.CapsuleOverrides = make(map[string]capsule.Override)
+		}
+		out.CapsuleOverrides[id] = o
 	}
 	for id, cp := range p.Conversations {
 		if !ValidConversation(id) || !cp.Policy.Valid() {
@@ -186,6 +278,9 @@ func (p Prefs) Validate() error {
 	}
 	if len(p.Conversations) > MaxConversations {
 		return fmt.Errorf("%w：会话级设置最多 %d 个，请先清理不用的", ErrInvalidPrefs, MaxConversations)
+	}
+	if len(p.CapsuleOverrides) > capsule.MaxOverrides {
+		return fmt.Errorf("%w：单个会话的恢复胶囊提醒覆盖最多 %d 条，请先清理不用的", ErrInvalidPrefs, capsule.MaxOverrides)
 	}
 	return nil
 }

@@ -231,9 +231,14 @@ func TestInstallLinuxUserScope(t *testing.T) {
 	}
 }
 
-func TestInstallFailsWithoutSystemd(t *testing.T) {
+// 容器里没有 systemd 时保持原来的报错：容器里的常驻靠容器自己的重启策略托管，往里装一个看护只会在容器重建时一起消失。
+// （非容器的没有 systemd 的主机改用程序自带的看护，见 svcmgr_userland_test.go。）
+func TestInstallFailsWithoutSystemdInContainer(t *testing.T) {
 	h := newFakeHost(t, "linux", 0)
 	if err := os.RemoveAll(h.sys.p("/run/systemd/system")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(h.sys.p("/.dockerenv"), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	c, cfg := testConfig(t, common{})

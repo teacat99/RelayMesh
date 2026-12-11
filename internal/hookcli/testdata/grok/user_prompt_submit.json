@@ -1,0 +1,13 @@
+{
+ "cwd": "/work/proj",
+ "hookEventName": "user_prompt_submit",
+ "hook_event_name": "UserPromptSubmit",
+ "permissionMode": "bypassPermissions",
+ "permission_mode": "bypassPermissions",
+ "prompt": "依次做三件事：1) 读取 README.md；2) 用 shell 工具执行 ls /nonexistent-dir-rm（它会失败，这是预期的）；3) 只回复 DONE。",
+ "promptId": "1fb9420d-243a-426f-af5b-13dec7fad6aa",
+ "sessionId": "7f3c2a10-5b6d-4e8f-9a01-2b3c4d5e6f70",
+ "session_id": "7f3c2a10-5b6d-4e8f-9a01-2b3c4d5e6f70",
+ "timestamp": "2026-12-09T09:47:28.874494752+00:00",
+ "workspaceRoot": "/work/proj"
+}

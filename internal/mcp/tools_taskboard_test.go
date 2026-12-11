@@ -588,11 +588,13 @@ func TestTaskBoardSchemaMatchesDispatcher(t *testing.T) {
 		t.Errorf("只有 workflow_id 是必填（action 默认 overview）: %v", schema.Required)
 	}
 	actions := schema.Properties["action"].Enum
-	if strings.Join(actions, ",") != "overview,list,plan,batch" {
+	if strings.Join(actions, ",") != "overview,list,digest,plan,batch" {
 		t.Fatalf("action 枚举: %v", actions)
 	}
 	for _, a := range actions {
-		_, err := boardRaw(t, srv, "wf-schema", map[string]any{"action": a})
+		// digest 返回的是 Markdown 文本而不是 JSON 对象，所以这里直接调用调度入口，只看「认不认识这个 action」。
+		raw, _ := json.Marshal(map[string]any{"action": a, "workflow_id": "wf-schema"})
+		_, err := srv.handleTaskBoard(context.Background(), raw)
 		if err != nil && strings.Contains(err.Error(), "unknown action") {
 			t.Errorf("声明了 action %q，但调度表不认识它", a)
 		}

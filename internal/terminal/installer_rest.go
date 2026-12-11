@@ -37,6 +37,8 @@ const EvInstallServe = "install_serve"
 func (h *Hub) mountInstaller(engine *gin.Engine) {
 	engine.GET("/i/:ticket/:name", h.handleInstallAsset)
 	engine.HEAD("/i/:ticket/:name", h.handleInstallAsset)
+	// 升级进程的进度汇报（#338 / M5）：只认升级窗口的票据，见 upgrade_report.go。
+	engine.POST("/i/:ticket/report", h.handleUpgradeReport)
 }
 
 // ---------- 票据 ----------
@@ -77,15 +79,23 @@ func (h *Hub) currentInstallTicket() string {
 
 // ---------- 限速 ----------
 
-// installLimiter 是 /i/ 的来源地址限速：每个地址每分钟 installRatePerMinute 次请求（无论成功与否都计数）。
+// installLimiter 是来源地址限速：每个地址每分钟 perMinute 次请求（无论成功与否都计数）。/i/ 用默认的 installRatePerMinute，
+// 取 Hub 保管的 Key 的入口（sdk_key.go）用更严的次数，各自一个实例、互不占用对方的额度。
 type installLimiter struct {
 	mu   sync.Mutex
 	now  func() time.Time
 	rate map[string]*rateWindow
+	// perMinute 是每个地址每分钟的次数上限；0 = installRatePerMinute。
+	perMinute int
 }
 
 func newInstallLimiter(now func() time.Time) *installLimiter {
 	return &installLimiter{now: now, rate: make(map[string]*rateWindow)}
+}
+
+// newIPLimiter 创建每个来源地址每分钟最多 perMinute 次的限速器。
+func newIPLimiter(now func() time.Time, perMinute int) *installLimiter {
+	return &installLimiter{now: now, rate: make(map[string]*rateWindow), perMinute: perMinute}
 }
 
 func (l *installLimiter) allow(ip string) bool {
@@ -104,7 +114,11 @@ func (l *installLimiter) allow(ip string) bool {
 		w = &rateWindow{start: now}
 		l.rate[ip] = w
 	}
-	if w.n >= installRatePerMinute {
+	limit := l.perMinute
+	if limit <= 0 {
+		limit = installRatePerMinute
+	}
+	if w.n >= limit {
 		return false
 	}
 	w.n++
@@ -128,18 +142,36 @@ type InstallStatus struct {
 	// RELAYMESH_VERSION 固定成这个版本——脚本默认取「最新正式版」，预览期间那里没有 Agent，命令会失败。
 	// 值经 buildinfo.ReleaseTag 重新拼出，只含数字、点、连字符、小写字母与前缀 v。
 	Version string `json:"version,omitempty"`
+	// Android 是 Hub 自带的 Android 安装包（分发目录里的 relaymesh-agent-android-*.apk），连同大小与 SHA-256；没有就不返回。
+	// 与 Available 互不影响：只放了 APK、没有 Agent 二进制的分发目录，界面也能给出 Hub 的 APK 下载地址（要用 Ticket）。
+	Android []AndroidApkStatus `json:"android,omitempty"`
+}
+
+// AndroidApkStatus 是 /status 里一个可从 Hub 下载的 Android 安装包。下载地址是 /i/<Ticket>/<Name>（票据与 Agent 安装命令共用，
+// 随发现窗口生灭）；SHA256 让界面能把校验和展示给用户核对（APK 不进 Agent 的 checksums.txt）。
+type AndroidApkStatus struct {
+	Name   string   `json:"name"`
+	Size   int64    `json:"size"`
+	SHA256 string   `json:"sha256"`
+	ABIs   []string `json:"abis"`
 }
 
 func (h *Hub) installStatus() *InstallStatus {
 	assets := h.dist.List()
+	apks := h.dist.AndroidAssets()
 	st := &InstallStatus{Available: len(assets) > 0, Version: buildinfo.ReleaseTag(h.version)}
-	if !st.Available {
+	for _, a := range apks {
+		st.Android = append(st.Android, AndroidApkStatus{Name: a.Name, Size: a.Size, SHA256: a.SHA256, ABIs: a.ABIs})
+	}
+	if !st.Available && len(apks) == 0 {
 		return st
 	}
 	for _, a := range assets {
 		st.Platforms = append(st.Platforms, a.Platform())
 	}
-	st.SPKIPin = h.currentTLSSPKI()
+	if st.Available {
+		st.SPKIPin = h.currentTLSSPKI()
+	}
 	st.Ticket = h.currentInstallTicket()
 	return st
 }
@@ -165,9 +197,14 @@ func (h *Hub) handleInstallAsset(c *gin.Context) {
 	// 先做不碰数据库的判断：票据匹配（发现窗口的票据，或某台主机升级窗口的票据）、名字合法。任何一项不满足都是同一个 404。
 	now := h.now()
 	active, _, _, epoch := h.disc.snapshot(now)
-	validName := installer.IsScript(name) || name == installer.ChecksumsName || installer.ValidAssetName(name)
+	isAPK := installer.ValidAndroidAssetName(name)
+	validName := installer.IsScript(name) || name == installer.ChecksumsName || installer.ValidAssetName(name) || isAPK
 	discOK := active && h.installTickets.valid(epoch, c.Param("ticket"))
 	upgradeHost, upgradeOK := h.upgrades.ticketHost(c.Param("ticket"), now)
+	// Android 安装包只认发现窗口的票据：Android 上的 Agent 随 App 更新、没有升级窗口，某台主机的升级票据不该能取它。
+	if isAPK {
+		upgradeOK = false
+	}
 	if !validName || !(discOK || upgradeOK) {
 		// 拒绝事件与成功事件使用不同的限流键：来路不明的探测不能把真正的安装记录挤掉。
 		h.audit.recordLimited(h.ctx, "deny|"+ip, auditEvent{
@@ -227,7 +264,11 @@ func (h *Hub) serveInstallBinary(c *gin.Context, name, ip, via string) {
 		c.String(http.StatusServiceUnavailable, "busy")
 		return
 	}
-	f, st, err := h.dist.Open(name)
+	open := h.dist.Open
+	if installer.ValidAndroidAssetName(name) {
+		open = h.dist.OpenAndroid
+	}
+	f, st, err := open(name)
 	if err != nil {
 		c.String(http.StatusNotFound, "not found")
 		return

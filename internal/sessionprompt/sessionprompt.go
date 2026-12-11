@@ -117,7 +117,7 @@ func VarList() []VarInfo {
 func SampleVars() Vars {
 	return Vars{
 		Workflow: "wf-示例", Title: "示例会话", Project: "/home/me/project", Host: "dev-box",
-		Mode: "异步对话", Auth: "标准授权 L1", Phase: "开发", Resident: "做完所有非暂缓任务再收尾",
+		Mode: "异步对话", Auth: "标准授权 L1", Phase: "开发", Resident: "做完所有非评审 / 暂缓任务再收尾",
 		Inbox: "1", Tasks: "3 个（#12 #15 #20）", Next: "跑回归并推送", Anchor: "a1b2c3d 修复唤醒词",
 		Limit: "本次运行最长 30 分钟，到点会被强制结束：请在那之前先向 RelayMesh 汇报进度，没做完的写清下一步。",
 	}

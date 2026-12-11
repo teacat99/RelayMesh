@@ -117,6 +117,15 @@ const showNewPass = ref(false)
 const isUpdatingCredentials = ref(false)
 const isResettingCredentials = ref(false)
 
+// 登录账号的输入框跟着「当前账号」走（#366）：账号名只有登录之后的状态接口才会给，打开这一页时可能还没到——
+// 输入框没被改过（内容仍等于上一次的当前账号）就跟着更新，免得带着默认的 admin 去「修改密码」，把管理账号悄悄改了名。
+watch(
+  () => authStore.currentUsername,
+  (now, before) => {
+    if (!editUsername.value || editUsername.value === before) editUsername.value = now
+  },
+)
+
 // 凭据管理状态
 const credIsEditing = ref(false)
 const credEditTarget = ref<number | null>(null)

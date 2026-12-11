@@ -80,6 +80,10 @@ type upgradeJob struct {
 	failCode, detail string
 	rolledBack       bool
 	started, updated time.Time
+	// step / stepDetail / stepSeq 是升级进程（relaymesh-agent upgrade --auto-rollback）经票据汇报的最近一步（#338 / M5）：
+	// 序号单调递增，Hub 只接受比 stepSeq 更大的，乱序与重放无害。
+	step, stepDetail string
+	stepSeq          int64
 }
 
 func (j *upgradeJob) terminal() bool {
@@ -110,9 +114,13 @@ type UpgradeJobView struct {
 	From    string `json:"from"`
 	To      string `json:"to"`
 	// Code / Detail 在失败时说明原因；RolledBack 表示新版本没有连上服务端，已经自动还原成旧版本。
-	Code       string    `json:"code,omitempty"`
-	Detail     string    `json:"detail,omitempty"`
-	RolledBack bool      `json:"rolled_back,omitempty"`
+	Code       string `json:"code,omitempty"`
+	Detail     string `json:"detail,omitempty"`
+	RolledBack bool   `json:"rolled_back,omitempty"`
+	// Step / StepDetail 是升级进程最近汇报的步骤（prepared / backed_up / swapped / restarted / rolling_back …）及其说明；
+	// 没有汇报过（旧版本 Agent、手动升级、汇报没送达）时为空。它只是观测，请求的结果仍以 State 为准。
+	Step       string    `json:"step,omitempty"`
+	StepDetail string    `json:"step_detail,omitempty"`
 	StartedAt  time.Time `json:"started_at"`
 	UpdatedAt  time.Time `json:"updated_at"`
 }
@@ -124,6 +132,8 @@ func (j *upgradeJob) view(now time.Time) *UpgradeJobView {
 		Code:       j.failCode,
 		Detail:     j.detail,
 		RolledBack: j.rolledBack,
+		Step:       j.step,
+		StepDetail: j.stepDetail,
 		StartedAt:  j.started,
 		UpdatedAt:  j.updated,
 	}
@@ -190,6 +200,51 @@ func (u *upgradeJobs) advance(code, id string, now time.Time, apply func(*upgrad
 	}
 	j.updated = now
 	return *j, true
+}
+
+// reportOutcome 是 report 的结果。
+type reportOutcome int
+
+const (
+	reportRejected reportOutcome = iota // 没有这次升级：作业不存在、编号对不上或已结束
+	reportStale                         // 序号不比已记录的大（重放 / 乱序）：无害，不改变任何东西
+	reportApplied                       // 已记下
+)
+
+// report 记下升级进程汇报的一步（#338 / M5），返回记下后的副本。
+//   - 请求不存在、编号对不上或已结束 → reportRejected（调用方回 404，让汇报方停止重试）；
+//   - 序号不比已记录的大 → reportStale（调用方回成功，让汇报方把它从队列里划掉）；
+//   - 过程性步骤只更新进展（并刷新 updated，请求不会因升级进程一直在忙而被标成「停滞」）；
+//     请求若还停在交接之前（升级进程的汇报比 Agent 的 handoff 帧先到），顺势升到「已交接」——升级进程在跑就说明交接早已完成；
+//   - 终态步骤（rolled_back / failed / interrupted）是升级进程亲口说的「已经结束」，把请求收成失败：
+//     比干等新版本握手或超时更早、也更准确；失败码沿用 settleOnline 的写法（已还原单独成码，其余记为 apply）。
+//
+// 成功没有对应的步骤：新版本的握手（settleOnline）才是成功的唯一依据。
+func (u *upgradeJobs) report(code string, r termproto.UpgradeReport, now time.Time) (upgradeJob, reportOutcome) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	j := u.m[code]
+	if j == nil || j.id != r.ID || j.terminal() {
+		return upgradeJob{}, reportRejected
+	}
+	if r.Seq <= j.stepSeq {
+		return *j, reportStale
+	}
+	j.stepSeq, j.step, j.stepDetail = r.Seq, r.Step, r.Detail
+	j.updated = now
+	switch r.Step {
+	case termproto.UpgradeStepRolledBack:
+		j.state, j.rolledBack = UpgradeJobFailed, true
+		j.failCode, j.detail = termproto.UpgradeOutcomeRolledBack, r.Detail
+	case termproto.UpgradeStepFailed, termproto.UpgradeStepInterrupted:
+		j.state = UpgradeJobFailed
+		j.failCode, j.detail = termproto.UpgradeCodeApply, r.Detail
+	default:
+		if upgradeJobRank(UpgradeJobHandoff) > upgradeJobRank(j.state) {
+			j.state = UpgradeJobHandoff
+		}
+	}
+	return *j, reportApplied
 }
 
 // settleOnline 在这台主机的 Agent（重新）上线时判定未结束的请求：

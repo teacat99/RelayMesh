@@ -1,0 +1,21 @@
+{
+  "_doc": "Hub 生成的站内深链与网页路由 / 页面参数之间的契约（#332）。Go 一侧 internal/deeplink/deeplink_test.go 逐条核对「builder(args) 生成的地址 == link」；前端一侧 frontend/src/lib/deepLinks.test.ts 读同一份文件：route 是 router/index.ts 里写的路径原文，query 里的每个键必须出现在 consumer 页面的源码里（route.query.<键>），home 的用例还要用真实的 deepLinkTarget 解析出 target。两头任何一边改了路径或参数名，对应的测试先红。改这份文件必须两边一起改。",
+  "cases": [
+    { "name": "主界面：只给工作流", "builder": "Home", "args": ["wf-1", ""], "link": "/?wf=wf-1", "route": "/", "query": ["wf"], "consumer": "composables/useNotifyRuntime.ts", "target": { "wf": "wf-1", "sid": "", "q": "" } },
+    { "name": "主界面：工作流加会话", "builder": "Home", "args": ["wf-1", "sess-ab12"], "link": "/?wf=wf-1&s=sess-ab12", "route": "/", "query": ["wf", "s"], "consumer": "composables/useNotifyRuntime.ts", "target": { "wf": "wf-1", "sid": "sess-ab12", "q": "" } },
+    { "name": "主界面：只给会话", "builder": "Home", "args": ["", "sess-ab12"], "link": "/?s=sess-ab12", "route": "/", "query": ["s"], "consumer": "composables/useNotifyRuntime.ts", "target": { "wf": "", "sid": "sess-ab12", "q": "" } },
+    { "name": "主界面：什么都不给就是首页", "builder": "Home", "args": ["", ""], "link": "/", "route": "/", "query": [] },
+    { "name": "主界面：工作流编号带空格与中文", "builder": "Home", "args": ["e2e ntfy 链接", "sess-1"], "link": "/?wf=e2e+ntfy+%E9%93%BE%E6%8E%A5&s=sess-1", "route": "/", "query": ["wf", "s"], "consumer": "composables/useNotifyRuntime.ts", "target": { "wf": "e2e ntfy 链接", "sid": "sess-1", "q": "" } },
+    { "name": "确认卡：点名 Q23", "builder": "Confirm", "args": ["wf-1", "Q23"], "link": "/?wf=wf-1&q=Q23", "route": "/", "query": ["wf", "q"], "consumer": "composables/useNotifyRuntime.ts", "target": { "wf": "wf-1", "sid": "", "q": "Q23" } },
+    { "name": "确认卡：编号写法不对就只打开工作流", "builder": "Confirm", "args": ["wf-1", "23"], "link": "/?wf=wf-1", "route": "/", "query": ["wf"], "consumer": "composables/useNotifyRuntime.ts", "target": { "wf": "wf-1", "sid": "", "q": "" } },
+    { "name": "群聊页", "builder": "Group", "args": ["grp:ab12"], "link": "/group/grp:ab12", "route": "/group/:groupId?", "query": [] },
+    { "name": "群聊页：编号里有斜杠、空格与中文", "builder": "Group", "args": ["g/1 中"], "link": "/group/g%2F1%20%E4%B8%AD", "route": "/group/:groupId?", "query": [] },
+    { "name": "任务页：打开一个任务的详情", "builder": "WorkTask", "args": ["wf-1", "12"], "link": "/work/wf-1?task=12", "route": "/work/:workflowId?", "query": ["task"], "consumer": "components/work/WorkPage.vue" },
+    { "name": "任务页：只打开任务页", "builder": "WorkTask", "args": ["wf-1", "0"], "link": "/work/wf-1", "route": "/work/:workflowId?", "query": [] },
+    { "name": "任务页：套上「待接取」筛选", "builder": "WorkOffered", "args": ["wf-1"], "link": "/work/wf-1?quick=offered", "route": "/work/:workflowId?", "query": ["quick"], "consumer": "components/work/WorkPage.vue" },
+    { "name": "任务页：工作流编号带空格、斜杠与中文", "builder": "WorkOffered", "args": ["wf b/中"], "link": "/work/wf%20b%2F%E4%B8%AD?quick=offered", "route": "/work/:workflowId?", "query": ["quick"], "consumer": "components/work/WorkPage.vue" },
+    { "name": "ExecMesh 终端页", "builder": "Exec", "args": [], "link": "/exec", "route": "/exec", "query": [] },
+    { "name": "模型线程页：点名一次运行", "builder": "ExecRun", "args": ["ab12cd", "run-9"], "link": "/exec/r/ab12cd?run=run-9", "route": "r/:key", "query": ["run"], "consumer": "views/exec/ExecThreadView.vue" },
+    { "name": "模型线程页：没有线程键就退回终端页", "builder": "ExecRun", "args": ["", "run-9"], "link": "/exec", "route": "/exec", "query": [] }
+  ]
+}

@@ -18,7 +18,7 @@ func TestRunInfoFromEvent_MapsFacts(t *testing.T) {
 	end := time.Date(2026, 10, 10, 9, 0, 0, 0, time.UTC)
 	ev := terminal.RunEndEvent{
 		Run: model.TerminalRun{
-			RunID: "run-1", State: model.RunFailed, Target: "RM-AAAA-BBBB",
+			RunID: "run-1", ThreadKey: "t1ab", State: model.RunFailed, Target: "RM-AAAA-BBBB",
 			Description: "回归测试", Command: "go test ./...", ExitCode: ptrInt(2), Signal: "",
 			DurationMS: 90_500, WorkflowID: "wf-1", ProjectDirectory: "/home/dev/RelayMesh", EndedAt: &end,
 			PreviewHead: "不该出现在推送里的输出", PreviewTail: "同上",
@@ -29,6 +29,9 @@ func TestRunInfoFromEvent_MapsFacts(t *testing.T) {
 
 	if in.RunID != "run-1" || in.State != model.RunFailed || in.Machine != "RM-AAAA-BBBB" {
 		t.Errorf("标识 / 状态 / 机器码不对：%+v", in)
+	}
+	if in.ThreadKey != "t1ab" {
+		t.Errorf("线程键要带上（点开推送据此打开线程页并点名这次运行）：%+v", in)
 	}
 	if in.Description != "回归测试" || in.Command != "go test ./..." || in.WorkflowID != "wf-1" || in.ProjectDirectory != "/home/dev/RelayMesh" {
 		t.Errorf("说明 / 命令 / 项目不对：%+v", in)

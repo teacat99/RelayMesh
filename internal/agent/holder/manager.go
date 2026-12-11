@@ -2,6 +2,7 @@ package holder
 
 import (
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/teacat99/RelayMesh/v2/internal/agent/ptyhost"
 	"github.com/teacat99/RelayMesh/v2/internal/agent/record"
+	"github.com/teacat99/RelayMesh/v2/internal/recordcrypt"
 	"github.com/teacat99/RelayMesh/v2/internal/termproto"
 )
 
@@ -78,7 +80,9 @@ type Manager struct {
 	shell   ShellFunc
 	rec     *record.Store
 	recFail bool
-	ssh     *sshGateway // 非 nil 表示本机开启了 SSH 网关
+	// encNote 记着最近一次应用的记录加密策略（on:<指纹> / invalid:<原因> / 空 = 不要求），只用来让日志在状态变化时才写一次。
+	encNote atomic.Value // string
+	ssh     *sshGateway  // 非 nil 表示本机开启了 SSH 网关
 	now     func() time.Time
 	logf    func(string, ...any)
 
@@ -96,6 +100,9 @@ type Manager struct {
 	observer func()
 	closed   bool
 	draining bool
+	// afterIdleCount 只给测试用（生产里恒为 nil）：DrainIfIdle 清点完运行中的会话之后、下结论之前调用，
+	// 让测试能在这条最窄的缝隙里塞进一次新建会话，确认「清点之后到来的会话进不来」。
+	afterIdleCount func()
 
 	loopStop chan struct{}
 	loopDone chan struct{}
@@ -229,10 +236,44 @@ func (m *Manager) changed() {
 	}
 }
 
-// SetDraining 进入排空状态：此后不再接受新会话。不可逆。
+// SetDraining 进入排空状态：此后不再接受新会话。要回到正常只有 ClearDraining（撤销排空）。
 func (m *Manager) SetDraining() {
 	m.mu.Lock()
 	m.draining = true
+	m.mu.Unlock()
+}
+
+// DrainIfIdle 仅在没有任何运行中的会话时进入排空，返回是否进入；没进入时 running 是当时运行中的会话数，状态原样。
+//
+// 先关门再清点：OpenWith 在登记会话之前会再核对一次 admitLocked（见其中「准备期间策略或状态可能已变化」），
+// 所以门一关，正在创建中的会话也会在登记那一步被拒绝，不会混进一个「已在排空却又多出会话」的守护进程；
+// 清点发现还有运行中的会话就把门重新打开。这个短暂的窗口里到来的新会话可能被误拒一次，换来的是绝不会结束任何运行中的会话。
+func (m *Manager) DrainIfIdle() (ok bool, running int) {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return false, 0
+	}
+	was := m.draining
+	m.draining = true
+	m.mu.Unlock()
+	running = m.RunningCount()
+	if m.afterIdleCount != nil {
+		m.afterIdleCount()
+	}
+	if running > 0 {
+		if !was {
+			m.ClearDraining()
+		}
+		return false, running
+	}
+	return true, 0
+}
+
+// ClearDraining 撤销排空：重新接受新会话。
+func (m *Manager) ClearDraining() {
+	m.mu.Lock()
+	m.draining = false
 	m.mu.Unlock()
 }
 
@@ -273,8 +314,30 @@ type OpenOptions struct {
 	SSH *termproto.SSHTarget
 }
 
+// slowOpenLogAfter 是「新建会话算慢」的门槛：总耗时达到它，就把分段耗时写进日志。
+//
+// 为什么要有它（#426）：Android 真机上有一次新建会话的请求过了约 29 秒才被处理，Hub 等了 10 秒就放弃了，
+// 而设备日志里什么都没有，没法区分是「请求在路上卡了」还是「这台设备上创建会话本身很慢」。
+// 正常的新建只要几毫秒，不会产生任何日志；变量而不是常量，只是为了让测试不必真等一秒。
+var slowOpenLogAfter = time.Second
+
+// openTiming 记录新建会话各段的耗时。
+type openTiming struct {
+	shell, spawn, rec time.Duration
+}
+
+// roundMs 把时长取整到毫秒：写进日志的耗时不需要纳秒。
+func roundMs(d time.Duration) time.Duration { return d.Round(time.Millisecond) }
+
 // OpenWith 新建一个会话。
 func (m *Manager) OpenWith(oo OpenOptions) (termproto.SessionInfo, error) {
+	began := time.Now()
+	var tm openTiming
+	defer func() {
+		if total := time.Since(began); total >= slowOpenLogAfter {
+			m.logf("新建会话耗时 %s（准备 shell %s、启动进程 %s、建记录 %s）", roundMs(total), roundMs(tm.shell), roundMs(tm.spawn), roundMs(tm.rec))
+		}
+	}()
 	rows, cols := termproto.ClampSize(oo.Rows, oo.Cols)
 	if oo.Compact && cols > termproto.CompactMaxCols {
 		cols = termproto.CompactMaxCols
@@ -299,13 +362,17 @@ func (m *Manager) OpenWith(oo OpenOptions) (termproto.SessionInfo, error) {
 		if m.ssh == nil {
 			return termproto.SessionInfo{}, sshFail(termproto.SSHCodeDisabled, "这台主机没有开启 SSH 网关（--ssh-gateway）")
 		}
+		t0 := time.Now()
 		t, err := m.ssh.openTerminal(oo.SSH, rows, cols)
+		tm.spawn = time.Since(t0)
 		if err != nil {
 			return termproto.SessionInfo{}, err
 		}
 		term, shellPath, target = t, sshShellName, oo.SSH.ID
 	} else {
+		t0 := time.Now()
 		spec, err := m.shell(rows, cols)
+		tm.shell = time.Since(t0)
 		if err != nil {
 			return termproto.SessionInfo{}, fmt.Errorf("prepare shell: %w", err)
 		}
@@ -313,7 +380,9 @@ func (m *Manager) OpenWith(oo OpenOptions) (termproto.SessionInfo, error) {
 		if dir := usableDir(oo.Cwd); dir != "" {
 			spec.Dir = dir
 		}
+		t0 = time.Now()
 		t, err := m.spawner.Spawn(spec)
+		tm.spawn = time.Since(t0)
 		if err != nil {
 			return termproto.SessionInfo{}, fmt.Errorf("start shell: %w", err)
 		}
@@ -339,9 +408,11 @@ func (m *Manager) OpenWith(oo OpenOptions) (termproto.SessionInfo, error) {
 	}
 	switch {
 	case m.rec != nil:
+		t0 := time.Now()
 		s.rec, s.recState = m.rec.Begin(record.Meta{
 			SID: id, Name: name, Shell: filepath.Base(shellPath), Rows: rows, Cols: cols, Incognito: oo.Incognito,
 		})
+		tm.rec = time.Since(t0)
 	case m.recFail:
 		s.recState = record.StateError
 	}
@@ -431,13 +502,15 @@ func (m *Manager) ApplyPolicy(p termproto.Policy) {
 	m.mu.Unlock()
 
 	if m.rec != nil {
-		m.rec.SetPolicy(record.Policy{
+		pol := record.Policy{
 			Off:           p.RecOff,
 			RetentionDays: p.RecRetentionDays,
 			SessionBytes:  int64(p.RecSessionMB) << 20,
 			SessionLines:  int64(p.RecMaxLines),
 			HostBytes:     int64(p.RecHostMB) << 20,
-		})
+		}
+		m.applyRecEnc(&pol, p.RecEnc)
+		m.rec.SetPolicy(pol)
 	}
 
 	if len(victims) > 0 {
@@ -449,6 +522,52 @@ func (m *Manager) ApplyPolicy(p termproto.Policy) {
 	if idleChanged {
 		m.changed() // 每个会话报告的生效生命周期变了：让 Hub 的会话列表尽快跟上
 	}
+}
+
+// applyRecEnc 把服务端下发的记录加密接收方（#329 第 2 期）翻译成记录引擎的策略。
+// 公钥无效时不能退回明文：交给记录引擎暂停记录（EncErr），并如实写进日志。状态变化时才写日志，策略被反复下发不会刷屏。
+func (m *Manager) applyRecEnc(pol *record.Policy, e *termproto.RecEnc) {
+	note := ""
+	switch {
+	case e == nil:
+	default:
+		r, err := recipientFromPolicy(e)
+		if err != nil {
+			pol.EncErr = err.Error()
+			note = "invalid:" + pol.EncErr
+			break
+		}
+		pol.Enc = &r
+		note = "on:" + recordcrypt.KIDHex(r.KID)
+	}
+	prev, _ := m.encNote.Swap(note).(string)
+	if prev == note {
+		return
+	}
+	switch {
+	case pol.EncErr != "":
+		m.logf("服务端下发的终端记录加密公钥无效，新记录已暂停（不会退回写明文）: %s", termproto.SanitizeText(pol.EncErr, 120))
+	case pol.Enc != nil:
+		m.logf("终端记录加密已启用：此后新写入的记录只有 Hub 解得开（密钥指纹 %s）", recordcrypt.KIDHex(pol.Enc.KID))
+	case prev != "":
+		m.logf("终端记录加密已关闭（服务端不再要求）：此后新写入的记录为明文")
+	}
+}
+
+// recipientFromPolicy 校验并解出策略里的接收方：公钥必须是 32 字节的 X25519 公钥，指纹必须与公钥一致。
+func recipientFromPolicy(e *termproto.RecEnc) (recordcrypt.Recipient, error) {
+	pub, err := base64.StdEncoding.DecodeString(e.Pub)
+	if err != nil {
+		return recordcrypt.Recipient{}, fmt.Errorf("公钥不是有效的 base64: %w", err)
+	}
+	if e.KID == "" {
+		return recordcrypt.Recipient{}, errors.New("缺少公钥指纹")
+	}
+	r, err := recordcrypt.NewRecipient(e.KID, pub)
+	if err != nil {
+		return recordcrypt.Recipient{}, err
+	}
+	return r, nil
 }
 
 // KillAll 终止全部会话。

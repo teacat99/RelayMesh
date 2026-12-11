@@ -172,8 +172,9 @@ func TestTerminalLauncherNamesAreUniqueCaseInsensitive(t *testing.T) {
 
 func TestTerminalLauncherLimitOnlyBlocksNewOnes(t *testing.T) {
 	st := newMemStore(t)
+	st.SetTerminalLauncherLimit(5) // 安全阀调小：错误路径不必真的建几百条
 	ctx := context.Background()
-	for i := 0; i < MaxTerminalLaunchers; i++ {
+	for i := 0; i < st.TerminalLauncherLimit(); i++ {
 		if _, _, err := st.UpsertTerminalLauncher(ctx, okLauncher(fmt.Sprintf("l-%d", i), fmt.Sprintf("预设 %d", i))); err != nil {
 			t.Fatalf("第 %d 条应能保存: %v", i, err)
 		}
@@ -225,19 +226,96 @@ func TestTerminalLauncherDecodeToleratesGarbage(t *testing.T) {
 		t.Fatalf("应只留下合法、不重复的两条: %+v err=%v", got, err)
 	}
 
-	// 数量超出上限的存档只留前 MaxTerminalLaunchers 条。
+	// 读取从不按数量截断（#399）：以前超过 20 条的存档会被截到前 20 条，下一次保存再写回就永久丢了。
+	// 这里连安全阀（MaxTerminalLaunchers）之外的 5 条也要一条不少地读出来。
+	put(launchersDoc(MaxTerminalLaunchers + 5))
+	if got, _ := st.ListTerminalLaunchers(ctx); len(got) != MaxTerminalLaunchers+5 {
+		t.Fatalf("读取不该按数量截断：应有 %d 条，得到 %d", MaxTerminalLaunchers+5, len(got))
+	}
+	put(launchersDoc(25))
+	if got, _ := st.ListTerminalLaunchers(ctx); len(got) != 25 {
+		t.Fatalf("超过旧上限 20 的存档应原样读出 25 条，得到 %d", len(got))
+	}
+}
+
+// launchersDoc 拼一份有 n 条合法预设的存档 JSON（编号 n-0 … n-(n-1)，名字互不相同）。
+func launchersDoc(n int) string {
 	var sb strings.Builder
 	sb.WriteString(`{"launchers":[`)
-	for i := 0; i < MaxTerminalLaunchers+5; i++ {
+	for i := 0; i < n; i++ {
 		if i > 0 {
 			sb.WriteString(",")
 		}
 		fmt.Fprintf(&sb, `{"id":"n-%d","name":"预设 %d","host":%q}`, i, i, launcherHost)
 	}
 	sb.WriteString(`]}`)
-	put(sb.String())
+	return sb.String()
+}
+
+// 安全阀（#399）：默认 500，远高于正常使用；读取不截断，只在新增时拦；已有的照常改、删，删一条后又能新增。
+func TestTerminalLauncherSafetyValve(t *testing.T) {
+	st := newMemStore(t)
+	if MaxTerminalLaunchers != 500 || st.TerminalLauncherLimit() != MaxTerminalLaunchers {
+		t.Fatalf("安全阀默认应是 500，且生效值等于它: const=%d effective=%d", MaxTerminalLaunchers, st.TerminalLauncherLimit())
+	}
+	ctx := context.Background()
+	if err := st.WithTx(ctx, func(tx *gorm.DB) error {
+		return tx.Save(&model.SystemSetting{Key: TerminalLaunchersKey, Value: launchersDoc(MaxTerminalLaunchers)}).Error
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := st.ListTerminalLaunchers(ctx); err != nil || len(got) != MaxTerminalLaunchers {
+		t.Fatalf("存满安全阀的存档应全部读出: n=%d err=%v", len(got), err)
+	}
+	_, _, err := st.UpsertTerminalLauncher(ctx, okLauncher("l-over", "超出"))
+	if !errors.Is(err, ErrLauncherLimit) {
+		t.Fatalf("存满之后的新增应被拒绝: %v", err)
+	}
+	if msg := err.Error(); !strings.Contains(msg, "500") || !strings.Contains(msg, "安全上限") {
+		t.Fatalf("提示要写明是安全上限与数字: %q", msg)
+	}
+	edit := okLauncher("n-7", "预设 7")
+	edit.Command = "changed"
+	if _, created, err := st.UpsertTerminalLauncher(ctx, edit); err != nil || created {
+		t.Fatalf("存满之后修改已有的应可行: created=%v err=%v", created, err)
+	}
 	if got, _ := st.ListTerminalLaunchers(ctx); len(got) != MaxTerminalLaunchers {
-		t.Fatalf("超出上限的存档应截断到 %d 条，得到 %d", MaxTerminalLaunchers, len(got))
+		t.Fatalf("修改不该改变数量: %d", len(got))
+	}
+	if _, _, err := st.DeleteTerminalLauncher(ctx, "n-0"); err != nil {
+		t.Fatal(err)
+	}
+	if _, created, err := st.UpsertTerminalLauncher(ctx, okLauncher("l-over", "超出")); err != nil || !created {
+		t.Fatalf("删掉一条后又能新增: created=%v err=%v", created, err)
+	}
+}
+
+// 调小安全阀只影响这个库：internal/terminal 的测试默认并行、各有各的库，限值若是进程级的，一个测试调小它就会
+// 让并行的别的测试在建第 4 条预设时被拒（首次实现用的包级变量就这样串扰过）。n ≤ 0 恢复默认。
+func TestTerminalLauncherLimitIsPerStore(t *testing.T) {
+	a, b := newMemStore(t), newMemStore(t)
+	if a.TerminalLauncherLimit() != MaxTerminalLaunchers || b.TerminalLauncherLimit() != MaxTerminalLaunchers {
+		t.Fatalf("默认应都是 %d: a=%d b=%d", MaxTerminalLaunchers, a.TerminalLauncherLimit(), b.TerminalLauncherLimit())
+	}
+	a.SetTerminalLauncherLimit(3)
+	if a.TerminalLauncherLimit() != 3 {
+		t.Fatalf("应调成 3: %d", a.TerminalLauncherLimit())
+	}
+	if b.TerminalLauncherLimit() != MaxTerminalLaunchers {
+		t.Fatalf("调 a 不该影响 b: %d", b.TerminalLauncherLimit())
+	}
+	ctx := context.Background()
+	for i := 0; i < 4; i++ { // b 的安全阀没动：建 4 条都不受 a 的 3 条上限影响
+		if _, _, err := b.UpsertTerminalLauncher(ctx, okLauncher(fmt.Sprintf("l-%d", i), fmt.Sprintf("预设 %d", i))); err != nil {
+			t.Fatalf("b 的第 %d 条应能保存: %v", i, err)
+		}
+	}
+	for _, n := range []int{0, -7} {
+		a.SetTerminalLauncherLimit(n)
+		if a.TerminalLauncherLimit() != MaxTerminalLaunchers {
+			t.Fatalf("n=%d 应恢复默认 %d: %d", n, MaxTerminalLaunchers, a.TerminalLauncherLimit())
+		}
+		a.SetTerminalLauncherLimit(3)
 	}
 }
 

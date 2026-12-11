@@ -1,68 +1,41 @@
 package sessionprompt
 
-import "strings"
-
-// 内置默认模板（v2，#232 D3）。预设、会话、全局设置都没写自己的模板时用它们；用户随时可以在 Web 里改（会话级 / 全局级）。
+// 内置默认模板（v3，#390；v2 是 #232 D3）。预设、会话、全局设置都没写自己的模板时用它们；用户随时可以在 Web 里改（会话级 / 全局级）。
 //
-// 写法上的几条原则：
-//   - 没人在终端里看输出的运行，结果必须发到 RelayMesh，「等我回复」在这里等于结束本次运行——要写明，免得它一句话不说就悄悄退出；
-//   - 带上「现状」（未读追加、未完成任务、检查点的下一步）与常驻规则，醒来就知道在哪、该守什么，不必先调好几个工具摸底；
-//   - 权限沿用本会话此前的授权范围（以回执 auth 行为准），不自行放宽——唤醒是同一场对话的延续，不是新的授权；
-//   - 凡是需要用户决策 / 拍板 / 提供输入的事，一律发确认卡（async_ask）并写 Q 编号，不要只写在汇报里（Q84）；
-//   - 目录是 git 仓库才核对 git 状态，不再对所有目录一律要求。
+// v3 的写法围绕一件事：Cursor 的运行环境会在上下文压缩之后把最初的唤醒词重新拉回对话里（用户 #20679）。
+// 所以唤醒词必须「被重新拉回也无害」，原则如下：
+//   - 不带「现状」（未读追加指令、未完成任务、检查点的下一步、最近交付）和整段常驻规则：它们在被拉回时早已过期，会把注意力拉回旧事；
+//     v2 带着它们，正是被用户指出的问题。现场一律以实时来源为准——检查点、收件箱、任务板、git、每次回执里的授权与常驻规则——并在文字里写明；
+//   - 不写会过期的断言（「上一个会话已中断」之类），也不写一次性的命令：「报到一次」写成「还没报到的话」，被拉回时不会重复报到；
+//   - 续聊（resume）默认就是「继续」两个字：被续聊的对话自己带着 RelayMesh 的接入与汇报约定，二次续聊时越短越不容易偏（用户的经验）；
+//   - 新开对话是全新的对话，不认识这个工作流，所以只保留必须有的三件事：无人值守（结果必须发到 RelayMesh）、工作流编号与「不要另起新的」、
+//     没有可做的事时用重点消息（level:"key"）说明现状后结束——「等我回复」在这里等于结束本次运行，不用再解说；
+//   - 权限以每次回执里的授权为准，唤醒词里不再自带一套规则；目录是 git 仓库才核对 git 状态。
 
 const (
-	// resumeTemplate 是非交互续聊的默认模板。
-	resumeTemplate = `这是一次非交互续聊：没有人在终端里看你的输出，所以结果必须发到 RelayMesh。
-工作流 %workflow（%title），项目目录 %project，模式 %mode，授权档位 %auth，当前阶段 %phase。
-现状（发出这条提示词时由 Hub 现算）：未读追加指令 %inbox 条；未完成任务 %tasks；上次检查点的下一步：%next；最近交付：%anchor。
-常驻规则：%resident
-请先恢复现场：用 RelayMesh 的 workflow_context inbox 读取工作流 %workflow 里我离线期间的追加指令，用 task_board 查看任务清单，再按清单继续；目录是 git 仓库的话先核对 git status 和 git log，不要重复已完成的步骤。
-恢复后先用 interactive_feedback 按回执里的异步规则发一条进度通知说明现状（不要阻塞等回复），再继续：任务进行中就继续执行，已交付或在等我回复就通过 RelayMesh 沟通。凡是需要我决策、拍板或提供输入的事（包括置「暂缓」的任务在等的东西），一律发确认卡（async_ask）并写 Q 编号，不要只写在汇报里，也不要停下来等。
-无论有没有事可做，结束前都要向 RelayMesh 发一条消息说明结果。权限沿用本会话此前的授权范围（以回执 auth 行为准），不自行放宽，超出的先向我确认。仍无法继续就说明原因后结束本次运行，不要重复同样的尝试。`
+	// resumeTemplate 是非交互续聊的默认模板：就是「继续」。
+	resumeTemplate = `继续`
 
-	// newTemplate 是非交互新开对话的默认模板：全新的对话不认识这个工作流，先带着工作流编号接进来，
-	// 与网页新建会话时给用户的启动提示词是同一套「接入」步骤。
+	// newTemplate 是非交互新开对话的默认模板：全新的对话不认识这个工作流，先带着工作流编号接进来。
+	// 没有任何「现状」变量；%title / %workflow / %project 都是不会变的身份信息。
 	newTemplate = `这是一次无人值守的新对话：没有人在终端里看你的输出，所以结果必须发到 RelayMesh。
-请接入 RelayMesh 的工作流（workflow_id：%workflow，标题：%title），项目目录 %project，模式 %mode，授权档位 %auth。
-现状（发出这条提示词时由 Hub 现算）：未读追加指令 %inbox 条；未完成任务 %tasks；上次检查点的下一步：%next。
-常驻规则：%resident
-1. 先调用 RelayMesh 的 interactive_feedback 汇报一次（异步模式下用 wait:false），参数里必须带 workflow_id "%workflow"，project_directory 填你当前工作区的绝对路径；不要另起别的 workflow_id，也不要省略它。
-2. 我可能已经留了第一条指令：第 1 步的回执里带回来了就直接执行；没带回来就调用 workflow_context 的 inbox（workflow_id 同上）读取；仍然没有，就汇报「已接入，等待指示」后结束本次运行。
-3. 之后所有的汇报、提问、确认都沿用这个 workflow_id，并按 RelayMesh 回执里的指引继续；凡是需要我决策、拍板或提供输入的事一律发确认卡（async_ask）并写 Q 编号；「等我回复」在这里等于结束本次运行，所以无论有没有事可做，结束前都要向 RelayMesh 发一条消息说明结果。
-权限以回执 auth 行为准，不自行放宽，超出的先向我确认。`
+接手 RelayMesh 工作流「%title」（workflow_id：%workflow，目录 %project）；调用 RelayMesh 工具一律带这个 workflow_id，不要另起新的。
+现场以实时来源为准，不以这段话为准：先看 checkpoint_get、inbox、task_board 的 overview；目录是 git 仓库就核对 git status，有分支会话再看 branch list。未提交的改动是在途的工作，别覆盖、别回退。
+还没报到的话，用 interactive_feedback（wait:false）向 RelayMesh 报一次：你对现状的判断和接下来要做什么。然后接着做检查点里的下一步（没有检查点就按任务清单，进行中的优先），授权与常驻规则以回执为准，不等我发话；没有可做的事，就用 interactive_feedback（wait:false，level:"key"）向 RelayMesh 说明现状后结束。`
 )
 
 // Builtin 返回某类唤醒词的内置默认模板（带 %变量，未渲染）。
-// hasWorkflow 为 false（预设没配工作流、或编号不能写进提示词）时，续聊的默认模板去掉点名工作流的整行，
-// 免得出现「工作流 （）」之类的残句；新开对话本来就必须带工作流编号，没有工作流时与升级前一样原样渲染。
+// hasWorkflow 表示这次运行有没有绑定工作流。v2 的续聊默认模板里有点名工作流的整行、没有工作流时要去掉；v3 起续聊默认就是「继续」，
+// 新开对话本来就必须带工作流编号，两者都与它无关，所以现在结果不随它变化——参数留着是为了让调用方与签名保持稳定。
 // 网页启动提示词（KindWebStart）的默认正文由 store.WebWorkflowStartPrompt 生成（它要按「有没有绑定目录」分支），这里返回空串。
 func Builtin(kind Kind, hasWorkflow bool) string {
-	var t string
+	_ = hasWorkflow
 	switch kind {
 	case KindResume:
-		t = resumeTemplate
+		return resumeTemplate
 	case KindNew:
-		t = newTemplate
+		return newTemplate
 	default:
 		return ""
 	}
-	if hasWorkflow || kind == KindNew {
-		return t
-	}
-	return withoutWorkflow(t)
-}
-
-// withoutWorkflow 去掉默认模板里依赖工作流编号的部分。只对内置模板做，用户自己写的模板不做任何改写。
-func withoutWorkflow(t string) string {
-	var keep []string
-	for _, line := range strings.Split(t, "\n") {
-		switch {
-		case strings.HasPrefix(line, "工作流 %workflow（"), strings.HasPrefix(line, "现状（"), strings.HasPrefix(line, "常驻规则："):
-			continue // 身份、现状与常驻规则都依赖工作流
-		}
-		line = strings.ReplaceAll(line, "读取工作流 %workflow 里我离线期间的追加指令", "读取我离线期间的追加指令")
-		keep = append(keep, line)
-	}
-	return strings.Join(keep, "\n")
 }

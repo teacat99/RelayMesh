@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -45,9 +46,15 @@ type procdSim struct {
 	t       *testing.T
 	h       *fakeHost
 	running map[string]int // 服务名 → pid；在表里就是运行中
-	noStart bool           // 为真时 start / restart 不会让服务跑起来（模拟换上去就崩的新版本）
-	nextPID int
+	// registered 是 procd 里登记着的服务条目。与真机一致：start 登记；init 脚本的 stop 与 `ubus call service delete`
+	// 都会注销；服务的进程自己退出（一次性服务跑完）只是实例没了，条目还在（见 exited）。
+	registered map[string]bool
+	noStart    bool // 为真时 start / restart 不会让服务跑起来（模拟换上去就崩的新版本）
+	nextPID    int
 }
+
+// exited 模拟服务的进程自己退出了（一次性服务跑完）：实例没了，procd 里的条目还在。
+func (p *procdSim) exited(svc string) { delete(p.running, svc) }
 
 // newProcdHost 造一台 OpenWrt 主机：没有 systemd，有 openwrt_release / rc.common / procd。
 func newProcdHost(t *testing.T, euid int) (*fakeHost, *procdSim) {
@@ -72,7 +79,7 @@ func newProcdHost(t *testing.T, euid int) (*fakeHost, *procdSim) {
 			t.Fatal(err)
 		}
 	}
-	p := &procdSim{t: t, h: h, running: map[string]int{}, nextPID: 1000}
+	p := &procdSim{t: t, h: h, running: map[string]int{}, registered: map[string]bool{}, nextPID: 1000}
 	record := h.sys.run
 	h.sys.run = func(name string, args ...string) (string, error) {
 		out, err := record(name, args...) // 记录命令，并按用例注入的失败 / 输出处理
@@ -85,12 +92,16 @@ func newProcdHost(t *testing.T, euid int) (*fakeHost, *procdSim) {
 }
 
 // procdConfig 与 testConfig 相同，只是不替用例选定 --holder：空串就是「没有显式指定」。
+// 用例要把数据目录放在特定位置时自己给 c.dataDir（例如 dirOutsideRetained 给的「在 /root 之外」的目录，#391）；
+// 它得是真实可写的目录——安装会在里面写身份文件。没给就用 t.TempDir()。
 func procdConfig(t *testing.T, c common) (common, resolved) {
 	t.Helper()
 	if c.server == "" {
 		c.server = "https://relay.example.com"
 	}
-	c.dataDir = t.TempDir()
+	if c.dataDir == "" {
+		c.dataDir = t.TempDir()
+	}
 	c.configDir = t.TempDir()
 	cfg, err := c.resolve(testEnv(t), false)
 	if err != nil {
@@ -102,6 +113,7 @@ func procdConfig(t *testing.T, c common) (common, resolved) {
 func (p *procdSim) spawn(svc string) {
 	p.nextPID++
 	p.running[svc] = p.nextPID
+	p.registered[svc] = true
 }
 
 // apply 在命令「成功」之后模拟它对系统造成的效果；out 是用例注入的输出（非空时优先）。
@@ -122,7 +134,12 @@ func (p *procdSim) apply(name string, args []string, out string) (string, error)
 			}
 			return fmt.Sprintf(`{"%s":{"instances":{"instance1":{"running":true,"pid":%d}}}}`, svc, pid), nil
 		case "delete":
+			_, running := p.running[svc]
+			if !running && !p.registered[svc] { // 真机：没有这个服务条目时 ubus 返回 Not found
+				return "", fmt.Errorf("Command failed: Not found")
+			}
 			delete(p.running, svc)
+			delete(p.registered, svc)
 		}
 		return out, nil
 	}
@@ -151,8 +168,9 @@ func (p *procdSim) apply(name string, args []string, out string) (string, error)
 		if !p.noStart {
 			p.spawn(svc)
 		}
-	case "stop":
+	case "stop": // rc.common 的 stop 会 procd_kill：实例与条目一起注销
 		delete(p.running, svc)
+		delete(p.registered, svc)
 	}
 	return out, nil
 }
@@ -238,7 +256,7 @@ func TestScopeForProcd(t *testing.T) {
 	if err != nil || sc.user || sc.binDir != "/usr/local/bin" || sc.unitPath != procdAgentScript || sc.holderUnitPath != procdHolderScript {
 		t.Fatalf("root 的系统级位置不对: %+v %v", sc, err)
 	}
-	if got, ok := h.sys.systemScope(); !ok || got != sc {
+	if got, ok := h.sys.systemScope(); !ok || !reflect.DeepEqual(got, sc) {
 		t.Fatalf("systemScope 应与 root 的 scopeFor 一致: %+v %v", got, ok)
 	}
 	h.sys.euid = 1000
@@ -511,9 +529,13 @@ func TestInstallProcdRefusesWhatProcdCannotDo(t *testing.T) {
 			t.Fatalf("应提示需要管理员权限: %v", err)
 		}
 	})
-	t.Run("既不是 systemd 也不是 procd", func(t *testing.T) {
+	t.Run("既不是 systemd 也不是 procd（容器里）", func(t *testing.T) {
 		h, _ := newProcdHost(t, 0)
 		if err := os.Remove(h.sys.p("/etc/openwrt_release")); err != nil {
+			t.Fatal(err)
+		}
+		// 容器里没有 systemd 也没有 procd：保持原来的报错（非容器的这类主机见 svcmgr_userland_test.go）。
+		if err := os.WriteFile(h.sys.p("/.dockerenv"), nil, 0o644); err != nil {
 			t.Fatal(err)
 		}
 		c, cfg := procdConfig(t, common{})
@@ -620,9 +642,11 @@ func TestUninstallProcd(t *testing.T) {
 		t.Fatalf("应找到并卸载: %v %+v", err, res)
 	}
 	// 先停先停用、再删脚本：stop / disable 都要靠脚本本身。
+	// 最后一条是清升级器遗留的 procd 服务条目（#343 F7）：条目不在时命令失败，被忽略。
 	want := []string{
 		procdAgentScript + " stop", procdAgentScript + " disable",
 		procdHolderScript + " stop", procdHolderScript + " disable",
+		procdUpdaterDropLine,
 	}
 	if !slices.Equal(h.cmds, want) {
 		t.Fatalf("命令序列不对:\n%s", strings.Join(h.cmds, "\n"))
@@ -790,10 +814,7 @@ func TestUpgradeProcdRefusesWhatItCannotDo(t *testing.T) {
 	useNewAgent(t, h)
 	h.cmds = nil
 
-	_, err := doUpgradeWith(env, h.sys, upgradeOptions{autoRollback: true, expect: "1.8.0", dataDir: t.TempDir()})
-	if err == nil || !strings.Contains(err.Error(), "--auto-rollback 目前只支持 systemd") {
-		t.Fatalf("自动回滚依赖 systemd，procd 上应明确拒绝: %v", err)
-	}
+	// 自动回滚现在也支持 procd（#338 切片 C；见 upgrade_posix_test.go），所以这里不再拒绝它；只剩「没有用户级服务」。
 	if _, err := doUpgrade(env, h.sys, true); !errors.Is(err, errProcdNoUser) {
 		t.Fatalf("procd 没有用户级服务: %v", err)
 	}
@@ -802,7 +823,8 @@ func TestUpgradeProcdRefusesWhatItCannotDo(t *testing.T) {
 	}
 }
 
-func TestAutoUpgradeAndWebUpgradeAreUnsupportedOnProcd(t *testing.T) {
+func TestAutoUpgradeAndWebUpgradeAreUnsupportedOnProcdWhileTheGateIsClosed(t *testing.T) {
+	setPosixGates(t, "off", "off") // 默认构建里 OpenWrt 的闸门是开的（#343 / Q277 b）；这里钉的是闸门关着（-ldflags -X 收回）时的行为
 	h, _ := newProcdHost(t, 0)
 	c, cfg := procdConfig(t, common{})
 	if _, err := doInstall(testEnv(t), c, cfg, h.sys); err != nil {
@@ -837,6 +859,42 @@ func TestAutoUpgradeAndWebUpgradeAreUnsupportedOnProcd(t *testing.T) {
 	}
 }
 
+// 闸门打开（默认，Q277 b）：Web 一键升级可以在本机允许，自动升级仍不支持，而且不留任何半成品（同意文件）。
+func TestWebUpgradeIsAllowedButAutoUpgradeStaysUnsupportedOnProcdWhenTheGateIsOpen(t *testing.T) {
+	setPosixGates(t, "off", posixSelfUpgradeStageOn)
+	h, _ := newProcdHost(t, 0)
+	c, cfg := procdConfig(t, common{})
+	if _, err := doInstall(testEnv(t), c, cfg, h.sys); err != nil {
+		t.Fatal(err)
+	}
+	dataDir := t.TempDir()
+
+	_, err := doAutoUpgrade(h.sys, "enable", termproto.AutoUpgradeNotify, dataDir, false)
+	if err == nil || !strings.Contains(err.Error(), "OpenWrt") || !strings.Contains(err.Error(), "web-upgrade on") || !strings.Contains(err.Error(), "relaymesh-agent upgrade") {
+		t.Fatalf("应说明 OpenWrt 暂不支持自动升级，并指向 Web 一键升级与手动升级: %v", err)
+	}
+	if _, statErr := os.Stat(agent.AutoUpgradePath(dataDir)); statErr == nil {
+		t.Fatal("拒绝时不应写同意文件（否则会造成「以为开了」的错觉）")
+	}
+	res, err := doAutoUpgrade(h.sys, "status", "", dataDir, false)
+	if err != nil || res.Capable || !strings.Contains(res.Unsupported, "OpenWrt") {
+		t.Fatalf("status 应如实说明这台主机用不了自动升级: %+v %v", res, err)
+	}
+
+	if _, err := doWebUpgrade(h.sys, "on", dataDir, false); err != nil {
+		t.Fatalf("闸门打开时 Web 一键升级应能在本机允许: %v", err)
+	}
+	if !agent.WebUpgradeAllowed(dataDir) {
+		t.Fatal("允许之后应写下开关文件")
+	}
+	if _, err := doWebUpgrade(h.sys, "off", dataDir, false); err != nil {
+		t.Fatalf("收回: %v", err)
+	}
+	if agent.WebUpgradeAllowed(dataDir) {
+		t.Fatal("收回之后开关文件应不在")
+	}
+}
+
 // Web 生成的安装命令默认带 --auto-upgrade：OpenWrt 上装好服务之后只提示「没开成」，不算安装失败，也没有重试可言。
 func TestEnableAutoUpgradeAfterInstallOnProcdOnlyWarns(t *testing.T) {
 	h, _ := newProcdHost(t, 0)
@@ -859,7 +917,29 @@ func TestEnableAutoUpgradeAfterInstallOnProcdOnlyWarns(t *testing.T) {
 	}
 }
 
+// 闸门打开（默认）：结尾提示 Web 一键升级怎么用，并且如实说明自动升级暂不支持。
+func TestProcdInstallFooterWhenTheGateIsOpen(t *testing.T) {
+	setPosixGates(t, "off", posixSelfUpgradeStageOn)
+	for _, shown := range []bool{false, true} {
+		env := testEnv(t)
+		procdMgr{}.installFooter(env, installResult{DataDir: "/etc/relaymesh-agent", BinPath: procdAgentBin, UpgradeUnsupportedShown: shown}, serviceScope{})
+		out := env.Stdout.(*syncBuffer).String()
+		for _, want := range []string{"支持 Web 一键升级", procdAgentBin + " web-upgrade on", procdAgentBin + " upgrade"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("shown=%v：安装结尾的提示里应有 %q:\n%s", shown, want, out)
+			}
+		}
+		if strings.Contains(out, "暂不支持自动升级和 Web 一键升级") {
+			t.Errorf("shown=%v：闸门打开时不该说 Web 一键升级也不支持:\n%s", shown, out)
+		}
+		if got := strings.Contains(out, "暂不支持自动升级"); got == shown {
+			t.Errorf("shown=%v：⚠ 那一行已经说过暂不支持自动升级时不再重复，没说过时要说一次（实际有=%v）:\n%s", shown, got, out)
+		}
+	}
+}
+
 func TestProcdInstallFooter(t *testing.T) {
+	setPosixGates(t, "off", "off") // 闸门关着（-ldflags -X 收回）时的提示
 	env := testEnv(t)
 	procdMgr{}.installFooter(env, installResult{DataDir: "/etc/relaymesh-agent", BinPath: procdAgentBin, WithHolder: true}, serviceScope{})
 	out := env.Stdout.(*syncBuffer).String()
@@ -1027,5 +1107,68 @@ func TestProcdRcLinksOnlyTouchTheServiceItself(t *testing.T) {
 	}
 	if procdEnabled(h.sys, procdAgentName) {
 		t.Fatal("只有关机停止链接不算开机自启")
+	}
+}
+
+// 升级器的一次性服务脚本（#338 / M5 切片 C）：procd 只能运行 init 脚本，升级器是现建的一个、运行一次就删。
+// 它不能带 respawn（否则升级器退出后 procd 会一遍遍地重新拉起它）；其余与常驻服务的脚本同样严格：参数原样交给 procd。
+// 这里用真正的 shell 载入脚本，把 procd 的函数换成桩，读回 start_service 设置过的全部参数名。
+func TestProcdUpdaterScriptRunsOnceAndNeverRespawns(t *testing.T) {
+	argv := []string{procdAgentBin, "updater", "run", "--data-dir", "/tmp/a b/data", "--log-file", "/tmp/a b/data/updater.log"}
+	oneShot, err := renderProcdScript(procdSpec{description: "升级器", argv: argv, start: 99, stop: 1, oneShot: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := renderProcdScript(procdSpec{description: "Agent", argv: argv, start: 99, stop: 10, respawnSec: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(oneShot, "respawn") {
+		t.Fatalf("一次性脚本不能带 respawn:\n%s", oneShot)
+	}
+	if !strings.Contains(service, "procd_set_param respawn 3600 5 0") {
+		t.Fatalf("常驻服务的脚本必须保留 respawn:\n%s", service)
+	}
+	for _, want := range []string{"现建", "没有 enable"} {
+		if !strings.Contains(oneShot, want) {
+			t.Errorf("一次性脚本的注释应说明它是现建的、没有 enable（%q）:\n%s", want, oneShot)
+		}
+		if strings.Contains(service, want) {
+			t.Errorf("常驻服务的脚本不该带一次性脚本的注释（%q）", want)
+		}
+	}
+	if !strings.Contains(service, "relaymesh-agent install 生成") || strings.Contains(oneShot, "relaymesh-agent install 生成") {
+		t.Errorf("注释应各归各的：常驻服务说明由 install 生成，一次性脚本不能这样说")
+	}
+
+	dir := t.TempDir()
+	scriptPath := filepath.Join(dir, "relaymesh-agent-updater")
+	if err := os.WriteFile(scriptPath, []byte(oneShot), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "params")
+	const harness = `
+OUT="$1"; SCRIPT="$2"
+: > "$OUT"
+procd_open_instance() { :; }
+procd_close_instance() { :; }
+procd_set_param() { printf '%s\n' "$1" >> "$OUT"; if [ "$1" = command ]; then shift; for a in "$@"; do printf '  arg=%s\n' "$a" >> "$OUT"; done; fi; }
+. "$SCRIPT"
+start_service
+`
+	if b, err := exec.Command("sh", "-c", harness, "harness", out, scriptPath).CombinedOutput(); err != nil {
+		t.Fatalf("载入并执行脚本失败: %v\n%s\n%s", err, b, oneShot)
+	}
+	raw, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "command\n"
+	for _, a := range argv {
+		want += "  arg=" + a + "\n"
+	}
+	want += "stdout\nstderr\n"
+	if string(raw) != want {
+		t.Fatalf("start_service 设置的参数不对（只应有 command、stdout、stderr）:\n got: %q\nwant: %q", raw, want)
 	}
 }

@@ -155,6 +155,30 @@ describe('autoUpgradeNote', () => {
     assert.equal(autoUpgradeNote(host('notify')), null)
     assert.equal(autoUpgradeNote(host('silent')), null)
   })
+
+  it('支持远程设置的 Agent（#362）：指向「自动升级…」按钮，同时保留主机上的命令，并讲明细节仍只能在主机上改', () => {
+    const n = autoUpgradeNote({ auto_upgrade: 'off', auto_upgrade_remote: true })
+    assert.ok(n)
+    assert.equal(n.text, '自动升级：关')
+    assert.match(n.title, /「自动升级…」/)
+    assert.match(n.title, /时间段与信任公钥仍只能在主机上改/)
+    assert.ok(n.title.includes(AUTO_UPGRADE_ENABLE_COMMAND))
+    assert.match(n.title, /--mode silent/)
+    assert.match(n.title, /发布签名/)
+    assert.match(n.title, /总闸也要打开/)
+    // 这条说明不再说「服务端无法替主机开启」：对支持远程设置的 Agent 那不是事实。
+    assert.doesNotMatch(n.title, /服务端无法替主机开启/)
+  })
+
+  it('不支持远程设置的 Agent（较早的版本）：仍是「服务端无法替主机开启」，要在主机上执行命令', () => {
+    for (const remote of [undefined, false]) {
+      const n = autoUpgradeNote({ auto_upgrade: 'off', auto_upgrade_remote: remote })
+      assert.ok(n)
+      assert.match(n.title, /服务端无法替主机开启/)
+      assert.match(n.title, /版本较早/)
+      assert.doesNotMatch(n.title, /「自动升级…」/)
+    }
+  })
 })
 
 describe('autoUpgradeCoverage', () => {

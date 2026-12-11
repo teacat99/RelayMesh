@@ -1,0 +1,26 @@
+{
+ "cwd": "/work/proj",
+ "hookEventName": "pre_tool_use",
+ "hook_event_name": "PreToolUse",
+ "permissionMode": "bypassPermissions",
+ "permission_mode": "bypassPermissions",
+ "sessionId": "7f3c2a10-5b6d-4e8f-9a01-2b3c4d5e6f70",
+ "session_id": "7f3c2a10-5b6d-4e8f-9a01-2b3c4d5e6f70",
+ "timestamp": "2026-12-09T09:47:31.858112078+00:00",
+ "toolInput": {
+  "command": "ls /nonexistent-dir-rm",
+  "description": "List expected-to-fail directory"
+ },
+ "toolInputTruncated": false,
+ "toolName": "run_terminal_command",
+ "toolUseId": "chatcmpl-tool-00000000000000000000000000000002",
+ "tool_input": {
+  "command": "ls /nonexistent-dir-rm",
+  "description": "List expected-to-fail directory"
+ },
+ "tool_name": "run_terminal_command",
+ "tool_use_id": "chatcmpl-tool-00000000000000000000000000000002",
+ "transcriptPath": "/home/dev/.grok/agent-host/projects/work-proj/agent-transcripts/7f3c2a10-5b6d-4e8f-9a01-2b3c4d5e6f70/7f3c2a10-5b6d-4e8f-9a01-2b3c4d5e6f70.jsonl",
+ "transcript_path": "/home/dev/.grok/agent-host/projects/work-proj/agent-transcripts/7f3c2a10-5b6d-4e8f-9a01-2b3c4d5e6f70/7f3c2a10-5b6d-4e8f-9a01-2b3c4d5e6f70.jsonl",
+ "workspaceRoot": "/work/proj"
+}
