@@ -573,7 +573,7 @@ func TestTemporaryHostSessionsAreNotIndexed(t *testing.T) {
 	}
 	select {
 	case <-tmp.approved:
-	case <-time.After(3 * time.Second):
+	case <-time.After(slowMachineWait):
 		t.Fatal("未收到 approved")
 	}
 	tmpSID := e.openSession(tmp, hdr, "temp-shell")

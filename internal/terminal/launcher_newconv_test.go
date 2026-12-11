@@ -113,10 +113,14 @@ func TestLauncherNewConversationRunsWithoutResumeAndLearnsTheConversation(t *tes
 	if strings.Contains(run.Cmd, "--resume") {
 		t.Fatalf("新开对话不能带 --resume: %s", run.Cmd)
 	}
-	for _, must := range []string{"workflow_id：" + newConvWF, "workflow_id \"" + newConvWF + "\"", "interactive_feedback", "inbox", "本次运行最长 7 天"} {
+	for _, must := range []string{"workflow_id：" + newConvWF, "一律带这个 workflow_id", "interactive_feedback", "inbox"} {
 		if !strings.Contains(run.Cmd, must) {
 			t.Errorf("默认的新开对话提示词里应有 %q：%s", must, run.Cmd)
 		}
+	}
+	// 预设没设最长运行时间：生效的是平台上限，不是用户的选择，默认提示词里不补「本次运行最长 7 天」（#393 C）。
+	if strings.Contains(run.Cmd, "本次运行最长") {
+		t.Errorf("没设最长运行时间时默认提示词不该补时限提醒：%s", run.Cmd)
 	}
 
 	// 对话编号从输出的 init 事件里学到，记成这个工作流的对话编号；聊天里有「发起」与「新对话已建立」两条系统行。

@@ -3,7 +3,14 @@
 //
 // 注意：这里的「任务」是独立于会话的工作清单，与托管自驾的编排任务（stores/task.ts）无关。
 
-export type WorkState = 'todo' | 'doing' | 'review' | 'done' | 'shelved'
+/**
+ * 任务状态。主线：待办 → 评审 → 进行中 → 验证中 → 已完成；已搁置与已废弃是旁支。
+ * 已搁置（shelved）= 先放下、但有回来的路：置搁置必须写明怎么回来（resume_when / 前置 / 不早于，#424）；
+ * 已废弃（abandoned）= 决定不做了：必须写结论，不进完成度分母，默认折叠。
+ * user_review（界面叫「评审」，提示语「等你」）是评估 / 评审中的活跃任务：方案或结果等用户拍板、或评估还没有结论（球在用户手里）。
+ * 它不挡智能体收尾，但回执与概览一直点名它，所以不会像搁置那样被遗忘（#325）。
+ */
+export type WorkState = 'todo' | 'user_review' | 'doing' | 'review' | 'done' | 'shelved' | 'abandoned'
 export type WorkKind = 'bug' | 'feature' | 'improve' | 'research' | 'ops'
 /**
  * 任务当前处在哪个阶段：评估 → 方案 → 开发 → 改进。
@@ -59,6 +66,66 @@ export interface WorkSessionLink extends WorkItemSessionCtx {
   work_item_id: number
 }
 
+/** GET /work-items 的查询条件（api/workItems.ts 的 list 使用）。 */
+export interface WorkItemListQuery {
+  workflow_id?: string
+  state?: WorkState[]
+  kind?: WorkKind[]
+  /** 按阶段过滤；'none' 表示没标注阶段的任务。 */
+  stage?: (WorkStage | 'none')[]
+  /** 只要这个会话涉及的任务，并给每条任务附上「这个会话对它做了什么」（session_ctx）。 */
+  session_id?: string
+  /** 同时带回这个工作流里全部「会话 ↔ 任务」关联（links），会话页按轮次展开任务时用；需要同时指定 workflow_id。 */
+  with_links?: boolean
+  /**
+   * 清单形态（#365 S1）：服务端不带 description、把 progress / conclusion 截到一行预览的长度，被省略 / 截短的条目带
+   * description_omitted / progress_truncated / conclusion_truncated 标记。只给「不展示这些全文」的调用方用（会话页的任务数据）；
+   * 要看全文的（任务页、详情）不要带，需要时按编号取详情。
+   */
+  slim?: boolean
+  /**
+   * 响应视图（#365 S2b）：'feed' = 会话页的精简视图，必须同时指定 workflow_id；响应只含这张任务板自己的内容（board_key / items / links），
+   * 不带 counts / workflows / offered / modules / unassigned / board_why 这些任务页与侧栏用的汇总。汇总里有跨板的全局口径，
+   * 任何一张板上的写入都会让它变，ETag 因此永远对不上；精简之后 ETag 只由这张板的内容决定，同板同值，条件请求才有机会拿到 304。
+   * 旧服务端不认识这个参数，返回完整视图——调用方只读 items / links 就两边都对。
+   */
+  view?: 'feed'
+  q?: string
+  parent_id?: number
+  top_level?: boolean
+  /** 已关闭的任务只保留最近 N 天内关闭的。 */
+  closed_days?: number
+  /** 共享任务板：只要指派给这个工作流的；'none' = 没有指派的。 */
+  assignee?: string
+  /** 给每条任务附上队列位置（#378）：任务页的「队列」视图用；位置由服务端按同一份规则算好，界面不再自己排。 */
+  queue?: boolean
+  limit?: number
+}
+
+/**
+ * 把查询条件变成请求参数：只带有值的项；布尔开关一律写 1（服务端认 1 / true / yes / on）。
+ * 纯函数，单测直接覆盖——「条件在中间一环被丢掉」这类接线问题单靠页面行为很难发现（见 lib/boardOffered.test.ts 的背景说明）。
+ */
+export function buildWorkItemListParams(q: WorkItemListQuery): Record<string, string | number> {
+  const params: Record<string, string | number> = {}
+  if (q.workflow_id) params.workflow_id = q.workflow_id
+  if (q.state?.length) params.state = q.state.join(',')
+  if (q.kind?.length) params.kind = q.kind.join(',')
+  if (q.stage?.length) params.stage = q.stage.join(',')
+  if (q.session_id) params.session_id = q.session_id
+  if (q.with_links) params.with_links = 1
+  if (q.slim) params.slim = 1
+  if (q.view) params.view = q.view
+  if (q.q) params.q = q.q
+  if (q.parent_id) params.parent_id = q.parent_id
+  if (q.top_level) params.top_level = 1
+  if (q.closed_days) params.closed_days = q.closed_days
+  if (q.assignee) params.assignee = q.assignee
+  if (q.queue) params.queue = 1
+  if (q.limit) params.limit = q.limit
+  return params
+}
+
 export interface WorkItem {
   id: number
   /** 创建者所在的工作流；同一个项目的工作流共用一张任务板（board_key），#N 在板内唯一。 */
@@ -76,6 +143,10 @@ export interface WorkItem {
   description?: string
   progress: string
   conclusion: string
+  /** 只在瘦身清单里才有（#365 S1，见 WorkItemListQuery.slim）：说明被省略了 / 进度被截短了 / 结论被截短了；完整内容按编号取详情。 */
+  description_omitted?: boolean
+  progress_truncated?: boolean
+  conclusion_truncated?: boolean
   refs: string[]
   parent_id?: number
   source_session_id?: string
@@ -86,8 +157,10 @@ export interface WorkItem {
   updated_at: string
   updates?: WorkItemUpdate[]
   sessions?: WorkItemSession[]
+  /** 子任务的总数（不含已废弃的）与已完成数；已废弃的子任务不进分母，另给个数（#424）。 */
   child_total?: number
   child_done?: number
+  child_abandoned?: number
   session_count?: number
   parent_title?: string
   parent_seq?: number
@@ -108,6 +181,26 @@ export interface WorkItem {
   claim_state?: WorkClaimState | ''
   assigned_at?: string
   accepted_at?: string
+  /** 计划字段（#330 R2）：截止与「不早于」（RFC3339，UTC）、前置（`#12` = 同一张板上的任务，`Q23` = 确认卡）；没设置时都不带。 */
+  due_at?: string
+  not_before?: string
+  blocked_by?: string[]
+  /** 以下是服务端读取时现算的派生状态（不存库，已结束的任务没有）。 */
+  due_state?: 'overdue' | 'soon'
+  /** 距截止的秒数，逾期为负。 */
+  due_in_sec?: number
+  /** 还没到「不早于」（前置没满足看 blocked_on，两者可以同时存在）。 */
+  waiting?: boolean
+  /** 还没满足的前置（`#12` / `Q23`）。 */
+  blocked_on?: string[]
+  /** 前置里已被废弃的任务（#424）：它们永远不会完成，要改前置或一并废弃。 */
+  blocked_abandoned?: string[]
+  /** 暂缓任务的恢复条件（#424，一句话）：置搁置必须写明怎么回来（它、前置、不早于至少一项）。 */
+  resume_when?: string
+  /** 待办任务、设了「不早于」或前置、且现在全部满足：可以开工了。 */
+  ready?: boolean
+  /** 队列视图里的位置（#378）：只有请求时带了 queue=1 才有；已完成很久的任务不在队列里，也没有。 */
+  queue?: WorkQueueEntry
 }
 
 export interface WorkflowStat {
@@ -120,9 +213,11 @@ export interface WorkflowStat {
   board_name?: string
   total: number
   active: number
-  /** 进行中 / 验证中的数量（会话页头「任务」入口的角标）。 */
+  /** 评审 / 进行中 / 验证中的数量（会话页头「任务」入口的角标）。 */
   doing?: number
   review?: number
+  /** 评审中（等你评审 / 拍板，或评估中）的数量。 */
+  user_review?: number
   updated_at: string
 }
 
@@ -130,10 +225,14 @@ export interface WorkflowStat {
 export interface WorkModuleStats {
   total: number
   todo: number
+  /** 评审中（等你评审 / 拍板，或评估中）：算未结束。旧版本的服务端不带这一项，按 0 处理。 */
+  user_review?: number
   doing: number
   review: number
   done: number
   shelved: number
+  /** 已废弃的任务数（#424）：不进 total / percent 的口径。旧版本的服务端不带这一项，按 0 处理。 */
+  abandoned?: number
   percent: number
 }
 
@@ -163,6 +262,8 @@ export const WORK_LIMITS = {
   description: 1000,
   progress: 500,
   conclusion: 400,
+  /** 暂缓任务的恢复条件（后端 model.WorkResumeWhenMax）。 */
+  resumeWhen: 300,
   note: 500,
   label: 24,
   labels: 8,
@@ -176,11 +277,11 @@ export const WORK_LIMITS = {
   improve: 450,
 } as const
 
-export const WORK_STATES: WorkState[] = ['todo', 'doing', 'review', 'done', 'shelved']
-/** 状态筛选条上的排列顺序：先放需要关注的，已搁置放最后。 */
-export const WORK_FILTER_ORDER: WorkState[] = ['doing', 'review', 'todo', 'done', 'shelved']
-/** 默认显示的状态：已搁置是旁支，需要时再打开。 */
-export const DEFAULT_VISIBLE_STATES: WorkState[] = ['doing', 'review', 'todo', 'done']
+export const WORK_STATES: WorkState[] = ['todo', 'user_review', 'doing', 'review', 'done', 'shelved', 'abandoned']
+/** 状态筛选条上的排列顺序：先放需要关注的（评审在最前，球在你手里的最容易被忽略），已搁置、已废弃放最后。 */
+export const WORK_FILTER_ORDER: WorkState[] = ['user_review', 'doing', 'review', 'todo', 'done', 'shelved', 'abandoned']
+/** 默认显示的状态：已搁置、已废弃是旁支，需要时再打开；评审是活跃任务，默认就显示。 */
+export const DEFAULT_VISIBLE_STATES: WorkState[] = ['user_review', 'doing', 'review', 'todo', 'done']
 export const WORK_KINDS: WorkKind[] = ['bug', 'feature', 'improve', 'research', 'ops']
 
 export type Tone = 'slate' | 'sky' | 'amber' | 'emerald' | 'violet' | 'rose' | 'zinc'
@@ -194,10 +295,12 @@ export interface StateMeta {
 
 export const WORK_STATE_META: Record<WorkState, StateMeta> = {
   todo: { label: '待办', hint: '还没开始的事', tone: 'slate' },
+  user_review: { label: '评审', hint: '评估 / 评审中：方案或结果等你拍板，或评估还没有结论（等你）。它是进行中的任务、不是搁置，会一直被提醒，不会被遗忘', tone: 'amber' },
   doing: { label: '进行中', hint: '正在做的事', tone: 'sky' },
   review: { label: '验证中', hint: '开发完成，智能体在跑回归 / e2e / 热更冒烟；验证通过后由它直接置为已完成', tone: 'violet' },
   done: { label: '已完成', hint: '验证通过、已交付的事', tone: 'emerald' },
-  shelved: { label: '已搁置', hint: '暂时放下，随时可以恢复', tone: 'zinc' },
+  shelved: { label: '已搁置', hint: '先放下，但有回来的路（恢复条件 / 前置 / 不早于）；条件满足时会提醒恢复', tone: 'zinc' },
+  abandoned: { label: '已废弃', hint: '决定不做了：不计入完成度，默认折叠；需要时可以重新打开', tone: 'zinc' },
 }
 
 export const WORK_KIND_META: Record<WorkKind, { label: string; tone: Tone }> = {
@@ -225,7 +328,59 @@ export function kindLabel(kind: string): string {
 }
 
 export function isClosedState(state: string): boolean {
-  return state === 'done' || state === 'shelved'
+  return state === 'done' || state === 'shelved' || state === 'abandoned'
+}
+
+/** 一个任务有没有「怎么回来」：恢复条件、前置、不早于至少一项（#424，与服务端 model.WorkItem.HasResumePath 一致）。 */
+export function hasResumePath(item: Partial<Pick<WorkItem, 'resume_when' | 'blocked_by' | 'not_before'>>): boolean {
+  return (item.blocked_by?.length ?? 0) > 0 || !!item.not_before || !!item.resume_when?.trim()
+}
+
+/** 放下任务的两种方式：先搁置（有回来的路）/ 不做了（废弃）。 */
+export type ParkState = 'shelved' | 'abandoned'
+
+/** 「放下任务」对话框里填的内容。 */
+export interface ParkInput {
+  state: ParkState
+  /** 搁置：怎么回来（一句话）。 */
+  resumeWhen: string
+  /** 废弃：为什么不做了（结论）。 */
+  conclusion: string
+}
+
+/**
+ * 放下任务前的检查（与服务端规则一致，#424）：置搁置要写明怎么回来（恢复条件，或任务上已有前置 / 不早于），
+ * 置废弃要有结论（这次写，或任务上已有）。返回要给用户看的原因；空串 = 通过。
+ */
+export function checkPark(item: Partial<Pick<WorkItem, 'resume_when' | 'blocked_by' | 'not_before' | 'conclusion'>>, input: ParkInput): string {
+  if (input.state === 'shelved') {
+    const r = input.resumeWhen.trim()
+    if (runeLength(r) > WORK_LIMITS.resumeWhen) return `恢复条件最多 ${WORK_LIMITS.resumeWhen} 个字`
+    if (!r && !hasResumePath(item)) return '写明怎么回来：写一句恢复条件，或先到任务的「计划」里设前置 / 不早于；写不出回来的路，就选「不做了」'
+    return ''
+  }
+  const c = input.conclusion.trim()
+  if (runeLength(c) > WORK_LIMITS.conclusion) return `结论最多 ${WORK_LIMITS.conclusion} 个字`
+  if (!c && !(item.conclusion ?? '').trim()) return '写一句为什么不做了（结论），以后看到它的人才知道原因'
+  return ''
+}
+
+/** 放下任务要提交的补丁：和任务上已有内容一样的字段不重复提交。 */
+export function parkPatch(
+  item: Partial<Pick<WorkItem, 'resume_when' | 'conclusion'>>,
+  input: ParkInput
+): { state: ParkState; resume_when?: string; conclusion?: string } {
+  if (input.state === 'shelved') {
+    const r = input.resumeWhen.trim()
+    return r && r !== (item.resume_when ?? '').trim() ? { state: 'shelved', resume_when: r } : { state: 'shelved' }
+  }
+  const c = input.conclusion.trim()
+  return c && c !== (item.conclusion ?? '').trim() ? { state: 'abandoned', conclusion: c } : { state: 'abandoned' }
+}
+
+/** 不进完成度与分母的状态（#424）：搁置只是先放下，废弃是不做了，都不在「还要做完的事」里。 */
+export function isOffTrackState(state: string): boolean {
+  return state === 'shelved' || state === 'abandoned'
 }
 
 /** 任务在界面与提交说明里的引用形式：#12。 */
@@ -265,6 +420,11 @@ export function quickActions(state: WorkState): WorkAction[] {
         { to: 'doing', label: '开始', primary: true },
         { to: 'shelved', label: '搁置' },
       ]
+    case 'user_review':
+      return [
+        { to: 'doing', label: '通过，继续做', primary: true },
+        { to: 'shelved', label: '搁置' },
+      ]
     case 'doing':
       return [
         { to: 'review', label: '进入验证', primary: true },
@@ -278,7 +438,12 @@ export function quickActions(state: WorkState): WorkAction[] {
     case 'done':
       return [{ to: 'doing', label: '重新打开' }]
     case 'shelved':
-      return [{ to: 'todo', label: '恢复为待办', primary: true }]
+      return [
+        { to: 'todo', label: '恢复为待办', primary: true },
+        { to: 'abandoned', label: '不做了' },
+      ]
+    case 'abandoned':
+      return [{ to: 'todo', label: '重新打开', primary: true }]
     default:
       return []
   }
@@ -299,7 +464,7 @@ export function clampPercent(v: number): number {
 }
 
 /** 没有后端取值时（旧数据 / 刚创建的本地对象），按状态推导的进度。与后端 model.EffectivePercent 一致。 */
-const STATE_DEFAULT_PCT: Record<WorkState, number> = { todo: 0, doing: 50, review: 90, done: 100, shelved: 0 }
+const STATE_DEFAULT_PCT: Record<WorkState, number> = { todo: 0, user_review: 0, doing: 50, review: 90, done: 100, shelved: 0, abandoned: 0 }
 
 export interface ProgressView {
   /** 进度条宽度，0–100。 */
@@ -323,7 +488,7 @@ export function progressView(item: Pick<WorkItem, 'state'> & Partial<Pick<WorkIt
 //
 // 一个任务用两条并排的小进度条描述完整的追踪情况：
 //   第一条 = 阶段（评估 → 方案 → 开发 → 改进）：这件事做到了哪一类工作；
-//   第二条 = 状态（待办 → 进行中 → 验证中 → 已完成）：这件事走到了开发流程的哪一步。
+//   第二条 = 状态（待办 → 评审 → 进行中 → 验证中 → 已完成）：这件事走到了开发流程的哪一步。
 // 单个任务画「位置」（走到第几格），一组任务画「分布」（各格有几个）。
 
 export const WORK_STAGES: WorkStage[] = ['assess', 'plan', 'dev', 'improve']
@@ -373,22 +538,25 @@ export function stageView(item: Pick<WorkItem, 'kind'> & { stage?: string | null
   return { stage, index: WORK_STAGES.indexOf(stage), derived: !marked, label: WORK_STAGE_META[stage].label, hint: WORK_STAGE_META[stage].hint }
 }
 
-/** 第二条进度条的四格（已搁置不在这条主线上，单独画成斜纹）。 */
-export const STATE_TRACK: WorkState[] = ['todo', 'doing', 'review', 'done']
+/** 第二条进度条的五格（已搁置、已废弃不在这条主线上，单独画成斜纹）。 */
+export const STATE_TRACK: WorkState[] = ['todo', 'user_review', 'doing', 'review', 'done']
 
 /** 状态在进度条上的悬浮说明：按「走到了开发流程的哪一步」来讲。 */
 export const STATE_TRACK_HINT: Record<WorkState, string> = {
   todo: '待办：还没开始，等待决策或排期',
+  user_review: '评审：评估 / 评审中，方案或结果等你拍板（球在你手里）；是进行中的任务，不是搁置',
   doing: '进行中：正在开发 / 处理',
   review: '验证中：开发完成，正在跑回归 / e2e / 热更冒烟',
   done: '已完成：验证通过，已交付',
-  shelved: '已搁置：暂时放下，不在主线上',
+  shelved: '已搁置：先放下了，但有回来的路（恢复条件见任务详情）；不在主线上',
+  abandoned: '已废弃：决定不做了，不计入完成度',
 }
 
 export interface StateTrackView {
   state: WorkState
-  /** 0–3：在 待办 → 进行中 → 验证中 → 已完成 里的位置；已搁置为 -1。 */
+  /** 0–4：在 待办 → 评审 → 进行中 → 验证中 → 已完成 里的位置；已搁置、已废弃为 -1。 */
   index: number
+  /** 已搁置或已废弃：不在主线上（画成斜纹）。 */
   shelved: boolean
   label: string
   hint: string
@@ -400,14 +568,14 @@ export function stateTrack(item: Pick<WorkItem, 'state'>): StateTrackView {
   return {
     state,
     index: STATE_TRACK.indexOf(state),
-    shelved: state === 'shelved',
+    shelved: isOffTrackState(state),
     label: WORK_STATE_META[state].label,
     hint: STATE_TRACK_HINT[state],
     tone: WORK_STATE_META[state].tone,
   }
 }
 
-/** 一格的填充程度：已经走过的与当前的填满，其余留空；index 为 -1（搁置）时全部留空。 */
+/** 一格的填充程度：已经走过的与当前的填满，其余留空；index 为 -1（搁置 / 废弃）时全部留空。 */
 export function trackFill(count: number, index: number): boolean[] {
   return Array.from({ length: count }, (_, i) => index >= 0 && i <= index)
 }
@@ -425,20 +593,22 @@ export interface TrackSummary {
   total: number
   /** 固定按 评估 → 方案 → 开发 → 改进 的顺序给出四项，没有任务的也列出（数量为 0）。 */
   stages: { stage: WorkStage; count: number }[]
-  /** 固定按 待办 → 进行中 → 验证中 → 已完成 → 已搁置 的顺序给出五项。 */
+  /** 固定按 待办 → 评审 → 进行中 → 验证中 → 已完成 → 已搁置 → 已废弃 的顺序给出七项。 */
   states: { state: WorkState; count: number }[]
   /** 阶段是按类型推导出来的任务数（没人标注过）；统计里它们也按推导出的阶段计数。 */
   derivedStages: number
   done: number
-  /** 整体完成度 0–100：叶子任务（没有子任务的任务）的平均进度，已搁置的不计入；没有可计入的任务时为 0。与后端模块统计口径一致。 */
+  /** 整体完成度 0–100：叶子任务（没有子任务的任务）的平均进度，已搁置、已废弃的不计入；没有可计入的任务时为 0。与后端模块统计口径一致。 */
   percent: number
 }
 
-/** 一组任务的分布：每个阶段、每个状态各有几个，以及整体完成度。 */
-export function summarizeTracks(items: WorkItem[]): TrackSummary {
+/** 一组任务的分布：每个阶段、每个状态各有几个，以及整体完成度。已废弃的任务不计入（#424）。 */
+export function summarizeTracks(all: WorkItem[]): TrackSummary {
   const stageCount: Record<WorkStage, number> = { assess: 0, plan: 0, dev: 0, improve: 0 }
-  const stateCount: Record<WorkState, number> = { todo: 0, doing: 0, review: 0, done: 0, shelved: 0 }
+  const stateCount: Record<WorkState, number> = { todo: 0, user_review: 0, doing: 0, review: 0, done: 0, shelved: 0, abandoned: 0 }
   let derivedStages = 0
+  // 已废弃的任务不参与任何统计（#424，与服务端模块统计同口径）：只剩已废弃子任务的父任务当作叶子
+  const items = all.filter(i => i.state !== 'abandoned')
   const present = new Set(items.map(i => i.id))
   const hasKids = new Set<number>()
   for (const it of items) if (it.parent_id && present.has(it.parent_id)) hasKids.add(it.parent_id)
@@ -451,7 +621,7 @@ export function summarizeTracks(items: WorkItem[]): TrackSummary {
     if (sv.derived) derivedStages++
     const st: WorkState = isWorkState(it.state) ? it.state : 'todo'
     stateCount[st]++
-    if (st !== 'shelved' && !hasKids.has(it.id)) {
+    if (!isOffTrackState(st) && !hasKids.has(it.id)) {
       pctSum += progressView(it).pct
       pctN++
     }
@@ -621,8 +791,8 @@ function time(iso?: string): number {
   return Number.isNaN(t) ? 0 : t
 }
 
-/** 同一个模块里的状态次序：先看正在做的，再看验证中的，然后待办，最后是搁置与已完成。 */
-const STATE_RANK: Record<WorkState, number> = { doing: 0, review: 1, todo: 2, shelved: 3, done: 4 }
+/** 同一个模块里的状态次序：先看评审（球在你手里、最容易被忽略），再看正在做的与验证中的，然后待办，最后是搁置与已完成。 */
+const STATE_RANK: Record<WorkState, number> = { user_review: 0, doing: 1, review: 2, todo: 3, shelved: 4, done: 5, abandoned: 6 }
 
 /** 模块内排序：状态次序，再按最近进展（更新时间）倒序。 */
 export function compareInModule(a: WorkItem, b: WorkItem): number {
@@ -637,11 +807,105 @@ export function compareRecent(a: WorkItem, b: WorkItem): number {
   return time(b.updated_at) - time(a.updated_at) || b.id - a.id
 }
 
-export type TaskSort = 'plan' | 'recent'
+/** plan = 规划顺序；recent = 最近进展；queue = 队列（#378：现在 / 等你 / 下一步 / 排队 / 受阻 / 稍后 / 暂缓 / 最近完成）。 */
+export type TaskSort = 'plan' | 'recent' | 'queue'
+
+/** 排序方式的取值校验（本机记下的旧记录里可能有不认识的值，一律回到规划顺序）。 */
+export function normalizeTaskSort(v: unknown): TaskSort {
+  return v === 'recent' || v === 'queue' ? v : 'plan'
+}
+
+// ---------- 队列视图（#378） ----------
+// 分段、名次与理由全由服务端算好（GET /work-items?queue=1，规则只定义在 internal/model/work_queue.go 一份，回执里的 next: 行取同一份结果）；
+// 界面只负责按分段分组、按名次排列、把理由摆出来。这里的分段列表与「下一步」个数要和 Go 源码一致，lib/workQueue.test.ts 对着源码核对。
+
+/** 队列分段，按界面展示顺序（与 Go 的 model.QueueSegs 同序）。 */
+export const QUEUE_SEGS = ['now', 'wait_user', 'next', 'queued', 'blocked', 'later', 'shelved', 'recent'] as const
+export type QueueSeg = (typeof QUEUE_SEGS)[number]
+/** 「下一步」分段放几个（与 Go 的 model.QueueNextMax 一致）：之后的可开工待办在「排队」里接着排名次。 */
+export const QUEUE_NEXT_MAX = 5
+/** 24 小时之前完成的任务不在队列里（服务端不给位置）：打开「已完成」筛选时，它们放在「更早完成」这一组。 */
+export const QUEUE_EARLIER = 'earlier'
+/** 其余没有队列位置的任务（正常不会有；服务端没给出位置时的兜底）放在最后的「其他」。 */
+export const QUEUE_OTHER = 'other'
+/** 队列视图里分组的键：八个队列分段，加上两个没有位置的兜底组。 */
+export type QueueGroupKey = QueueSeg | typeof QUEUE_EARLIER | typeof QUEUE_OTHER
+
+/** 一条任务在队列里的位置（服务端给的）。 */
+export interface WorkQueueEntry {
+  seg: QueueSeg
+  /** 段内名次，从 1 起；「下一步」与「排队」共用一套名次（排队从 QUEUE_NEXT_MAX + 1 起）。 */
+  rank: number
+  /** 一句话理由（为什么排在这里 / 在等什么 / 被谁挡着）；「现在」与「暂缓」没有。不含随时间走的文字，所以内容没变时 ETag 不变。 */
+  why?: string
+  /** 「现在」段里很久没有更新进展。 */
+  stale?: boolean
+}
+
+export const QUEUE_SEG_META: Record<QueueGroupKey, { label: string; hint: string }> = {
+  now: { label: '现在', hint: '进行中与验证中的任务，最近有进展的在前' },
+  wait_user: { label: '等你', hint: '评审中、球在你手里，等得最久的在前' },
+  next: { label: '下一步', hint: `可以马上开工的前 ${QUEUE_NEXT_MAX} 个，每一行写明为什么排在这里` },
+  queued: { label: '排队', hint: '其余可以开工的待办，名次接着「下一步」往下排' },
+  blocked: { label: '受阻', hint: '前置的任务或确认项还没满足' },
+  later: { label: '稍后', hint: '设了「不早于」、还没到点' },
+  shelved: { label: '暂缓', hint: '决定先不做、但有回来的路；条件满足了会标出「可以恢复」' },
+  recent: { label: '最近完成', hint: '24 小时内完成的' },
+  earlier: { label: '更早完成', hint: '24 小时之前完成的，不在队列里；打开上面的「已完成」筛选才会出现' },
+  other: { label: '其他', hint: '服务端没有给出队列位置的任务' },
+}
+
+/** 这个分段的行上要不要显示名次：只有「下一步 / 排队」的先后才有意义，其余分段的名次只是列表顺序。 */
+export function showQueueRank(seg: string | undefined): boolean {
+  return seg === 'next' || seg === 'queued'
+}
+
+function isQueueSeg(v: unknown): v is QueueSeg {
+  return typeof v === 'string' && (QUEUE_SEGS as readonly string[]).includes(v)
+}
+
+/** 段内顺序：按服务端给的名次，名次相同（正常不会）再按编号。 */
+function compareQueue(a: WorkItem, b: WorkItem): number {
+  return (a.queue?.rank ?? 0) - (b.queue?.rank ?? 0) || a.seq - b.seq || a.id - b.id
+}
+
+/**
+ * 把任务按队列分段分组（每段一组，段内按名次排，空段不出现）。没有队列位置的放在最后：已完成的归「更早完成」、其余归「其他」，
+ * 这两组按最近进展排。
+ */
+export function buildQueueGroups(items: WorkItem[]): TaskGroup[] {
+  const buckets = new Map<QueueGroupKey, WorkItem[]>()
+  for (const it of items) {
+    const seg: QueueGroupKey = isQueueSeg(it.queue?.seg) ? it.queue!.seg : it.state === 'done' ? QUEUE_EARLIER : QUEUE_OTHER
+    const list = buckets.get(seg) ?? []
+    list.push(it)
+    buckets.set(seg, list)
+  }
+  const groups: TaskGroup[] = []
+  for (const seg of [...QUEUE_SEGS, QUEUE_EARLIER, QUEUE_OTHER] as const) {
+    const list = buckets.get(seg)
+    if (!list?.length) continue
+    const sorted = [...list].sort(seg === QUEUE_EARLIER || seg === QUEUE_OTHER ? compareRecent : compareQueue)
+    const meta = QUEUE_SEG_META[seg]
+    groups.push({
+      key: `q:${seg}`,
+      moduleId: null,
+      path: '',
+      name: meta.label,
+      parentName: '',
+      depth: 0,
+      stats: null,
+      rows: sorted.map(item => ({ item, depth: 0, childCount: 0, collapsed: false })),
+      queueSeg: seg,
+      hint: meta.hint,
+    })
+  }
+  return groups
+}
 
 export interface TaskRow {
   item: WorkItem
-  /** 0 = 顶层；1 = 批次里的子任务（缩进显示在父任务下面）。 */
+  /** 0 = 顶层；1 = 父任务下的子任务（缩进显示在父任务下面）。 */
   depth: 0 | 1
   /** 顶层行：当前结果里它有几个子任务。 */
   childCount: number
@@ -650,7 +914,7 @@ export interface TaskRow {
 }
 
 export interface TaskGroup {
-  /** 稳定的键：m:<模块编号> / none / recent。 */
+  /** 稳定的键：m:<模块编号> / none / recent / q:<队列分段>。 */
   key: string
   moduleId: number | null
   /** 完整路径；未归类为「未归类」；「最近进展」平铺时为空。 */
@@ -662,9 +926,13 @@ export interface TaskGroup {
   /** 模块 / 功能的统计（服务端口径：该节点下全部任务，不受「已完成显示多久」限制）。 */
   stats: WorkModuleStats | null
   rows: TaskRow[]
+  /** 队列视图（#378）：这一组是哪个分段（含没有位置的两个兜底组）；别的视图没有。 */
+  queueSeg?: QueueGroupKey
+  /** 队列视图：分组头上的那句说明。 */
+  hint?: string
 }
 
-/** 批次的子任务默认是否展开：还有没结束的就展开，全部结束了就折起来省地方。 */
+/** 父任务的子任务默认是否展开：还有没结束的就展开，全部结束了就折起来省地方。 */
 export function defaultExpanded(children: WorkItem[]): boolean {
   return children.some(c => !isClosedState(c.state))
 }
@@ -672,10 +940,12 @@ export function defaultExpanded(children: WorkItem[]): boolean {
 /**
  * 把任务整理成列表分组。
  * - plan：跟随左侧规划树的顺序，一个模块（或功能）一组，组内按状态与最近进展排；没归类的放最后。
- *   批次的子任务缩进在父任务下面（父任务不在当前结果里时才独立成行）。
+ *   子任务缩进在父任务下面（父任务不在当前结果里时才独立成行）。
  * - recent：不分组，按最近进展平铺，每行自己标出所属模块。
+ * - queue（#378）：按服务端给的队列分段分组、段内按名次排，见 buildQueueGroups；子任务各自在自己的分段里，不缩进。
  */
 export function buildTaskGroups(items: WorkItem[], modules: WorkModule[], opts: { sort: TaskSort; expanded?: ReadonlyMap<number, boolean> }): TaskGroup[] {
+  if (opts.sort === 'queue') return buildQueueGroups(items)
   if (opts.sort === 'recent') {
     const rows: TaskRow[] = [...items].sort(compareRecent).map(item => ({ item, depth: 0, childCount: 0, collapsed: false }))
     return rows.length ? [{ key: 'recent', moduleId: null, path: '', name: '', parentName: '', depth: 0, stats: null, rows }] : []
@@ -742,7 +1012,7 @@ export function buildTaskGroups(items: WorkItem[], modules: WorkModule[], opts: 
 
 /** 各状态的任务数（状态筛选条上的数字）。 */
 export function countByState(items: WorkItem[]): Record<WorkState, number> {
-  const out: Record<WorkState, number> = { todo: 0, doing: 0, review: 0, done: 0, shelved: 0 }
+  const out: Record<WorkState, number> = { todo: 0, user_review: 0, doing: 0, review: 0, done: 0, shelved: 0, abandoned: 0 }
   for (const it of items) if (isWorkState(it.state)) out[it.state]++
   return out
 }
@@ -790,8 +1060,8 @@ export function inBoard(item: Pick<WorkItem, 'workflow_id' | 'board_key'>, board
   return item.workflow_id === workflowId
 }
 
-/** 归板原因代码（与服务端 store.BoardWhy* 一致）：工作流现在落在这张任务板的原因。inherited（#284）：分支沿用主会话所在的板。 */
-export type BoardWhyCode = 'project_dir' | 'dir_not_registered' | 'no_session_dir' | 'pinned_by_tasks' | 'pinned_by_modules' | 'inherited'
+/** 归板原因代码（与服务端 store.BoardWhy* 一致）：工作流现在落在这张任务板的原因。inherited（#284）：分支沿用主会话所在的板；own_board（#379）：用户把分支的任务板设成了「独立」。 */
+export type BoardWhyCode = 'project_dir' | 'dir_not_registered' | 'no_session_dir' | 'pinned_by_tasks' | 'pinned_by_modules' | 'inherited' | 'own_board'
 
 /**
  * 任务页的归板提示：
@@ -876,17 +1146,34 @@ export function filterItems(items: WorkItem[], opts: FilterOptions): WorkItem[] 
   })
 }
 
-/** 批次的完成进度，例如 {done: 2, total: 5, percent: 40}；不是批次时返回 null。 */
-export function batchProgress(item: Pick<WorkItem, 'child_total' | 'child_done'>): { done: number; total: number; percent: number } | null {
+/**
+ * 父任务的子任务进度，例如 {done: 2, total: 5, percent: 40, abandoned: 1}；没有子任务时返回 null。
+ * 已废弃的子任务不进 total（#424，与服务端口径一致），只在 abandoned 里单独给个数。
+ */
+export function batchProgress(
+  item: Pick<WorkItem, 'child_total' | 'child_done'> & Partial<Pick<WorkItem, 'child_abandoned'>>
+): { done: number; total: number; percent: number; abandoned: number } | null {
   const total = item.child_total || 0
   if (total <= 0) return null
   const done = Math.min(item.child_done || 0, total)
-  return { done, total, percent: Math.round((done / total) * 100) }
+  return { done, total, percent: Math.round((done / total) * 100), abandoned: item.child_abandoned || 0 }
 }
 
-/** 侧栏入口上的一句话概览，例如「3 进行中 · 2 验证中」；没有任何开放任务时返回空串。任务不需要你逐条确认，所以这里只是进度概览，不催你做什么。 */
+/** 子任务都完成了、父任务自己还开着：可以把父任务也标成已完成了（给用户的提示，不自动改状态）。 */
+export function canFinishParent(item: Pick<WorkItem, 'child_total' | 'child_done' | 'state'>): boolean {
+  const total = item.child_total || 0
+  return total > 0 && (item.child_done || 0) >= total && !isClosedState(item.state)
+}
+
+/** 子任务全被废弃了（没有剩下的）、父任务自己还开着：该收口了——也一并废弃，或补上还要做的子任务。 */
+export function parentAllAbandoned(item: Pick<WorkItem, 'child_total' | 'state'> & Partial<Pick<WorkItem, 'child_abandoned'>>): boolean {
+  return (item.child_total || 0) === 0 && (item.child_abandoned || 0) > 0 && !isClosedState(item.state)
+}
+
+/** 侧栏入口上的一句话概览，例如「2 评审 · 3 进行中 · 2 验证中」；没有任何开放任务时返回空串。任务不需要你逐条确认，所以这里只是进度概览，不催你做什么（评审排在最前，是球在你手里的那几个）。 */
 export function summarizeCounts(counts: WorkCounts | undefined | null): string {
   const parts: string[] = []
+  if (counts?.user_review) parts.push(`${counts.user_review} 评审`)
   if (counts?.doing) parts.push(`${counts.doing} 进行中`)
   if (counts?.review) parts.push(`${counts.review} 验证中`)
   if (!parts.length && counts?.todo) parts.push(`${counts.todo} 待办`)

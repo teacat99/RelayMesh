@@ -122,7 +122,7 @@ func TestBoardDigestCategoriesFlow(t *testing.T) {
 	wantGroup(t, "拒绝后 wf-1 久无人接", boardDigestAt(t, st, "wf-1", late).Stale, 5, seq(2), seq(3), seq(4), seq(5), seq(6))
 
 	// 搁置 = 结束：不再提醒任何一侧。
-	mustUpdate(t, st, items[6].ID, WorkItemPatch{State: sp(model.WorkStateShelved), Conclusion: sp("先不做了")}, mgr)
+	mustUpdate(t, st, items[6].ID, WorkItemPatch{State: sp(model.WorkStateShelved), Conclusion: sp("先不做了"), ResumeWhen: sp("等排期")}, mgr)
 	wantGroup(t, "搁置后 wf-2 待接取", boardDigestAt(t, st, "wf-2", now).ToAccept, 4, seq(2), seq(3), seq(4), seq(5))
 
 	// 改派：原承接者那边的待办随之消失，新承接者那边出现。
@@ -272,7 +272,7 @@ func TestBoardOfferedByWorkflow(t *testing.T) {
 		t.Fatalf("接取后 wf-2 应剩 1 个且最早的是第二个: %+v", got)
 	}
 	mustUpdate(t, st, a2.ID, WorkItemPatch{Claim: "decline", Note: "排满了"}, dev)
-	mustUpdate(t, st, b1.ID, WorkItemPatch{State: sp(model.WorkStateShelved), Conclusion: sp("先不做")}, mgr)
+	mustUpdate(t, st, b1.ID, WorkItemPatch{State: sp(model.WorkStateShelved), Conclusion: sp("先不做"), ResumeWhen: sp("等排期")}, mgr)
 	got, _ = st.BoardOfferedByWorkflow(ctx)
 	if len(got) != 1 || got[0].WorkflowID != "wf-3" || got[0].Count != 1 || !got[0].OldestAt.Equal(*b2.AssignedAt) {
 		t.Fatalf("拒绝与搁置之后只应剩 wf-3 的 1 个（用户派的）: %+v", got)

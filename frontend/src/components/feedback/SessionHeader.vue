@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, markRaw, shallowRef, onBeforeUnmount, watch, type Component, type ShallowRef } from 'vue'
+import { ref, computed, onBeforeUnmount, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useMediaQuery } from '@vueuse/core'
 import { useSessionStore } from '../../stores/session'
@@ -7,6 +7,8 @@ import { useSettingsStore } from '../../stores/settings'
 import { useWorkItemStore } from '../../stores/workItems'
 import { useProjectDocStore } from '../../stores/projectDocs'
 import { useTerminalStore } from '../../stores/terminal'
+import { useRunPanelStore } from '../../stores/runPanel'
+import { useSessionLaunchersStore } from '../../stores/sessionLaunchers'
 import { useBranchStore } from '../../stores/branches'
 import SessionStatusBadge from './SessionStatusBadge.vue'
 import WorkflowSheetDrawer from './WorkflowSheetDrawer.vue'
@@ -26,16 +28,16 @@ import {
   GitBranch,
   ListChecks,
   Server,
-  SquareTerminal,
-  MousePointerClick
+  Play
 } from 'lucide-vue-next'
 import { toast } from 'vue-sonner'
 import EditHostDialog from '../sidebar/EditHostDialog.vue'
 import { legacyDocsLocation, projectKbLocation, resolveOwnerPatiently, retryWithBackoff } from '../../lib/docNav'
 import { ownerProjects, ownerProjectIdWithin, ownerProjectName } from '../../lib/docNavClient'
-import { reportChunkFailure } from '../../utils/chunkFailure'
 import { PHONE_MEDIA } from '../../lib/pendingSessions'
 import { branchAttention, branchChipView } from '../../lib/branch'
+import { loadLock, lockStorage } from '../../lib/terminal/guiWake'
+import { runBadge } from '../../lib/terminal/runMethods'
 import type { FeedbackSession } from '../../api/types'
 
 const props = defineProps<{
@@ -67,61 +69,76 @@ const editHostOpen = ref(false)
 // 手机宽度：次要动作（提醒、工作表）收进「⋯」菜单，状态徽章挪到第二行，把页头宽度让给标题（#156 批 1）
 const isPhone = useMediaQuery(PHONE_MEDIA)
 
-// 「终端」入口：打开终端启动器（用预设的主机 / 目录 / 命令一键开一个终端会话，例如在项目目录里启动 Cursor CLI）。
-// 只在服务端终端总闸开启时出现（与 ExecMesh 模式切换器同一个条件）；弹窗在第一次打开时才加载并挂载。
+// 「运行」入口（#383）：原来相邻的「终端」（其实是续聊预设）与「GUI 唤醒」两个按钮合成一个，点开是设置页风格的运行面板——
+// 左栏列出启动方式（续聊预设 / GUI 唤醒 / 之后的 Cursor SDK）、每项一行实时状态，右栏是该方式的内容；手机是占满整屏的面板。
+// 只在服务端终端总闸开启时出现（与 ExecMesh 模式切换器同一个条件）。
 //
-// 弹窗含终端窗格（xterm 等），做成懒加载的分块，不拖慢会话页本身。不用 defineAsyncComponent：它会把第一次失败的加载永久缓存，
-// 之后每次点击都不再重试，页面开着期间热更新换掉了分块文件名时「终端」就一直点不开，只能刷新网页（#137）。
-// 这里自己管：加载成功才缓存组件；失败不缓存、出一条带「刷新」的提示，下一次点击重新尝试。
-const launcherOpen = ref(false)
-const launcherComponent: ShallowRef<Component | null> = shallowRef(null)
-let launcherLoading: Promise<boolean> | null = null
-function ensureLauncher(): Promise<boolean> {
-  if (launcherComponent.value) return Promise.resolve(true)
-  launcherLoading ??= import('../terminal/launcher/TerminalLauncherDialog.vue')
-    .then(m => {
-      launcherComponent.value = markRaw(m.default)
-      return true
-    })
-    .catch((err: unknown) => {
-      if (!reportChunkFailure(err)) {
-        console.error('[session-header] 终端窗口加载出错', err)
-        toast.error('终端窗口加载出错', { description: err instanceof Error ? err.message : String(err) })
-      }
-      return false
-    })
-    .finally(() => {
-      launcherLoading = null
-    })
-  return launcherLoading
+// 面板含续聊预设与 GUI 唤醒两页，做成懒加载的分块，不拖慢会话页本身，第一次点开时才加载并挂载。不用 defineAsyncComponent：
+// 它会把第一次失败的加载永久缓存，之后每次点击都不再重试，页面开着期间热更新换掉了分块文件名时「运行」就一直点不开，只能刷新网页（#137）。
+// useLazyComponent 自己管：加载成功才缓存组件；失败不缓存、出一条带「刷新」的提示，下一次点击重新尝试。
+// 面板的开关与落点在 stores/runPanel.ts：这里的按钮、分支面板（之后的「启动方式」配置）都用 openRun 打开它。
+const runPanel = useRunPanelStore()
+const { component: RunPanelWindow, ensure: ensureRunPanel } = useLazyComponent(() => import('../terminal/run/RunPanel.vue'), '运行面板')
+async function openRun() {
+  if (!(await ensureRunPanel())) return
+  runPanel.openRun({ workflowId: sessionWorkflowId.value })
 }
-async function openLauncher() {
-  if (!(await ensureLauncher())) return
-  launcherOpen.value = true
-}
+// 别处直接调用 store.openRun 时，面板的分块可能还没加载：开关一变成「开」就保证它挂上。
+watch(
+  () => runPanel.open,
+  v => {
+    if (v) void ensureRunPanel()
+  },
+)
 
 // 页头右侧按钮共用的盒子（#168）：PC 是「图标 + 文字」的小按钮；手机一律是 36×36 的方块、只留 16px 的图标，
-// 免得 终端 / 任务 / 项目 / ⋯ 各有各的宽度与图标大小。切换点用 md（768px），与 isPhone / PHONE_MEDIA 同一条线。
+// 免得 运行 / 任务 / 项目 / ⋯ 各有各的宽度与图标大小。切换点用 md（768px），与 isPhone / PHONE_MEDIA 同一条线。
 // relative：数字角标（任务的数字）贴在按钮右上角。
 const HEADER_BTN =
   'relative inline-flex items-center gap-1 px-2.5 py-1 max-md:size-9 max-md:justify-center max-md:gap-0 max-md:p-0 rounded-sm border text-[10px] sm:text-xs font-mono shrink-0 shadow-xs transition-colors cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-ring bg-muted/40 hover:bg-muted/80 hover:text-primary border-border/80'
 const HEADER_ICON = 'size-4 md:size-3.5 text-primary'
-const launcherTitle = '续聊预设：点「运行」由 Hub 在预设的主机和目录里接着原对话运行一次（不开终端）；也能在这里看到其他非交互运行'
-
-// 「GUI 唤醒」入口（#300）：把唤醒词输进装着 Cursor 的那台主机上「Agents」窗口里的这个会话（续聊，只在人点发送时发生一次）。
-// 与「终端」同一个条件（服务端终端总闸开着）；弹窗点开才加载，关着不发任何请求。手机上这个入口在「⋯」菜单里。
-const guiWakeOpen = ref(false)
-const { component: GuiWakeWindow, ensure: ensureGuiWake } = useLazyComponent(() => import('../terminal/GuiWakeDialog.vue'), 'GUI 唤醒窗口')
-async function openGuiWake() {
-  if (await ensureGuiWake()) guiWakeOpen.value = true
-}
-const guiWakeTitle = 'GUI 唤醒：把唤醒词输进装着 Cursor 的那台主机上「Agents」窗口里的这个会话（续聊）；先看预览、勾确认、再点发送，只在你点发送时发生一次'
+const runTitle = '运行：让这个会话的智能体运行起来——Cursor CLI（由 Hub 在主机上接着原对话运行一次，不开终端），或 Cursor GUI（把唤醒词输进装着 Cursor 的主机上「Agents」窗口，先看预览、勾确认、再点发送，只在你点发送时发生一次）'
 
 // 「任务」入口：进入这个会话所属项目（workflow）的任务清单整页。
 const sessionWorkflowId = computed(() => sessionStore.selectedSession?.workflow_id || sessionStore.currentSession?.workflow_id || '')
 
 /**
- * 入口上的小数字：有在做的（进行中 + 验证中）就亮蓝色，否则是未结束的总数；一个任务也没有就不显示。
+ * 「运行」按钮上的徽标（#383 二期）：这个会话进行中的预设运行数；GUI 唤醒冷却 / 结果不确定时整个徽标变琥珀色（规则在 runBadge，纯函数有单测）。
+ * 只用手里已有的数据，不新增请求与轮询：预设视图是输入区的「运行」按钮在轮询的（sessionLaunchers.views），冷却记在本标签页的 sessionStorage 里，
+ * 由「运行」面板里的 GUI 唤醒页写入——所以面板每开 / 关一次就重读一次。
+ * 冷却只需要在到期那一刻重算一次（提示里写的是结束的钟点、不走字），所以用一次性的定时器、不用每秒一跳的时钟，页头不为它每秒重画；
+ * 定时器每次最多睡 60 秒再回来核对（sessionStorage 里被写进一个离谱的远期时间也不会睡过头或空转）。
+ */
+const sessionLaunchers = useSessionLaunchersStore()
+const guiLockedUntil = ref(0)
+const badgeNow = ref(Date.now())
+let guiLockTimer: ReturnType<typeof setTimeout> | undefined
+function syncGuiLock() {
+  if (guiLockTimer) clearTimeout(guiLockTimer)
+  guiLockTimer = undefined
+  guiLockedUntil.value = sessionWorkflowId.value ? loadLock(lockStorage(), sessionWorkflowId.value) : 0
+  badgeNow.value = Date.now()
+  const left = guiLockedUntil.value - badgeNow.value
+  if (left > 0) guiLockTimer = setTimeout(syncGuiLock, Math.min(left + 50, 60_000))
+}
+watch(sessionWorkflowId, syncGuiLock, { immediate: true })
+watch(() => runPanel.open, syncGuiLock)
+onBeforeUnmount(() => {
+  if (guiLockTimer) clearTimeout(guiLockTimer)
+  guiLockTimer = undefined
+})
+const runBadgeView = computed(() =>
+  runBadge({
+    view: sessionWorkflowId.value ? (sessionLaunchers.views[sessionWorkflowId.value] ?? null) : null,
+    gateOpen: terminalStore.gateOpen,
+    lockedUntil: guiLockedUntil.value,
+    now: badgeNow.value,
+  }),
+)
+
+/**
+ * 入口上的小数字：有评审中的任务（等你评审 / 拍板，或评估中，#325）就亮琥珀色、数字是评审个数——球在你手里的最容易被忘掉，
+ * 所以排在最前；否则有在做的（进行中 + 验证中）亮蓝色；再否则是未结束的总数；一个任务也没有就不显示。
  * 任务不再需要你逐条确认，所以这里只是进度提示，不催你做什么。
  * 数据来自任务模块的项目概况（侧栏加载、实时事件刷新），这里不额外发请求。
  */
@@ -130,6 +147,11 @@ const workBadge = computed(() => {
   if (!stat) return null
   const review = stat.review ?? 0
   const doing = stat.doing ?? 0
+  const userReview = stat.user_review ?? 0
+  if (userReview > 0) {
+    const rest = [doing > 0 ? `${doing} 个进行中` : '', review > 0 ? `${review} 个验证中` : ''].filter(Boolean).join('，')
+    return { n: userReview, tone: TONE_CLASSES.amber.badge, title: `${userReview} 个任务在评审（等你评审 / 拍板，或评估中）${rest ? `，${rest}` : ''}` }
+  }
   if (doing + review > 0) {
     return { n: doing + review, tone: TONE_CLASSES.sky.badge, title: review > 0 ? `${doing} 个任务进行中，${review} 个验证中` : `${doing} 个任务进行中` }
   }
@@ -361,31 +383,32 @@ const displayProjectDirectory = computed(() => {
 
     <!-- Session Status Controls & Time Display (执行/等待/剩余时间 · 空回执次数 · 提示词等待时长) -->
     <div class="flex items-center gap-1.5 sm:gap-2 shrink-0">
-      <!-- 终端启动器入口：弹窗里选预设一键开终端会话（主机 / 目录 / 命令可配置），会话在 ExecMesh 里同样可见 -->
+      <!-- 「运行」入口（#383）：续聊预设与 GUI 唤醒合成一个。PC 是「图标 + 文字」，手机与任务按钮同样的 36px 方块 + 图标 -->
       <button
         v-if="terminalStore.gateOpen"
         type="button"
         :class="HEADER_BTN"
-        :title="launcherTitle"
-        data-testid="session-terminal-launcher"
-        @click="openLauncher"
+        :title="runBadgeView ? `${runBadgeView.title}。${runTitle}` : runTitle"
+        aria-label="运行"
+        data-testid="session-run-entry"
+        @click="openRun"
       >
-        <SquareTerminal :class="HEADER_ICON" />
-        <span class="hidden md:inline font-medium">终端</span>
-      </button>
-
-      <!-- GUI 唤醒入口（#300）：PC 是页头上的按钮；手机收进「⋯」菜单（见下） -->
-      <button
-        v-if="terminalStore.gateOpen && sessionWorkflowId && !isPhone"
-        type="button"
-        :class="HEADER_BTN"
-        :title="guiWakeTitle"
-        aria-label="GUI 唤醒"
-        data-testid="session-gui-wake-entry"
-        @click="openGuiWake"
-      >
-        <MousePointerClick :class="HEADER_ICON" />
-        <span class="hidden lg:inline font-medium">GUI 唤醒</span>
+        <Play :class="HEADER_ICON" />
+        <span class="hidden md:inline font-medium">运行</span>
+        <!-- 徽标：有预设在运行 = 数字（绿）；GUI 唤醒冷却 / 结果不确定 = 琥珀色（没有运行时只是一个小点）。手机与「任务」的数字一样贴在右上角 -->
+        <span
+          v-if="runBadgeView"
+          :class="[
+            runBadgeView.count
+              ? ['min-w-4 rounded-xs border px-1 text-center text-[10px] leading-4 tabular-nums max-md:bg-background', runBadgeView.tone === 'warn' ? TONE_CLASSES.amber.badge : TONE_CLASSES.emerald.badge]
+              : ['size-2 rounded-full', TONE_CLASSES.amber.dot],
+            'max-md:absolute max-md:-right-1.5 max-md:-top-1.5 max-md:ring-2 max-md:ring-background',
+          ]"
+          :title="runBadgeView.title"
+          :data-tone="runBadgeView.tone"
+          :data-count="runBadgeView.count"
+          data-testid="session-run-badge"
+        >{{ runBadgeView.count || '' }}</span>
       </button>
 
       <!-- 任务清单入口：点击后整个会话页切换为这个项目的任务清单页 -->
@@ -410,7 +433,7 @@ const displayProjectDirectory = computed(() => {
         >{{ workBadge.n }}</span>
       </button>
 
-      <!-- 项目入口：PC 是页头上的按钮；手机收进「⋯」菜单（见下），页头只留 终端 / 任务 / ⋯ 三个同样大小的按钮（#168） -->
+      <!-- 项目入口：PC 是页头上的按钮；手机收进「⋯」菜单（见下），页头只留 运行 / 任务 / ⋯ 三个同样大小的按钮（#168） -->
       <button
         v-if="sessionWorkflowId && !isPhone"
         type="button"
@@ -452,7 +475,7 @@ const displayProjectDirectory = computed(() => {
         >{{ activeBranchCount }}</span>
       </button>
 
-      <!-- 手机：项目、提醒策略与会话工作表收进「⋯」（#156 批 1、#168）；主动作终端 / 任务留在页头 -->
+      <!-- 手机：项目、提醒策略与会话工作表收进「⋯」（#156 批 1、#168）；主动作运行 / 任务留在页头（GUI 唤醒不再单独藏在这里，它是「运行」面板里的一种启动方式，#383） -->
       <SessionHeaderMore
         v-if="isPhone && sessionWorkflowId"
         :workflow-id="sessionWorkflowId"
@@ -460,12 +483,10 @@ const displayProjectDirectory = computed(() => {
         :project-title="projectEntryTitle"
         :docs-count="docsBadge"
         :branch-count="activeBranchCount"
-        :gui-wake="terminalStore.gateOpen"
         @open-project="openProject"
         @open-sheet="isSheetDrawerOpen = true"
         @open-branch="openBranchPanel"
         @edit-host="editHostOpen = true"
-        @gui-wake="openGuiWake"
       />
 
       <!-- 这个会话的提醒策略（#115）：全部提醒 / 静音一段时间 / 一直静音 -->
@@ -497,11 +518,8 @@ const displayProjectDirectory = computed(() => {
   <!-- 编辑主机（#299）：打开时才读现状，关着不发请求 -->
   <EditHostDialog v-if="sessionWorkflowId" v-model:open="editHostOpen" :workflow-id="sessionWorkflowId" :title="sessionTitle" />
 
-  <!-- 终端启动器：第一次点「终端」时才加载并挂载 -->
-  <component :is="launcherComponent" v-if="launcherComponent" v-model:open="launcherOpen" :workflow-id="sessionWorkflowId" />
-
-  <!-- GUI 唤醒（#300）：第一次点开时才加载并挂载；打开时才读目标与预览 -->
-  <component :is="GuiWakeWindow" v-if="GuiWakeWindow && sessionWorkflowId" v-model:open="guiWakeOpen" :workflow-id="sessionWorkflowId" />
+  <!-- 运行面板（#383）：第一次点「运行」（或别处调用 openRun）时才加载并挂载；开关与落点在 stores/runPanel.ts，打开时才读数据 -->
+  <component :is="RunPanelWindow" v-if="RunPanelWindow" />
 
   <!-- 分支面板与新建分支（#236）：第一次点开时才加载并挂载（懒加载分块） -->
   <component

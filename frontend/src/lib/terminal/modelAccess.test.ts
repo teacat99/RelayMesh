@@ -14,8 +14,10 @@ import {
   overLimit,
   rowState,
   setRow,
+  tempTokenRows,
   toggleCell,
   wouldGrant,
+  wouldGrantTemp,
   wouldRevoke,
   type AccessToken,
 } from './modelAccess'
@@ -266,5 +268,48 @@ describe('上限、摘要与预选', () => {
     ]
     assert.deepEqual(defaultSelection(hosts, false), ['RM-A', 'RM-E'])
     assert.deepEqual(defaultSelection(hosts, true), [])
+  })
+})
+
+describe('临时主机的令牌清单（#352）', () => {
+  const now = Date.parse('2026-12-01T00:00:00Z')
+  const creds = [
+    { id: 3, name: '丙令牌', is_active: true, permissions: { terminal: true }, terminal_hosts: ['RM-A'] },
+    { id: 1, name: '甲令牌', is_active: true, permissions: { terminal: true }, terminal_hosts: [] },
+    { id: 2, name: '乙通配', is_active: true, permissions: { terminal_files: true }, terminal_hosts: ['*'] },
+    { id: 4, name: '能力 URL', is_active: true, permissions: { terminal: true }, capability: true, terminal_hosts: [] },
+    { id: 5, name: '只有反馈', is_active: true, permissions: {} },
+  ]
+
+  it('只含带终端 / 文件能力的令牌；已授权的（含通配）排前面，同组按名字', () => {
+    const rows = tempTokenRows(creds, [3], now)
+    // 同组按拼音排：丙 (bǐng) < 乙 (yǐ)；甲 (jiǎ) < 能 (néng)
+    assert.deepEqual(rows.map(r => r.id), [3, 2, 1, 4])
+    assert.deepEqual(rows.map(r => r.granted), [true, true, false, false])
+  })
+
+  it('通配令牌标明授权来自「全部主机」，卡片上不能单独收回', () => {
+    const rows = tempTokenRows(creds, [], now)
+    const wild = rows.find(r => r.id === 2)
+    assert.equal(wild?.granted, true)
+    assert.equal(wild?.viaWildcard, true)
+    assert.equal(rows.find(r => r.id === 3)?.viaWildcard, false)
+  })
+
+  it('model_tokens 缺失（旧后端 / 持久主机）当作没有授权', () => {
+    assert.deepEqual(tempTokenRows(creds, undefined, now).filter(r => r.granted).map(r => r.id), [2])
+  })
+
+  it('已授权 id 里夹着已删除的令牌：忽略，不凭空多出一行', () => {
+    assert.deepEqual(tempTokenRows(creds, [999], now).map(r => r.id).sort(), [1, 2, 3, 4])
+  })
+
+  it('「授予全部模型令牌」只动没授权的普通令牌：能力 URL、通配、已授权的不动', () => {
+    const rows = tempTokenRows(creds, [3], now)
+    assert.deepEqual(wouldGrantTemp(rows).map(r => r.id), [1])
+  })
+
+  it('矩阵仍然不含临时主机（它的授权不写进令牌名单）', () => {
+    assert.deepEqual(accessHosts([host('RM-T', { temporary: true })]).map(c => c.code), [])
   })
 })

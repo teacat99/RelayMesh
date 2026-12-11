@@ -89,19 +89,38 @@ func ReasonText(r Reason) string {
 	}
 }
 
+// ReasonHint 是异步「暂未生效」时给用户的排查提示（只给界面，不进回执：智能体没法替用户装 hook）。
+// 只有两种原因与 hook 有关：没见过 hook / hook 太久没出现，其余原因返回空串。
+// 为什么写成两条排查项：Hub 分不出「项目里没装 hook」与「这台主机的 agent 已换成 Grok」——Grok 不执行 Cursor 格式的 hook，
+// 但它的 stream-json 与 Cursor CLI 的一模一样（#411），所以两种情况看起来都是「hook 没来」，只能把两种可能都写明。
+func ReasonHint(r Reason) string {
+	switch r {
+	case ReasonNoHook, ReasonHookStale:
+		return "排查：① 这个工作流的项目里装了 hook 吗（在项目里运行 relaymesh-hook status 看）；" +
+			"② 如果这台主机上的 agent 已经换成 Grok（agent --version 显示 grok），Cursor 格式的 hook 不会被执行，" +
+			"要在主机上再运行一次 relaymesh-hook install --grok（用户级，一台机器一次；装好后新开或续跑的会话才会带上）。"
+	default:
+		return ""
+	}
+}
+
 // Contract 是异步生效时回执里的 async: 契约（不超过 760 字，测试里卡死）。
 // 它是智能体在异步模式下唯一的行为说明，所以把「不可逆操作（L2）批准前绝不执行」（INV-3）写成独立的一条：
 // 用 async_ask 发 L2 确认卡、不阻断其余工作，没有答复就是不批准（#217，Q68 方案 A）。
 // 上限从 600 放宽到 760，是为了写进两条工作方式（#221，用户 #859 / #834，确认项 Q73 选 a）：
 // 等用户的事一律发成确认卡、不只写在汇报里（(1) 的后半句）；长耗时命令默认后台跑、等待用计时器分片（(7)）。
+// #376 起没有回复窗口：(6) 的收尾口径交给回执里的 wrapup: 行（见 wrapup.go），字数与改前持平。
+// #389（用户确认项 Q357）：(6) 不再复述「评审 / 暂缓」的出路——完整说法只在 wrapup: 行里写一遍（暂缓有两种含义：决定先不做、
+// 或有明确外部等待条件，复述会漂移，审计里「暂缓」被定义了 8 次、只有 2 次完整）；(7) 的「片间读收件箱」改成先用 inbox_peek
+// 看未读（≈46 token），因为 inbox 每次都带整段常驻规则（≈1,000 token），纯等待的一小时可以差 20 倍。
 const Contract = `async: 异步对话已生效，工作时不要为了问话而停下来等回复。
 (1) 进度、阶段结论和对用户提问的回答：用 interactive_feedback 且 wait:false 发布，发完立刻继续干活。汇报只讲进展与结论；凡是在等用户答复或拍板的事，一律发成确认卡（async_ask），不要只写在汇报里，避免被漏看。
 (2) 需要用户拍板、但有默认值且可回滚的事：用 async_ask 带 default_option 提问，先按默认值做；大改动先用 async_ask（kind:"plan"，带 task_id）发计划，批准前只做只读准备。
 (3) 用户的追加与答复由 hook 在工具调用之间送达；回执出现 inbox: 行或想主动确认时，调用 workflow_context(action:"inbox") 读取。
-(4) 部署、推送远端、删除数据、改动凭据、不可逆迁移（L2）：用 async_ask（risk:"L2"）发确认卡，不要停下来等，先做别的；批准前绝不执行，没有答复就是不批准，相关任务置「暂缓」并写明在等 Q<N>；auth: 行已授权的推私有库、热更生产除外。
+(4) 部署、推送远端、删除数据、改动凭据、不可逆迁移（L2）：用 async_ask（risk:"L2"）发确认卡，不要停下来等，先做别的；批准前绝不执行，没有答复就是不批准，相关任务置「评审」并写明在等 Q<N>；auth: 行已授权的推私有库、热更生产除外。
 (5) 无需切换阶段（phase 可不传），只按 auth: 行的授权做事：先读收件箱，进度用 notice 汇报，做完发总结。
-(6) 收尾：不用等用户答复的任务（待办/进行中/验证中）先做完并置完成；要等用户拍板才能继续的，先发确认卡（async_ask）再置「暂缓」，进展里写 Q<N>，不挡收尾。之后按 window: 行等窗口走完，收件箱为空才收尾。
-(7) 长耗时命令（构建、测试、e2e、部署）默认后台启动，等待时先做不依赖结果的事；等待只用计时器分片（每片 ≤2 分钟），片间读收件箱。`
+(6) 收尾看 wrapup: 行：说「可以收尾」就发总结并结束，不必再等用户；说「还不能」就先办它点名的事，出路（完成 / 评审 / 暂缓，后两者不挡收尾）以那一行为准。
+(7) 长耗时命令（构建、测试、e2e、部署）默认后台启动，等待时先做不依赖结果的事；等待只用计时器分片（每片 ≤2 分钟），片间用 inbox_peek 看有没有未读（unread>0 才用 inbox 读全文）。`
 
 // AuthLineMax 是 auth: 行的字数上限（含前缀、档位名与等级）。
 const AuthLineMax = 300
@@ -113,22 +132,41 @@ type Profile struct {
 	Rules string
 }
 
+// normalized 去掉名称、规则首尾的空白，等级缺省按 L1：AuthLine 与设置页预览共用同一种口径。
+func (p Profile) normalized() Profile {
+	p.Name = strings.TrimSpace(p.Name)
+	p.Rules = strings.TrimSpace(p.Rules)
+	p.Level = strings.TrimSpace(p.Level)
+	if p.Level == "" {
+		p.Level = "L1"
+	}
+	return p
+}
+
 // AuthLine 把档位写成回执里的 auth: 行；超过 AuthLineMax 时截断规则并以省略号收尾。
 func AuthLine(p Profile) string {
-	level := strings.TrimSpace(p.Level)
-	if level == "" {
-		level = "L1"
-	}
-	head := fmt.Sprintf("auth: %s [%s] ", strings.TrimSpace(p.Name), level)
-	rules := strings.TrimSpace(p.Rules)
+	line, _ := authLineCut(p)
+	return line
+}
+
+// AuthLineWithCut 是 AuthLine 加上「规则有没有被截断」：会话授权对话框的预览要标出来（#388），口径与回执同一处。
+func AuthLineWithCut(p Profile) (line string, cut bool) { return authLineCut(p) }
+
+// authLineCut 是 AuthLine 的实现，同时告诉调用方规则有没有被截断（设置页的预览要标出来）。
+// 「有没有截断」必须由同一处判断，而不是事后看行尾是不是省略号：规则本来就以「…」结尾时，行尾也是省略号。
+func authLineCut(p Profile) (line string, cut bool) {
+	p = p.normalized()
+	head := fmt.Sprintf("auth: %s [%s] ", p.Name, p.Level)
+	rules := p.Rules
 	room := AuthLineMax - utf8.RuneCountInString(head)
 	if room < 1 {
 		room = 1
 	}
 	if utf8.RuneCountInString(rules) > room {
 		rules = string([]rune(rules)[:room-1]) + "…"
+		cut = true
 	}
-	return head + rules
+	return head + rules, cut
 }
 
 // ReceiptLines 返回回执头里的 mode 相关行与 auth 行。
@@ -161,61 +199,11 @@ func Signature(st State, profileID uint, p Profile) string {
 	return fmt.Sprintf("%s|%s|%d|%08x", st.Mode(), st.Reason, profileID, h)
 }
 
-// ---- 回复窗口（#123）----
+// ---- 严格收尾门（#232 D2；#376 起没有回复窗口，收尾判定与文案在 wrapup.go）----
 //
-// 异步对话里没有「挂起倒计时」：智能体发出消息就继续干活，用户什么时候回复不确定。收尾的依据是「回复窗口」：
-// 智能体每发一条新消息，窗口累加一段（默认 5 分钟，封顶 30 分钟）；用户一回复，窗口清零；窗口走完还没有消息，
-// 才可以走收尾。时间全部由服务端计算并写进回执（所有智能体同一口径），智能体不用自己算。
-
-const (
-	// DefaultWindowAdd 是智能体每发一条新消息、回复窗口增加的时长。
-	DefaultWindowAdd = 5 * time.Minute
-	// DefaultWaitSlice 是智能体每次用计时器连续等待的最长时间，到点后回头读收件箱。
-	DefaultWaitSlice = 10 * time.Minute
-	// WindowMax 是回复窗口从此刻起最多能累加到的长度，防止无限续命。
-	WindowMax = 30 * time.Minute
-)
-
-// ExtendWindow 在当前截止时间上累加 add（已过期或没有窗口时从 now 起算），整体不超过 now+WindowMax。
-func ExtendWindow(until *time.Time, now time.Time, add time.Duration) time.Time {
-	base := now
-	if until != nil && until.After(now) {
-		base = *until
-	}
-	next := base.Add(add)
-	if limit := now.Add(WindowMax); next.After(limit) {
-		next = limit
-	}
-	return next
-}
-
-// WindowRemaining 返回窗口剩余时长；没有窗口返回 (0, false)；已到期返回 (0, true)。
-func WindowRemaining(until *time.Time, now time.Time) (time.Duration, bool) {
-	if until == nil {
-		return 0, false
-	}
-	if left := until.Sub(now); left > 0 {
-		return left, true
-	}
-	return 0, true
-}
-
-// FormatClock 把时长写成 mm:ss（超过 1 小时写成 h:mm:ss）。
-func FormatClock(d time.Duration) string {
-	if d < 0 {
-		d = 0
-	}
-	sec := int(d.Round(time.Second) / time.Second)
-	if sec >= 3600 {
-		return fmt.Sprintf("%d:%02d:%02d", sec/3600, sec%3600/60, sec%60)
-	}
-	return fmt.Sprintf("%02d:%02d", sec/60, sec%60)
-}
-
-// ---- 严格收尾门（#232 D2）----
-//
-// 「做完所有非搁置任务再结束会话」：开着收尾门的会话，回复窗口只要本会话名下还有未完成（待办 / 进行中 / 验证中）
-// 的任务就不走，也不能收尾；做不下去、要等用户拍板或等证据的，置「暂缓」并写明在等什么，它们不挡收尾。
+// 「做完所有非搁置任务再结束会话」：开着收尾门的会话，本会话名下只要还有未完成（待办 / 进行中 / 验证中）的任务就不能收尾
+// （回执的 wrapup: 行说「还不能收尾」，stop hook 在智能体结束一轮时追问）；做不下去、要等用户拍板的置「评审」（#325），
+// 等外部证据 / 决定先不做的置「暂缓」（必须写明怎么回来，#424），决定不做了的置「已废弃」（写结论），它们不挡收尾。
 // 谁的任务算「本会话名下」由存储层按指派关系判定（见 store.gateTasks），这里只管文案与数据形状。
 
 // GateListMax 是回执里最多逐个点名的未完成任务数；更多的只给总数，避免一个积压很多的会话把每条回执撑得很长。
@@ -254,36 +242,95 @@ func GateNames(tasks []GateTask, total int) string {
 	return out
 }
 
-// GateMarker 是回执 tasks: 行末尾的收尾门提示。没有挡着的任务（或门没开 / 已放行）时返回空串。
-// 它与 window: 行互补：窗口为空（从没起算或已用完）时没有 window: 行，这条仍然告诉智能体「现在还不能收尾」。
-func GateMarker(tasks []GateTask, total int) string {
-	if total <= 0 || len(tasks) == 0 {
-		return ""
-	}
-	return fmt.Sprintf(" ｜ 收尾门：%d 个未完成任务挡着收尾（%s），做完置完成，要等用户拍板的先发确认卡再置暂缓", total, GateNames(tasks, total))
-}
-
-// ShelveNote 是「暂缓要写明缘由」的软提醒正文（不含任务编号）：回执 tasks: 行与 task_board overview 共用同一句话。
+// ShelveNote 是「评审 / 暂缓要写明缘由」的软提醒正文（不含任务编号）：回执 tasks: 行与 task_board overview 共用同一句话。
 const ShelveNote = "等用户拍板的先发确认卡（async_ask），进展里写 Q<N>；等别的条件写明等什么、预计何时"
 
-// ShelveMarker 是回执 tasks: 行末尾的软提醒：刚置「暂缓」、进展里却没写在等哪张确认卡 / 等什么的任务。
+// ShelveMarker 是回执 tasks: 行末尾的软提醒：刚置「评审」或「暂缓」、进展里却没写在等哪张确认卡 / 等什么的任务。
 // 没有这样的任务时返回空串。
 func ShelveMarker(tasks []GateTask, total int) string {
 	if total <= 0 || len(tasks) == 0 {
 		return ""
 	}
-	return fmt.Sprintf(" ｜ 暂缓未写缘由 %s（%s）", GateNames(tasks, total), ShelveNote)
+	return fmt.Sprintf(" ｜ 评审 / 暂缓未写缘由 %s（%s）", GateNames(tasks, total), ShelveNote)
 }
 
-// AnsweredTask 是「反向」软提醒里的一项：确认卡已经答复，挂着它的任务却还在暂缓、答复之后没人动过它。
+// ---- 评审：球在用户手里（#325）----
+//
+// 「评审」是等用户评审 / 拍板的任务（方案待批、结果待验收、要用户在场的操作）。它和暂缓一样不挡收尾，
+// 所以要靠「一直被点名」来防止没人再看：回执 tasks: 行写出有几项、最久几天没人动，概览里单独列出，
+// 超过 ReviewStaleAfter 没人动就警告智能体在汇报里点名一次或发确认卡催一下。
+
+// ReviewStaleAfter 是评审任务「久未处理」的门槛：超过它，概览会警告、回执会提醒点名。
+const ReviewStaleAfter = 72 * time.Hour
+
+// ReviewTask 是评审中的一个任务；Idle 是它多久没人动过（距最近一次更新）。
+type ReviewTask struct {
+	ID    uint          `json:"id"`
+	Seq   int           `json:"seq"`
+	Title string        `json:"title"`
+	Idle  time.Duration `json:"-"`
+}
+
+// FormatIdle 把闲置时长写成「5 天」「7 小时」「20 分钟」。
+func FormatIdle(d time.Duration) string {
+	switch {
+	case d >= 24*time.Hour:
+		return fmt.Sprintf("%d 天", int(d/(24*time.Hour)))
+	case d >= time.Hour:
+		return fmt.Sprintf("%d 小时", int(d/time.Hour))
+	case d >= time.Minute:
+		return fmt.Sprintf("%d 分钟", int(d/time.Minute))
+	}
+	return "不到 1 分钟"
+}
+
+// ReviewNames 把评审任务写成「#324 #69 等共 6 个」：最多点名 GateListMax 个，其余只给总数。
+func ReviewNames(items []ReviewTask, total int) string {
+	n := len(items)
+	if n > GateListMax {
+		n = GateListMax
+	}
+	if n == 0 {
+		return ""
+	}
+	parts := make([]string, 0, n)
+	for _, it := range items[:n] {
+		parts = append(parts, fmt.Sprintf("#%d", it.Seq))
+	}
+	out := strings.Join(parts, " ")
+	if total > n {
+		out += fmt.Sprintf(" 等共 %d 个", total)
+	}
+	return out
+}
+
+// ReviewMarker 是回执 tasks: 行里的评审提示：有几项在等用户、点名前几个、最久几天没人动；
+// 最久的超过 ReviewStaleAfter 时再提醒在汇报里点名一次或发确认卡催一下。没有评审任务时返回空串。
+// longest 是全部评审任务里最久的闲置时长（不只是被点名的那几个）。
+func ReviewMarker(items []ReviewTask, total int, longest time.Duration) string {
+	if total <= 0 || len(items) == 0 {
+		return ""
+	}
+	detail := ReviewNames(items, total)
+	if longest >= time.Hour {
+		detail += "，最久 " + FormatIdle(longest) + "没动"
+	}
+	out := fmt.Sprintf(" ｜ 评审 %d 项等用户（%s）", total, detail)
+	if longest >= ReviewStaleAfter {
+		out += "：已超 3 天，汇报里点名一次或发确认卡催一下"
+	}
+	return out
+}
+
+// AnsweredTask 是「反向」软提醒里的一项：确认卡已经答复，挂着它的任务却还在评审 / 暂缓、答复之后没人动过它。
 type AnsweredTask struct {
 	Seq   int    `json:"seq"`   // 任务编号（#12）
 	Title string `json:"title"` // 任务标题
 	Ref   string `json:"ref"`   // 已答复的确认卡（Q89）
 }
 
-// AnsweredNote 是「确认卡已答复、任务还在暂缓」的软提醒正文（不含编号）：回执 tasks: 行与 task_board overview 共用。
-const AnsweredNote = "答复已在收件箱 / 确认项里：按答复接着做并置进行中，或在进展里写明为什么仍要暂缓"
+// AnsweredNote 是「确认卡已答复、任务还在评审 / 暂缓」的软提醒正文（不含编号）：回执 tasks: 行与 task_board overview 共用。
+const AnsweredNote = "答复已在收件箱 / 确认项里：按答复接着做并置进行中，或在进展里写明为什么仍要评审 / 暂缓"
 
 // AnsweredNames 把这类任务写成「Q89→#164 Q90→#170 等共 5 个」：最多点名 GateListMax 个，其余只给总数。
 func AnsweredNames(items []AnsweredTask, total int) string {
@@ -305,76 +352,11 @@ func AnsweredNames(items []AnsweredTask, total int) string {
 	return out
 }
 
-// AnsweredMarker 是回执 tasks: 行末尾的反向软提醒：用户已经答复了确认卡，挂着它的任务却还停在「暂缓」。
+// AnsweredMarker 是回执 tasks: 行末尾的反向软提醒：用户已经答复了确认卡，挂着它的任务却还停在「评审」或「暂缓」。
 // 它防的是答复被漏处理（上下文被压缩、收件箱已读已确认却没接着做）；没有这样的任务时返回空串。
 func AnsweredMarker(items []AnsweredTask, total int) string {
 	if total <= 0 || len(items) == 0 {
 		return ""
 	}
-	return fmt.Sprintf(" ｜ 确认卡已答复、任务还在暂缓 %s（%s）", AnsweredNames(items, total), AnsweredNote)
-}
-
-// WindowState 是回复窗口此刻的全部事实。
-type WindowState struct {
-	// Until 是走动中的窗口截止时间；暂停（有任务）或没有窗口时为 nil。
-	Until *time.Time
-	// BankSec 是暂停时攒着的剩余秒数。
-	BankSec int
-	// ActiveTasks 是挡着窗口的任务数：> 0 时窗口不走。收尾门开着时是门口径的未完成任务数（待办 / 进行中 / 验证中，
-	// 不按时间截断）；门关着时是老口径（进行中 / 验证中、且 3 小时内有更新）。被「本次放行」后为 0。
-	ActiveTasks int
-	// Strict 表示这个会话的收尾门开着（用户没有关掉）。
-	Strict bool
-	// Released 表示用户点了「本次放行」：窗口不再被任务挡住、照常倒计时。
-	Released bool
-	// Gate 是挡着收尾的任务（Strict 时有值，至多 GateViewMax 个、按编号升序）；GateTotal 是总数（≥ len(Gate)）。
-	// 放行后这两项仍如实给出（界面要显示「放行中，仍有 N 个未完成」），只是不再让窗口暂停。
-	Gate      []GateTask
-	GateTotal int
-}
-
-// Paused 窗口里还攒着时间、但因为有任务在做而没有在走。
-func (w WindowState) Paused() bool { return w.ActiveTasks > 0 && w.Until == nil && w.BankSec > 0 }
-
-// Empty 当前没有任何回复窗口（既不在走，也没有攒着）。
-func (w WindowState) Empty() bool { return w.Until == nil && w.BankSec <= 0 }
-
-// WindowLine 是回执里的 window: 行。没有窗口时返回空串。
-//   - 有任务在做：窗口暂停，告诉智能体继续做任务，别为了等而停下来；必须等用户拍板的任务该置「暂缓」，
-//     暂缓的不算「在做」，所以不挡窗口也不挡收尾（「非阻断任务做完才能结束会话」，#124）；
-//   - 窗口还剩时间：手头没别的事就用计时器等 min(剩余, slice)，到点重读收件箱；仍无消息且未到期再按剩余等；
-//   - 窗口已到期：最后读一轮收件箱，仍为空即可收尾。
-func WindowLine(w WindowState, now time.Time, slice time.Duration) string {
-	if w.Paused() && w.Strict {
-		// 收尾门开着：点名挡着的任务，并把「怎样才算放下」说清楚（做完置完成；等拍板先发卡再置暂缓）。
-		names := GateNames(w.Gate, w.GateTotal)
-		if names == "" {
-			names = fmt.Sprintf("%d 个", w.ActiveTasks)
-		}
-		return fmt.Sprintf("window: 回复窗口已暂停——收尾门开着，本会话还有 %d 个未完成任务挡着（%s），它们清零前窗口不走、也不能收尾。继续做完并置完成，不要为了等回复而停下来；必须等用户拍板或等外部证据的，先发确认卡（async_ask）再置「暂缓」并写明在等什么（Q<N> 或证据），暂缓的不挡窗口也不挡收尾；清零后窗口从剩余 %s 接着走。", w.ActiveTasks, names, FormatClock(time.Duration(w.BankSec)*time.Second))
-	}
-	if w.Paused() {
-		return fmt.Sprintf("window: 回复窗口已暂停（还有 %d 个进行中 / 验证中的任务，窗口只在手头没有任务时才走）。继续把任务做完，不要为了等回复而停下来；做不下去、必须等用户拍板的任务置「暂缓」并写明在等什么，它们不挡窗口也不挡收尾；任务清零后窗口从剩余 %s 接着走。", w.ActiveTasks, FormatClock(time.Duration(w.BankSec)*time.Second))
-	}
-	left, ok := WindowRemaining(w.Until, now)
-	if !ok {
-		return ""
-	}
-	if slice <= 0 {
-		slice = DefaultWaitSlice
-	}
-	if left <= 0 {
-		return "window: 回复窗口已到期且没有新消息。最后读一轮收件箱（workflow_context action:\"inbox\"）；仍为空就可以收尾，有消息则先处理，处理完不要急着结束。"
-	}
-	wait := left
-	if wait > slice {
-		wait = slice
-	}
-	ms := int(wait / time.Millisecond)
-	line := fmt.Sprintf("window: 回复窗口剩余 %s。手头没有别的事时，用计时器等待 %s（AwaitShell({ block_until_ms: %d })，禁止 shell sleep），到点后读收件箱；仍无消息且窗口未到期，就按新的剩余时间再等一次；窗口到期仍无消息则走收尾。用户一回复窗口就清零，收到消息直接处理，不用再等。", FormatClock(left), FormatClock(wait), ms)
-	if w.Released && w.GateTotal > 0 {
-		// 用户明确放行：窗口照常倒计时，智能体要知道这是用户的决定，而不是自己的任务清零了。
-		line += fmt.Sprintf("（用户已「本次放行」收尾门：虽然还有 %d 个未完成任务，窗口照常倒计时；能做完的仍请做完，其余置「暂缓」。）", w.GateTotal)
-	}
-	return line
+	return fmt.Sprintf(" ｜ 确认卡已答复、任务还在评审 / 暂缓 %s（%s）", AnsweredNames(items, total), AnsweredNote)
 }

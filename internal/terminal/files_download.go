@@ -134,10 +134,11 @@ func (s *FileService) serveDownload(ctx context.Context, c *gin.Context, tk *fil
 		return refuse(http.StatusForbidden, "gate_closed")
 	}
 	cred, err := s.h.store.GetCredential(ctx, tk.CredentialID)
-	if err != nil || !credentialStillAllowsFiles(cred, tk.Machine, s.h.now()) {
+	// 用「有效副本」判定：授予了这把令牌的临时主机（只在内存里）也算它名单里的主机（#352）。
+	if err != nil || !credentialStillAllowsFiles(s.h.effectiveCredential(cred), tk.Machine, s.h.now()) {
 		return refuse(http.StatusForbidden, "credential")
 	}
-	rec, err := s.h.store.GetTerminalHost(ctx, tk.Machine)
+	rec, err := s.h.hostRecord(ctx, tk.Machine)
 	if err != nil || rec == nil {
 		return refuse(http.StatusForbidden, "host")
 	}

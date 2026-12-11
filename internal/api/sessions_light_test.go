@@ -169,10 +169,16 @@ func TestLightenSessionsKeepsTailUntouchedAndShrinksOld(t *testing.T) {
 // 把某个工作流的行按 plan 造进库：R = 一轮（已回复），N = 一条通知。返回按创建顺序排列的会话 id。
 func seedLightWorkflow(t *testing.T, srv *Server, wf, plan string) []string {
 	t.Helper()
+	return seedLightWorkflowSized(t, srv, wf, plan, 200)
+}
+
+// seedLightWorkflowSized 同 seedLightWorkflow，但每行 summary 的正文重复 repeat 个「长」字（一个汉字 3 字节）。
+func seedLightWorkflowSized(t *testing.T, srv *Server, wf, plan string, repeat int) []string {
+	t.Helper()
 	ctx := context.Background()
 	var ids []string
 	for i, ch := range plan {
-		summary := fmt.Sprintf("# 第 %d 行\n正文第二行 %s", i, strings.Repeat("长", 200))
+		summary := fmt.Sprintf("# 第 %d 行\n正文第二行 %s", i, strings.Repeat("长", repeat))
 		switch ch {
 		case 'R':
 			s, err := srv.store.CreateFeedbackSession(ctx, store.CreateSessionInput{
@@ -382,5 +388,254 @@ func TestWorkflowSessionBodies(t *testing.T) {
 	// 鉴权
 	if r := rawGet(srv, base+"?ids="+ids[0]); r.Code != http.StatusUnauthorized {
 		t.Fatalf("未登录应 401：%d", r.Code)
+	}
+}
+
+// keepIdx 把 light2Keep 的标记还原成保留正文的下标集合，便于断言。
+func keepIdx(keep []bool) map[int]bool {
+	m := map[int]bool{}
+	for i, k := range keep {
+		if k {
+			m[i] = true
+		}
+	}
+	return m
+}
+
+func TestLight2KeepExplicitTailIsUnionOfRowsAndRounds(t *testing.T) {
+	// 6 轮 + 200 张通知，每行很小：显式 tail=2 不受「小表不切」限制。
+	rows := rowsOf(strings.Repeat("R", 6)+strings.Repeat("N", 200), 10)
+	keep, ok := light2Keep(rows, 2)
+	if !ok {
+		t.Fatal("显式给 tail 必须按规则切")
+	}
+	want := map[int]bool{4: true, 5: true} // 最近 2 轮
+	for i := len(rows) - light2TailRows; i < len(rows); i++ {
+		want[i] = true // 最新 60 张通知（这里末尾全是通知）
+	}
+	if got := keepIdx(keep); !reflect.DeepEqual(got, want) {
+		t.Fatalf("tail=2：保留的应是最近 2 轮 ∪ 最新 %d 张通知，得到 %d 行：%v", light2TailRows, len(got), got)
+	}
+	// 与 light=1 的区别：间隙里的通知（这里在轮 5 之后全是通知）不再因为落在切点之后就带正文——只有最新 60 张带
+	if keep[6] || keep[100] {
+		t.Fatal("较早的通知必须是轻量行")
+	}
+}
+
+func TestLight2KeepAutoRulesOnBigTable(t *testing.T) {
+	// 100 轮，每轮后面跟 3 条通知；每行约 3 KB（整表约 1.2 MB，超过小表阈值）
+	rows := rowsOf(strings.Repeat("RNNN", 100), 3<<10/3)
+	keep, ok := light2Keep(rows, 0)
+	if !ok {
+		t.Fatal("大表自动模式应当切")
+	}
+	// 独立算期望：最新 60 张通知（轮不占名额）；最新 40 轮（每轮 3 KB 左右，40 轮 < 预算，到 lightTailMaxRounds 为止）
+	want := map[int]bool{}
+	notices, rounds := 0, 0
+	oldestKeptNotice := len(rows)
+	for i := len(rows) - 1; i >= 0; i-- {
+		if rows[i].Kind == model.FeedbackKindNotice {
+			if notices < light2TailRows {
+				want[i] = true
+				notices++
+				oldestKeptNotice = i
+			}
+		} else if rounds < lightTailMaxRounds {
+			want[i] = true
+			rounds++
+		}
+	}
+	if got := keepIdx(keep); !reflect.DeepEqual(got, want) {
+		t.Fatalf("自动模式保留集合不符：想要 %d 行，得到 %d 行", len(want), len(got))
+	}
+	// 最新 60 张之外的通知（包括被保留的轮之间的间隙里的）是轻量行：这是与 light=1 最大的不同
+	for i := oldestKeptNotice - 1; i >= 0; i-- {
+		if rows[i].Kind == model.FeedbackKindNotice && keep[i] {
+			t.Fatalf("最新 %d 张之外的通知必须是轻量行：下标 %d", light2TailRows, i)
+		}
+	}
+}
+
+func TestLight2KeepRowsBudgetAndMinimum(t *testing.T) {
+	// 全是通知，每条约 80 KB：先保最少 light2MinRows 行，再往前一行就超预算
+	rows := rowsOf(strings.Repeat("N", 100), 80<<10/3)
+	keep, ok := light2Keep(rows, 0)
+	if !ok {
+		t.Fatal("大表自动模式应当切")
+	}
+	got := keepIdx(keep)
+	if len(got) != light2MinRows {
+		t.Fatalf("每行都很大：应只保留最少的 %d 行，得到 %d 行", light2MinRows, len(got))
+	}
+	for i := len(rows) - light2MinRows; i < len(rows); i++ {
+		if !got[i] {
+			t.Fatalf("保留的应是最新的 %d 行，缺下标 %d", light2MinRows, i)
+		}
+	}
+
+	// 每条约 1 KB：最新 60 张（约 60 KB）在预算之内，整表（约 100 KB）低于小表阈值 → 原样
+	small := rowsOf(strings.Repeat("N", 100), 1<<10/3)
+	if _, ok := light2Keep(small, 0); ok {
+		t.Fatal("整表正文不超过阈值时自动模式不应切")
+	}
+}
+
+func TestLight2KeepSmallTableUntouchedUnlessExplicitTail(t *testing.T) {
+	rows := rowsOf(strings.Repeat("R", 100), 100)
+	if _, ok := light2Keep(rows, 0); ok {
+		t.Fatal("小表自动模式原样")
+	}
+	orig := make([]model.FeedbackSession, len(rows))
+	copy(orig, rows)
+	if n := lightenSessions2(rows, 0); n != 0 || !reflect.DeepEqual(rows, orig) {
+		t.Fatalf("小表自动模式不能改任何一行：轻量化了 %d 行", n)
+	}
+	// 显式 tail=5：全是轮（没有通知可数）→ 只有最近 5 轮（下标 95～99）带正文，其余 95 行轻量化
+	if n := lightenSessions2(rows, 5); n != 95 {
+		t.Fatalf("显式 tail=5：100 轮里最近 5 轮之外都应轻量化，得到 %d", n)
+	}
+	for i := range rows {
+		if (i < 95) != rows[i].BodyOmitted {
+			t.Fatalf("下标 %d 的轻量标记不对：%v", i, rows[i].BodyOmitted)
+		}
+	}
+	// 通知不足 60 张的小表显式 tail：通知全部保留，轮只留最近 tail 轮
+	few := rowsOf(strings.Repeat("R", 10)+strings.Repeat("N", 30), 100)
+	if n := lightenSessions2(few, 5); n != 5 {
+		t.Fatalf("10 轮 + 30 张通知（都在最新 %d 张之内）：只有最早的 5 轮应轻量化，得到 %d", light2TailRows, n)
+	}
+}
+
+func TestLightenSessions2KeepsKeptRowsByteIdentical(t *testing.T) {
+	rows := rowsOf(strings.Repeat("RNNN", 100), 3<<10/3)
+	orig := make([]model.FeedbackSession, len(rows))
+	copy(orig, rows)
+	keep, _ := light2Keep(orig, 0)
+	n := lightenSessions2(rows, 0)
+	lightened := 0
+	for i := range rows {
+		if keep[i] {
+			if !reflect.DeepEqual(rows[i], orig[i]) {
+				t.Fatalf("保留的行必须原样：下标 %d", i)
+			}
+			continue
+		}
+		lightened++
+		if !rows[i].BodyOmitted || strings.Contains(rows[i].Summary, "\n") {
+			t.Fatalf("下标 %d 应是轻量行：%+v", i, rows[i])
+		}
+		if rows[i].ID != orig[i].ID || rows[i].Kind != orig[i].Kind || !rows[i].CreatedAt.Equal(orig[i].CreatedAt) {
+			t.Fatalf("轻量行的非正文字段必须原样：下标 %d", i)
+		}
+	}
+	if n != lightened {
+		t.Fatalf("返回值应是轻量化的行数：%d vs %d", n, lightened)
+	}
+}
+
+func TestWorkflowSessionsLight2Mode(t *testing.T) {
+	srv := newWiredServer(t, nil)
+	tok := wiredLogin(t, srv)
+	auth := []string{"Authorization", "Bearer " + tok}
+
+	// 小工作流：light=2（自动）与整表逐字节一致，与 light=1 同样「小表不切」的体验
+	const small = "wf-light2-small"
+	seedLightWorkflow(t, srv, small, "RRNRRRNRRNRR")
+	smallBase := "/api/v1/workflows/" + small + "/sessions"
+	fullSmall := rawGet(srv, smallBase, auth...)
+	if r := rawGet(srv, smallBase+"?light=2", auth...); r.Code != http.StatusOK || r.Body.String() != fullSmall.Body.String() {
+		t.Fatalf("小表 light=2 应与整表逐字节一致：%d", r.Code)
+	}
+
+	// 大工作流：100 行，每行约 6 KB（超过小表阈值）
+	const big = "wf-light2-big"
+	ids := seedLightWorkflowSized(t, srv, big, strings.Repeat("RNNN", 25), 2000)
+	base := "/api/v1/workflows/" + big + "/sessions"
+	full := rawGet(srv, base, auth...)
+	if full.Code != http.StatusOK {
+		t.Fatalf("整表应 200：%d", full.Code)
+	}
+	fullRows := decodeSessions(t, full.Body.Bytes())
+	if len(fullRows) != len(ids) {
+		t.Fatalf("整表行数不符：%d vs %d", len(fullRows), len(ids))
+	}
+
+	light := rawGet(srv, base+"?light=2", auth...)
+	if light.Code != http.StatusOK {
+		t.Fatalf("light=2 应 200：%d %s", light.Code, light.Body.String())
+	}
+	if light.Body.Len() >= full.Body.Len() {
+		t.Fatalf("light=2 应明显更小：%d >= %d", light.Body.Len(), full.Body.Len())
+	}
+	lightRows := decodeSessions(t, light.Body.Bytes())
+	if len(lightRows) != len(fullRows) {
+		t.Fatalf("light=2 不能改变行集合：%d vs %d", len(lightRows), len(fullRows))
+	}
+
+	// 期望的保留集合：用整表里的正文还原行再套规则（规则本身由上面的单元测试独立验证）
+	rebuilt := make([]model.FeedbackSession, len(fullRows))
+	for i, r := range fullRows {
+		rebuilt[i].Summary, _ = r["summary"].(string)
+		rebuilt[i].ResponseText, _ = r["response_text"].(string)
+		if k, _ := r["kind"].(string); k != "" {
+			rebuilt[i].Kind = k
+		}
+	}
+	keep, ok := light2Keep(rebuilt, 0)
+	if !ok {
+		t.Fatal("测试数据应该超过小表阈值")
+	}
+	lightened := 0
+	for i := range lightRows {
+		if lightRows[i]["session_id"] != fullRows[i]["session_id"] {
+			t.Fatalf("行顺序必须不变：下标 %d", i)
+		}
+		omitted, _ := lightRows[i]["body_omitted"].(bool)
+		if omitted == keep[i] {
+			t.Fatalf("下标 %d 的轻量标记与规则不符（保留=%v，轻量=%v）", i, keep[i], omitted)
+		}
+		if keep[i] {
+			if !reflect.DeepEqual(lightRows[i]["summary"], fullRows[i]["summary"]) || !reflect.DeepEqual(lightRows[i]["response_text"], fullRows[i]["response_text"]) {
+				t.Fatalf("保留的行正文必须与整表一致（下标 %d）", i)
+			}
+		} else {
+			lightened++
+			if s := lightRows[i]["summary"].(string); strings.Contains(s, "长") || strings.Contains(s, "\n") || !strings.HasPrefix(s, "# 第 ") {
+				t.Fatalf("轻量行 summary 应只剩首行：%q", s)
+			}
+		}
+	}
+	if lightened == 0 {
+		t.Fatal("大表里应该有被轻量化的行")
+	}
+	// 与 light=1 的区别：最新的通知（落在最后一轮之后）原样，而较早间隙里的通知是轻量行
+	last := len(lightRows) - 1
+	if omitted, _ := lightRows[last]["body_omitted"].(bool); omitted {
+		t.Fatal("最新一行必须带正文")
+	}
+	if omitted, _ := lightRows[1]["body_omitted"].(bool); !omitted {
+		t.Fatal("最早的通知（下标 1）应是轻量行")
+	}
+
+	// 条件请求同样适用
+	if hit := rawGet(srv, base+"?light=2", append([]string{"If-None-Match", light.Header().Get("ETag")}, auth...)...); hit.Code != http.StatusNotModified {
+		t.Fatalf("light=2 命中 ETag 应 304：%d", hit.Code)
+	}
+	if light.Header().Get("ETag") == rawGet(srv, base+"?light=1", auth...).Header().Get("ETag") {
+		t.Fatal("light=2 与 light=1 的内容不同，ETag 必须不同")
+	}
+	// light=1 的行为不变：下面这张大表里 light=1 仍然把「切点之后」的行全部带正文（通知也一样）
+	one := decodeSessions(t, rawGet(srv, base+"?light=1", auth...).Body.Bytes())
+	cut := lightCutoff(rebuilt, 0)
+	for i := range one {
+		if omitted, _ := one[i]["body_omitted"].(bool); omitted != (i < cut) {
+			t.Fatalf("light=1 的切点语义不能变：下标 %d", i)
+		}
+	}
+	// 写法：light=3 / light=abc 都按整表
+	for _, v := range []string{"3", "abc", "0", ""} {
+		if r := rawGet(srv, base+"?light="+v, auth...); r.Body.String() != full.Body.String() {
+			t.Fatalf("light=%q 应与整表逐字节一致", v)
+		}
 	}
 }

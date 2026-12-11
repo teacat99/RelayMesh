@@ -10,6 +10,10 @@ import (
 )
 
 // DecisionView 是文档决策卡与确认项对齐后的展示字段。
+//
+// AllowNote 是对应确认项上实际存着的「允许备注」（服务端校验备注就看它）。围栏里没写 note 时本该默认允许（#342），
+// 但升级前建好、还在等答复的老决策卡库里存的是 false，直到下一次保存文档才会同步成 true；界面以这个值为准，
+// 免得出现「界面有备注框、提交却被服务端拒绝」。还没有对应确认项（或围栏无效）时不给，界面退回按围栏自己的 note 判断。
 type DecisionView struct {
 	Card       docs.DecisionCard    `json:"card"`
 	StartLine  int                  `json:"start_line"`
@@ -18,6 +22,7 @@ type DecisionView struct {
 	Status     string               `json:"status"`
 	StatusNote string               `json:"status_note,omitempty"`
 	ConfirmRef string               `json:"confirm_ref,omitempty"`
+	AllowNote  *bool                `json:"allow_note,omitempty"`
 	Answer     *model.ConfirmAnswer `json:"answer,omitempty"`
 	AnsweredAt *time.Time           `json:"answered_at,omitempty"`
 }
@@ -45,6 +50,8 @@ func EnrichDecisions(parsed []docs.ParsedDecision, byKey map[string]*model.Confi
 			continue
 		}
 		v.ConfirmRef = model.ConfirmRef(item.Seq)
+		allowNote := item.AllowNote
+		v.AllowNote = &allowNote
 		switch item.Status {
 		case model.ConfirmStatusPending:
 			v.Status = "pending"

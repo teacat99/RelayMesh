@@ -3,23 +3,36 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import type { InboxConfig, InboxConfigView, QueuedFeedback } from '../api/types'
 import {
+  COMPACT_AGE_MAX_CHARS,
+  COMPACT_AGE_MAX_DAYS,
+  EXPIRE_ROUND_GRACE_MS,
+  EXPIRE_WARN_MS,
+  RETENTION_PRESETS,
   agentActivity,
   ago,
   appendDescription,
   appendPlaceholder,
   appendedToast,
+  compactAge,
+  expireHint,
   hasLiveItems,
   hookInstallCommand,
   hookInstallCommands,
   hookStatus,
   inboxChipView,
+  inboxDotClass,
+  inboxIconClass,
+  inboxSegmentView,
   inboxStatus,
   layersSummary,
   reminderNote,
   remindsAgent,
+  requeuedToast,
+  retentionLabel,
   retractedToast,
   shQuote,
   stateOf,
+  validRetentionHours,
   viaLabel,
 } from './inbox'
 
@@ -290,6 +303,163 @@ describe('inboxChipView', () => {
   })
 })
 
+describe('compactAge：状态条里收件箱段的紧凑时间（#375，Q322 a）', () => {
+  const age = (seconds: number) => compactAge(at(seconds), NOW)
+
+  it('边界表：秒 → 分 → 时 → 天各自在整点进位，向下取整，不补零', () => {
+    const table: Array<[number, string]> = [
+      [0, '0s'],
+      [1, '1s'],
+      [3, '3s'],
+      [42, '42s'],
+      [59, '59s'],
+      [60, '1m'],
+      [119, '1m'],
+      [120, '2m'],
+      [5 * 60, '5m'],
+      [59 * 60, '59m'],
+      [59 * 60 + 59, '59m'],
+      [60 * 60, '1h'],
+      [3 * 3600, '3h'],
+      [23 * 3600, '23h'],
+      [24 * 3600 - 1, '23h'],
+      [24 * 3600, '1d'],
+      [2 * 86400, '2d'],
+      [98 * 86400 + 86399, '98d'],
+      [99 * 86400, '99d'],
+    ]
+    for (const [sec, want] of table) assert.equal(age(sec), want, `${sec} 秒前`)
+  })
+
+  it('99 天封顶：再久也写 99d，宽度不再变', () => {
+    assert.equal(COMPACT_AGE_MAX_DAYS, 99)
+    for (const days of [100, 101, 365, 3650]) assert.equal(age(days * 86400), '99d', `${days} 天前`)
+  })
+
+  it('未来的时间（时钟略有偏差）当作刚刚；空与无法解析的返回空串（由调用方决定写什么）', () => {
+    assert.equal(compactAge(new Date(NOW + 5000).toISOString(), NOW), '0s')
+    assert.equal(compactAge(new Date(NOW + 3 * 86400_000).toISOString(), NOW), '0s')
+    for (const bad of [null, undefined, '', 'not-a-time', '2026-13-45']) assert.equal(compactAge(bad, NOW), '', String(bad))
+  })
+
+  it('任何时间长度都是「一到两位数字 + 一个单位字母」，最多 3 个字符', () => {
+    assert.equal(COMPACT_AGE_MAX_CHARS, 3)
+    for (const sec of [0, 9, 10, 59, 60, 599, 600, 3599, 3600, 86399, 86400, 99 * 86400, 100 * 86400, 5000 * 86400]) {
+      const text = age(sec)
+      assert.match(text, /^\d{1,2}[smhd]$/, `${sec} 秒前：${text}`)
+      assert.ok(text.length <= COMPACT_AGE_MAX_CHARS)
+    }
+  })
+
+  it('随时间单调：时间越久，数值在同一单位内不减，进位后单位只会变大', () => {
+    const rank = { s: 0, m: 1, h: 2, d: 3 } as const
+    let prevRank = -1
+    let prevValue = -1
+    for (let sec = 0; sec <= 101 * 86400; sec += sec < 7200 ? 7 : 997) {
+      const text = age(sec)
+      const unit = text.slice(-1) as keyof typeof rank
+      const value = Number(text.slice(0, -1))
+      assert.ok(rank[unit] >= prevRank, `${sec} 秒前（${text}）单位不能退回`)
+      if (rank[unit] === prevRank) assert.ok(value >= prevValue, `${sec} 秒前（${text}）数值不能减小`)
+      prevRank = rank[unit]
+      prevValue = value
+    }
+  })
+})
+
+describe('inboxSegmentView：状态条里的收件箱段', () => {
+  const base = { hookSeenAt: at(20), activityAt: at(8), items: [] as QueuedFeedback[], nowMs: NOW }
+
+  it('配置还没取到：整段不出现', () => {
+    assert.equal(inboxSegmentView({ ...base, cfg: null }), null)
+    assert.equal(inboxSegmentView({ ...base, cfg: undefined }), null)
+  })
+
+  it('hook 来问过（一分钟 / 十分钟 / 更久）：时间用紧凑写法，级别与原来的 hook 条一致', () => {
+    const cases: Array<[number, string, string]> = [
+      [0, 'active', '0s'],
+      [20, 'active', '20s'],
+      [59, 'active', '59s'],
+      [60, 'recent', '1m'],
+      [599, 'recent', '9m'],
+      [600, 'idle', '10m'],
+      [3 * 3600, 'idle', '3h'],
+      [2 * 86400, 'idle', '2d'],
+    ]
+    for (const [sec, level, time] of cases) {
+      const v = inboxSegmentView({ ...base, cfg: view(), hookSeenAt: at(sec) })!
+      assert.deepEqual([v.level, v.time], [level, time], `${sec} 秒前`)
+      assert.equal(v.level, inboxChipView({ ...base, cfg: view(), hookSeenAt: at(sec) })!.level, '级别与 inboxChipView 同一套')
+    }
+  })
+
+  it('hook 层开着却从没来过：图标偏红、时间位写 --；来过但被静音、提醒整体关了：只留图标，不写时间（那不是「活着」的信号）', () => {
+    const none = inboxSegmentView({ ...base, cfg: view(), hookSeenAt: null })!
+    assert.deepEqual([none.level, none.time], ['none', '--'])
+    const muted = inboxSegmentView({ ...base, cfg: view({ hooks: false }), hookSeenAt: at(30) })!
+    assert.deepEqual([muted.level, muted.time], ['muted', ''])
+    const never = inboxSegmentView({ ...base, cfg: view({ hooks: false }), hookSeenAt: null })!
+    assert.deepEqual([never.level, never.time], ['off', ''])
+    for (const cfg of [view({ enabled: false }), view({}, true)]) {
+      const off = inboxSegmentView({ ...base, cfg })!
+      assert.deepEqual([off.level, off.time], ['off', ''])
+    }
+  })
+
+  it('hook 来问的时间比本机时钟还晚（两端时钟略有偏差）：写 0s，不出现负数或空白；无法解析的时间按「没来过」处理', () => {
+    const future = inboxSegmentView({ ...base, cfg: view(), hookSeenAt: new Date(NOW + 9000).toISOString() })!
+    assert.deepEqual([future.level, future.time], ['active', '0s'])
+    const garbage = inboxSegmentView({ ...base, cfg: view(), hookSeenAt: 'not-a-time' })!
+    assert.deepEqual([garbage.level, garbage.time], ['none', '--'])
+  })
+
+  it('排队中的条数给角标，待确认只在 delivered / 悬停提示里；已确认与已过期的都不计', () => {
+    const items = [
+      item({ id: 1 }),
+      item({ id: 2 }),
+      item({ id: 3, state: 'delivered' }),
+      item({ id: 4, state: 'acked', status: 'consumed' }),
+      item({ id: 5, state: 'expired', status: 'expired' }),
+    ]
+    const v = inboxSegmentView({ ...base, cfg: view(), items })!
+    assert.deepEqual([v.queued, v.delivered], [2, 1])
+    assert.match(v.title, /排队中 2 条，已读取待确认 1 条/)
+    assert.match(v.label, /待提取 2/)
+    assert.doesNotMatch(v.label, /待确认/)
+    const quiet = inboxSegmentView({ ...base, cfg: view() })!
+    assert.deepEqual([quiet.queued, quiet.delivered], [0, 0])
+    assert.doesNotMatch(quiet.label, /待提取/)
+  })
+
+  it('读屏用的 label 是不带换行的一句话；悬停提示沿用原来 hook 条的说明（hook 状态、提醒方式、Agent 活动）', () => {
+    const v = inboxSegmentView({ ...base, cfg: view() })!
+    assert.equal(v.label, '收件箱 hook 20 秒前')
+    assert.doesNotMatch(v.label, /\n/)
+    assert.match(v.title, /编辑器 hook 最近一次查询：20 秒前/)
+    assert.match(v.title, /Agent 最近一次与 RelayMesh 交互：8 秒前/)
+    assert.equal(inboxSegmentView({ ...base, cfg: view(), hookSeenAt: null })!.label, '收件箱 hook 未装')
+    assert.equal(inboxSegmentView({ ...base, cfg: view({ enabled: false }) })!.label, '收件箱 提醒已关')
+  })
+})
+
+describe('收件箱图标与小圆点的颜色（承接原来那颗圆点的语义）', () => {
+  it('图标：一分钟内绿 / 十分钟内琥珀 / 更久灰 / 没装偏红 / 已静音与已关淡灰', () => {
+    assert.equal(inboxIconClass('active'), 'text-emerald-500')
+    assert.equal(inboxIconClass('recent'), 'text-amber-500')
+    assert.equal(inboxIconClass('idle'), 'text-muted-foreground')
+    assert.equal(inboxIconClass('none'), 'text-destructive/80')
+    assert.equal(inboxIconClass('muted'), 'text-muted-foreground/50')
+    assert.equal(inboxIconClass('off'), 'text-muted-foreground/50')
+  })
+
+  it('浮层里几行前面的小圆点：与原来 hook 条的同名函数一致（active 脉动、recent 琥珀、none 偏红，其余灰）', () => {
+    assert.equal(inboxDotClass('active'), 'bg-emerald-500 animate-pulse')
+    assert.equal(inboxDotClass('recent'), 'bg-amber-500')
+    assert.equal(inboxDotClass('none'), 'bg-destructive/70')
+    for (const level of ['idle', 'muted', 'off', 'hidden', 'unknown']) assert.equal(inboxDotClass(level), 'bg-muted-foreground/50', level)
+  })
+})
+
 describe('hookStatus', () => {
   it('没有配置时不显示', () => {
     assert.equal(hookStatus(at(5), null, NOW).level, 'hidden')
@@ -346,7 +516,160 @@ describe('安装命令', () => {
 
   it('只提供 Go 二进制的安装命令，没有 Python 备用', () => {
     const cmds = hookInstallCommands('https://hub.example', 'wf')
-    assert.deepEqual(Object.keys(cmds).sort(), ['github', 'primary', 'windows'])
+    assert.deepEqual(Object.keys(cmds).sort(), ['github', 'grok', 'primary', 'windows'])
     for (const v of Object.values(cmds)) assert.doesNotMatch(String(v), /python|\.py\b/i)
+  })
+
+  it('Grok 主机的命令：同一个安装脚本，转交 --grok（用户级，与工作流无关），不带令牌', () => {
+    const cmds = hookInstallCommands('http://hub.local:18775/', `x'; touch /tmp/pwned; '`)
+    assert.equal(
+      cmds.grok,
+      "curl -fsSL 'http://hub.local:18775/hooks/cursor/install.sh' | RELAYMESH_HOOK_INSTALL_BASE='http://hub.local:18775' sh -s -- --grok",
+    )
+    assert.doesNotMatch(String(cmds.grok), /--workflow|token|bearer|rm-|pwned/i)
+    // 项目级那条保持原样：Grok 命令是追加的，不改它。
+    assert.ok(cmds.primary.endsWith(" sh -s -- --workflow 'x'\\''; touch /tmp/pwned; '\\'''"), cmds.primary)
+  })
+})
+
+// ---- Q257 c：未被读到的追加保留多久（设置项）、快过期提示、过期后重新排队 ----
+
+describe('expireHint：快过期的黄色提示', () => {
+  const H = 3600 * 1000
+  const M = 60 * 1000
+  const exp = (leftMs: number) => ({ expires_at: new Date(NOW + leftMs).toISOString() })
+
+  it('没有到期时间（永不过期 / 已读 / 已确认 / 旧服务端）、时间解析不了、还早于 24 小时：都不提示', () => {
+    assert.equal(expireHint({}, NOW), '')
+    assert.equal(expireHint({ expires_at: null }, NOW), '')
+    assert.equal(expireHint({ expires_at: '不是时间' }, NOW), '')
+    assert.equal(expireHint(exp(24 * H + 1000), NOW), '')
+    assert.equal(expireHint(exp(7 * 24 * H), NOW), '')
+  })
+  it('24 小时整就开始提示；小时数向上取整（刚创建的 6 小时保留期显示「6 小时」，不是「5 小时」）', () => {
+    assert.equal(EXPIRE_WARN_MS, 24 * H)
+    assert.equal(expireHint(exp(24 * H), NOW), '还没被智能体读到，将在 24 小时后过期')
+    assert.equal(expireHint(exp(23 * H + 30 * M), NOW), '还没被智能体读到，将在 24 小时后过期')
+    assert.equal(expireHint(exp(6 * H - 1000), NOW), '还没被智能体读到，将在 6 小时后过期')
+    assert.equal(expireHint(exp(90 * M), NOW), '还没被智能体读到，将在 2 小时后过期')
+    assert.equal(expireHint(exp(62 * M), NOW), '还没被智能体读到，将在 2 小时后过期')
+    assert.equal(expireHint(exp(60 * M), NOW), '还没被智能体读到，将在 1 小时后过期')
+  })
+  it('多出不到 1 分钟的零头不算：慢速时钟 / 两端时钟的小偏差，不能让刚发出的追加在 6 小时保留期下显示成「7 小时」', () => {
+    assert.equal(EXPIRE_ROUND_GRACE_MS, 60 * 1000)
+    // 卡片的慢速时钟比追加的创建时间还早 30 秒：剩余时间会比保留期多 30 秒
+    assert.equal(expireHint(exp(6 * H + 30 * 1000), NOW), '还没被智能体读到，将在 6 小时后过期')
+    assert.equal(expireHint(exp(6 * H + 60 * 1000), NOW), '还没被智能体读到，将在 6 小时后过期', '零头正好 1 分钟仍不算')
+    assert.equal(expireHint(exp(6 * H + 61 * 1000), NOW), '还没被智能体读到，将在 7 小时后过期', '超过 1 分钟照常向上取整')
+    // 时钟偏快的一侧
+    assert.equal(expireHint(exp(6 * H - 30 * 1000), NOW), '还没被智能体读到，将在 6 小时后过期')
+    // 1 小时多一点：说 1 小时，不说 2 小时
+    assert.equal(expireHint(exp(60 * M + 40 * 1000), NOW), '还没被智能体读到，将在 1 小时后过期')
+    assert.equal(expireHint(exp(61 * M), NOW), '还没被智能体读到，将在 1 小时后过期')
+  })
+  it('不到 1 小时改说分钟（向上取整）；已经过点而清理还没来得及标记时说「马上就会过期」', () => {
+    assert.equal(expireHint(exp(59 * M), NOW), '还没被智能体读到，将在 59 分钟后过期')
+    assert.equal(expireHint(exp(30 * M), NOW), '还没被智能体读到，将在 30 分钟后过期')
+    assert.equal(expireHint(exp(1000), NOW), '还没被智能体读到，将在 1 分钟后过期')
+    assert.equal(expireHint(exp(0), NOW), '还没被智能体读到，马上就会过期')
+    assert.equal(expireHint(exp(-5 * M), NOW), '还没被智能体读到，马上就会过期')
+  })
+  it('59 分 30 秒向上取整成 60 分钟时，不能说成「60 分钟」而要说「1 小时」', () => {
+    assert.equal(expireHint(exp(59 * M + 30 * 1000), NOW), '还没被智能体读到，将在 1 小时后过期')
+  })
+})
+
+describe('inboxStatus：到期提示与重新排队', () => {
+  const H = 3600 * 1000
+  const soon = new Date(NOW + 3 * H).toISOString()
+
+  it('排队中、距过期不到 24 小时：带黄色提示；还早或永不过期：没有', () => {
+    assert.equal(inboxStatus(item({ expires_at: soon }), NOW).expireHint, '还没被智能体读到，将在 3 小时后过期')
+    assert.equal(inboxStatus(item({ expires_at: new Date(NOW + 3 * 24 * H).toISOString() }), NOW).expireHint, '')
+    assert.equal(inboxStatus(item(), NOW).expireHint, '')
+    assert.equal(inboxStatus(item({ expires_at: null }), NOW).expireHint, '')
+  })
+  it('已读取（智能体已经读到）与已确认：即使带着到期时间也不提示「还没被读到」', () => {
+    assert.equal(inboxStatus(item({ state: 'delivered', delivered_at: at(60), expires_at: soon }), NOW).expireHint, '')
+    assert.equal(inboxStatus(item({ state: 'acked', status: 'consumed', expires_at: soon }), NOW).expireHint, '')
+  })
+  it('排队中的追加没有「重新排队」', () => {
+    const s = inboxStatus(item({ expires_at: soon }), NOW)
+    assert.equal(s.canRequeue, false)
+    assert.equal(s.requeueLabel, '')
+  })
+
+  const expired = (over: Partial<QueuedFeedback> = {}) =>
+    inboxStatus(item({ state: 'expired', status: 'expired', created_at: at(9 * 86400), ...over }), NOW)
+
+  it('已过期、智能体始终没读到的用户追加：可以重新排队，并说明会发生什么', () => {
+    const s = expired()
+    assert.equal(s.canRequeue, true)
+    assert.equal(s.requeueLabel, '重新排队')
+    assert.match(s.requeueTitle, /新的追加/)
+    assert.match(s.requeueTitle, /保留期重新计算/)
+    assert.match(s.detail, /重新排队/)
+    assert.equal(s.expireHint, '')
+    assert.equal(s.canRetract, false)
+    // 旧行 kind 为空、新行 kind=append 都算用户自己的追加
+    assert.equal(expired({ kind: 'append' }).canRequeue, true)
+    assert.equal(expired({ kind: undefined }).canRequeue, true)
+  })
+  it('不能重新排队的过期条目：智能体读到过的、已经重新排过的、不是用户追加的（答复 / 群聊提醒 / 分支消息）', () => {
+    const read = expired({ delivered_at: at(2 * 86400) })
+    assert.equal(read.canRequeue, false)
+    assert.match(read.detail, /读到过这条，但在保留期内一直没有确认/)
+    assert.doesNotMatch(read.detail, /一直没有读到/, '读到过的不能说成没读到')
+    for (const kind of ['answer', 'chat_mention', 'branch'] as const) {
+      assert.equal(expired({ kind }).canRequeue, false, kind)
+    }
+    const done = expired({ requeued_at: at(60) })
+    assert.equal(done.canRequeue, false)
+    assert.equal(done.requeueLabel, '重新排队', '按钮文案常量不随可用性变，是否显示看 canRequeue')
+    assert.match(done.detail, /已重新排队（1 分钟前）/)
+    assert.doesNotMatch(done.detail, /点「重新排队」/)
+  })
+  it('旧服务端没有 state / expires_at / requeued_at 字段时仍按 status 推导，不出错', () => {
+    const s = inboxStatus(item({ status: 'expired' }), NOW)
+    assert.equal(s.stage, 'expired')
+    assert.equal(s.canRequeue, true)
+    assert.equal(s.expireHint, '')
+  })
+})
+
+describe('保留期设置的文案与校验', () => {
+  it('retentionLabel：0 = 永不过期，整天数说「N 天」，其余说「N 小时」', () => {
+    assert.equal(retentionLabel(0), '永不过期')
+    assert.equal(retentionLabel(1), '1 小时')
+    assert.equal(retentionLabel(6), '6 小时')
+    assert.equal(retentionLabel(24), '1 天')
+    assert.equal(retentionLabel(36), '36 小时')
+    assert.equal(retentionLabel(168), '7 天')
+    assert.equal(retentionLabel(2160), '90 天')
+  })
+  it('validRetentionHours：0 或 1 ~ 2160 的整数；小数、负数、越界、字符串、空值都不行；上限可换', () => {
+    for (const ok of [0, 1, 24, 168, 2160]) assert.equal(validRetentionHours(ok), true, String(ok))
+    for (const bad of [-1, 2161, 1.5, Number.NaN, Infinity, '6', '', null, undefined, true, {}]) {
+      assert.equal(validRetentionHours(bad), false, String(bad))
+    }
+    assert.equal(validRetentionHours(100, 72), false)
+    assert.equal(validRetentionHours(72, 72), true)
+  })
+  it('预设档位：都合法、不重复、从短到长（永不过期放最后），默认 7 天有标注', () => {
+    const hours = RETENTION_PRESETS.map(p => p.hours)
+    assert.equal(new Set(hours).size, hours.length)
+    assert.ok(hours.every(h => validRetentionHours(h)))
+    assert.equal(hours[hours.length - 1], 0)
+    const finite = hours.slice(0, -1)
+    assert.deepEqual([...finite].sort((a, b) => a - b), finite)
+    const def = RETENTION_PRESETS.find(p => p.hours === 168)
+    assert.ok(def && /默认/.test(def.label))
+    assert.equal(RETENTION_PRESETS.filter(p => /默认/.test(p.label)).length, 1)
+    assert.ok(RETENTION_PRESETS.every(p => p.label.length > 0))
+  })
+  it('requeuedToast：说清生成了新的追加、保留期重新计、原记录不变', () => {
+    assert.match(requeuedToast(), /新的追加/)
+    assert.match(requeuedToast(), /重新计算/)
+    assert.match(requeuedToast(), /保持不变/)
   })
 })

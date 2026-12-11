@@ -291,7 +291,11 @@ describe('接线的源码防线（侧栏卡用会话级状态，聚合由 store 
     // （有的会话有会话时长、有的没有，样式看着不一致）；本轮用时 / 会话时长只在点开的身份卡里。其他来源的会话维持
     // 「有就显示、没有就不占位」，判断集中在 chipSpanText，只看会话自己，不看整个 Hub 一份的收件箱设置
     assert.match(chip, /const chipSpan = computed\(\(\) => chipSpanText\(session\.value, now\.value\)\)/)
-    assert.doesNotMatch(chip, /inboxConfig|hooksEnabled/, '芯片的时长判断不该依赖整个 Hub 一份的收件箱设置')
+    // 并入收件箱（#375）之后芯片里会读 sessionStore.inboxConfig，但只给「收件箱段」当 inboxSegmentView 的入参（全文唯一一处）；
+    // Agent 段的时长判断（chipSpan / chipSpanText）仍然只看会话自己，不看整个 Hub 一份的收件箱设置
+    assert.doesNotMatch(chip, /hooksEnabled/, '芯片的时长判断不该依赖整个 Hub 一份的收件箱设置')
+    assert.equal((chip.match(/inboxConfig/g) ?? []).length, 1, '芯片里 inboxConfig 只允许作为收件箱段的入参出现一次')
+    assert.match(chip, /inboxSegmentView\(\{\s*cfg: sessionStore\.inboxConfig,/, '唯一的 inboxConfig 是收件箱段的入参')
     assert.match(chip, /data-testid="agent-status-span"/)
     assert.match(chip, /data-testid="agent-card-turn"/)
     assert.match(chip, /data-testid="agent-card-session-span"/)

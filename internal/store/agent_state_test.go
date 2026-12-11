@@ -400,6 +400,109 @@ func TestListAgentSessionsFlagsStalledAndMCPActivityClearsIt(t *testing.T) {
 	}
 }
 
+// 残留会话（没收到 stop / session_end：子代理的 task-… 会话从不发，Cursor 窗口异常关闭也会留下）不能靠同一个工作流里
+// 别的会话的 MCP 调用续命：否则它们会一直停在「工作中」，挡住预设运行的「已经有智能体在运行」检查
+// （#384：残留 37 天的两个会话，让 SDK 试用被 409 拦了五次）。MCP 调用只算在工作流里最近有动静的那个会话头上，
+// 其余会话按自己的事件时间判断：先「卡住」，静默满 2 小时后「离线」。
+func TestListAgentSessionsMCPActivityOnlyKeepsTheNewestSessionOfAWorkflowAlive(t *testing.T) {
+	st := newMemStore(t)
+	ctx := context.Background()
+	minutes := func(n int) int { return n * 60 * 1000 }
+
+	old := agentIn(agentEv(0, agentstate.EvPrompt)) // 残留：只有一个 prompt，之后再没有任何事件
+	old.ConversationID = "task-toolu_old"
+	mustIngest(t, st, old)
+	cur := agentIn(agentEv(minutes(39), agentstate.EvPrompt)) // 当前会话：39 分钟后才开始，一直有动静
+	cur.ConversationID = "conv-cur"
+	mustIngest(t, st, cur)
+	solo := agentIn(agentEv(0, agentstate.EvPrompt)) // 另一个工作流里只有一个会话：它就是自己工作流里最近有动静的，不受影响
+	solo.WorkflowID, solo.ConversationID = "wf-b", "conv-solo"
+	mustIngest(t, st, solo)
+
+	mcp := func(at time.Time) {
+		t.Helper()
+		// 身份层与工作流层的 MCP 调用都刚刚发生过（真实的 MCP 调用两处都会记）。
+		for _, wf := range []string{"wf-a", "wf-b"} {
+			st.RecordAgentActivity(wf, at)
+			if err := st.TouchAgentIdentity(ctx, AgentTouchInput{WorkflowID: wf, CredentialID: 7, HostName: "devhost", ProjectDirectory: "/home/user/RelayMesh"}, at); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	list := func(at time.Time) map[string]AgentSessionView {
+		t.Helper()
+		views, err := st.ListAgentSessions(ctx, AgentSessionFilter{}, at)
+		if err != nil || len(views) != 3 {
+			t.Fatalf("list = %d rows err=%v", len(views), err)
+		}
+		by := map[string]AgentSessionView{}
+		for _, v := range views {
+			by[v.ConversationID] = v
+		}
+		return by
+	}
+
+	now := agentBase.Add(40 * time.Minute)
+	mcp(now.Add(-time.Minute))
+	by := list(now)
+	if v := by["conv-cur"]; v.State != "working" || v.Stalled || v.StalledSoft {
+		t.Fatalf("最近有动静的会话应是工作中: %+v", v)
+	}
+	if v := by["conv-solo"]; v.State != "working" || v.Stalled {
+		t.Fatalf("别的工作流里唯一的会话应仍靠 MCP 调用续着: %+v", v)
+	}
+	if v := by["task-toolu_old"]; v.State != "working" || !v.Stalled || v.Reason != agentstate.ReasonQuiet || v.QuietSeconds != 40*60 {
+		t.Fatalf("残留会话不该被别的会话的 MCP 调用续命，应按自己的事件时间判卡住: %+v", v)
+	}
+	// 身份层的时间戳仍如实显示（只是不再拿它给残留会话续命）。
+	if v := by["task-toolu_old"]; v.LastMCPAt == nil || !v.LastMCPAt.Equal(now.Add(-time.Minute)) {
+		t.Fatalf("展示的最近 MCP 时间应保持不变: %+v", v.LastMCPAt)
+	}
+
+	// 静默满 2 小时：残留会话离线；当前会话仍是工作流里最近有动静的，还靠 MCP 调用续着。
+	later := agentBase.Add(3 * time.Hour)
+	mcp(later.Add(-time.Minute))
+	by = list(later)
+	if v := by["task-toolu_old"]; v.State != "offline" || v.BaseState != "working" {
+		t.Fatalf("残留会话静默满 2 小时应离线: %+v", v)
+	}
+	if v := by["conv-cur"]; v.State != "working" || v.Stalled {
+		t.Fatalf("最近有动静的会话仍应是工作中: %+v", v)
+	}
+}
+
+// 已结束的会话不再调用 RelayMesh，MCP 调用的归属要给「没结束的会话里最近有动静的那个」，而不是被刚结束的会话拿走。
+func TestListAgentSessionsMCPActivityCreditSkipsEndedSessions(t *testing.T) {
+	st := newMemStore(t)
+	ctx := context.Background()
+	alive := agentIn(agentEv(0, agentstate.EvPrompt)) // 没结束，但 40 分钟没有自己的事件
+	alive.ConversationID = "conv-alive"
+	mustIngest(t, st, alive)
+	gone := agentIn(agentEv(39*60*1000, agentstate.EvPrompt)) // 更新的会话，随后正常结束
+	gone.ConversationID = "conv-gone"
+	mustIngest(t, st, gone)
+	end := agentIn(agentEv(39*60*1000+1000, agentstate.EvSessionEnd))
+	end.ConversationID = "conv-gone"
+	mustIngest(t, st, end)
+
+	now := agentBase.Add(40 * time.Minute)
+	st.RecordAgentActivity("wf-a", now.Add(-time.Minute))
+	views, err := st.ListAgentSessions(ctx, AgentSessionFilter{}, now)
+	if err != nil || len(views) != 2 {
+		t.Fatalf("list = %d rows err=%v", len(views), err)
+	}
+	by := map[string]AgentSessionView{}
+	for _, v := range views {
+		by[v.ConversationID] = v
+	}
+	if v := by["conv-gone"]; v.State != "ended" {
+		t.Fatalf("应已结束: %+v", v)
+	}
+	if v := by["conv-alive"]; v.State != "working" || v.Stalled || v.QuietSeconds != 60 {
+		t.Fatalf("MCP 调用应算在没结束的会话头上，而不是刚结束的那个: %+v", v)
+	}
+}
+
 func TestListAgentSessionsFiltersAndOrders(t *testing.T) {
 	st := newMemStore(t)
 	ctx := context.Background()

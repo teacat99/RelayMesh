@@ -2,7 +2,7 @@
 // 这里的「任务」是独立于会话的工作清单（WorkItem），与托管自驾的 tasksApi 无关。
 
 import { api } from './client'
-import { normalizeBoardWhy, type BoardWhy } from '../lib/workItems'
+import { buildWorkItemListParams, normalizeBoardWhy, type BoardWhy, type WorkItemListQuery } from '../lib/workItems'
 import type {
   WorkCounts,
   WorkImproveDelivery,
@@ -18,25 +18,8 @@ import type {
 } from '../lib/workItems'
 import { normalizeWorkSearchResult, type WorkSearchRequest, type WorkSearchResult } from '../lib/workSearch'
 
-export interface WorkItemListQuery {
-  workflow_id?: string
-  state?: WorkState[]
-  kind?: WorkKind[]
-  /** 按阶段过滤；'none' 表示没标注阶段的任务。 */
-  stage?: (WorkStage | 'none')[]
-  /** 只要这个会话涉及的任务，并给每条任务附上「这个会话对它做了什么」（session_ctx）。 */
-  session_id?: string
-  /** 同时带回这个工作流里全部「会话 ↔ 任务」关联（links），会话页按轮次展开任务时用；需要同时指定 workflow_id。 */
-  with_links?: boolean
-  q?: string
-  parent_id?: number
-  top_level?: boolean
-  /** 已关闭的任务只保留最近 N 天内关闭的。 */
-  closed_days?: number
-  /** 共享任务板：只要指派给这个工作流的；'none' = 没有指派的。 */
-  assignee?: string
-  limit?: number
-}
+// 查询条件的类型与「条件 → 请求参数」的纯函数在 lib/workItems.ts（便于单测）；这里转出类型，外部引用不变。
+export type { WorkItemListQuery }
 
 export interface WorkItemList {
   items: WorkItem[]
@@ -77,6 +60,12 @@ export interface WorkItemCreate {
   percent?: number
   /** 直接指派给同一张任务板上的另一个工作流；不传 = 不指派。 */
   assignee_workflow_id?: string
+  /** 计划字段（#330 R2）：截止与「不早于」（RFC3339）、前置（`#12` 任务 / `Q23` 确认卡，最多 10 个）；不传 = 不设。 */
+  due_at?: string
+  not_before?: string
+  blocked_by?: string[]
+  /** 暂缓任务的恢复条件（#424，一句话，≤ 300 字）；新建时直接置搁置要带它（或前置 / 不早于）。 */
+  resume_when?: string
 }
 
 /** 缺省的字段保持不变；parent_id 传 0 表示解除父任务，module_id 传 0 表示取消归类，percent 传 -1 表示清除显式值，stage 传空串表示清除标注。 */
@@ -99,6 +88,12 @@ export interface WorkItemPatch {
   assignee_workflow_id?: string
   /** 协作动作；网页上人通常不用（直接改状态即可），不能和 assignee_workflow_id 同时给。 */
   claim?: 'accept' | 'decline' | 'deliver' | 'accept_delivery' | 'reject_delivery'
+  /** 计划字段（#330 R2）：不传 = 不动，空串 / 空数组 = 清除；只改它们不算进展（不动「最近进展」时间、不占时间线）。 */
+  due_at?: string
+  not_before?: string
+  blocked_by?: string[]
+  /** 暂缓任务的恢复条件：不传 = 不动，空串 = 清除；置 shelved 必须写明怎么回来（它 / 前置 / 不早于至少一项）。 */
+  resume_when?: string
 }
 
 export interface WorkModuleCreate {
@@ -136,6 +131,35 @@ export interface WorkflowUpdate {
   created_at: string
 }
 
+/** GET /work-items 的响应整理成 WorkItemList：缺的字段补默认值，调用方不必区分「没带」与「没有」。 */
+function normalizeWorkItemList(raw: unknown): WorkItemList {
+  const data = (raw || {}) as Record<string, any>
+  return {
+    items: data.items || [],
+    counts: data.counts || {},
+    workflows: data.workflows || [],
+    modules: data.modules || [],
+    unassigned: data.unassigned || null,
+    board_key: data.board_key || '',
+    board_why: normalizeBoardWhy(data.board_why),
+    truncated: data.truncated === true,
+    links: data.links || [],
+    // 没有待接取的指派时服务端不带这个字段：统一成空数组
+    offered: Array.isArray(data.offered) ? data.offered : [],
+  }
+}
+
+/** 响应头里的 ETag（没有 = 空串）。axios 1.x 的 headers 是 AxiosHeaders，键统一小写；两种取法都试，免得换版本时悄悄丢掉。 */
+function etagOf(headers: unknown): string {
+  const h = headers as { get?: (name: string) => unknown; etag?: unknown } | null | undefined
+  const v = h?.get?.('etag') ?? h?.etag
+  return typeof v === 'string' ? v : ''
+}
+
+function statusOf(err: unknown): number | undefined {
+  return (err as { response?: { status?: number } } | null | undefined)?.response?.status
+}
+
 export const workItemsApi = {
   /** 一个工作流里智能体写下的任务进展，按提交时间升序（最新的 limit 条）。 */
   async workflowUpdates(workflowId: string, opts: { since?: string; limit?: number } = {}): Promise<WorkflowUpdate[]> {
@@ -147,33 +171,29 @@ export const workItemsApi = {
   },
 
   async list(q: WorkItemListQuery = {}): Promise<WorkItemList> {
-    const params: Record<string, string | number | boolean> = {}
-    if (q.workflow_id) params.workflow_id = q.workflow_id
-    if (q.state?.length) params.state = q.state.join(',')
-    if (q.kind?.length) params.kind = q.kind.join(',')
-    if (q.stage?.length) params.stage = q.stage.join(',')
-    if (q.session_id) params.session_id = q.session_id
-    if (q.with_links) params.with_links = 1
-    if (q.q) params.q = q.q
-    if (q.parent_id) params.parent_id = q.parent_id
-    if (q.top_level) params.top_level = 1
-    if (q.closed_days) params.closed_days = q.closed_days
-    if (q.assignee) params.assignee = q.assignee
-    if (q.limit) params.limit = q.limit
+    const params = buildWorkItemListParams(q)
     const res = await api.get('/work-items', { params })
-    const data = res.data || {}
-    return {
-      items: data.items || [],
-      counts: data.counts || {},
-      workflows: data.workflows || [],
-      modules: data.modules || [],
-      unassigned: data.unassigned || null,
-      board_key: data.board_key || '',
-      board_why: normalizeBoardWhy(data.board_why),
-      truncated: data.truncated === true,
-      links: data.links || [],
-      // 没有待接取的指派时服务端不带这个字段：统一成空数组，调用方不必区分「没带」与「没有」
-      offered: Array.isArray(data.offered) ? data.offered : [],
+    return normalizeWorkItemList(res.data)
+  },
+
+  /**
+   * 会话页的任务清单：这个工作流所在任务板上的全部任务 + 「会话 ↔ 任务」关联，瘦身形态（slim：不带说明、进度 / 结论截短，#365 S1）。
+   * 整个仓库里只有这一处请求 slim——任务页的整表 / 计数 / 详情 / 子任务都要看全文。
+   * 同时请求精简视图 view=feed（#365 S2b）：响应只含这张板自己的内容，不带任务页 / 侧栏用的汇总（含跨板的全局口径），
+   * ETag 才只由这张板决定。会话页只读 items 与 links，两种视图对它没有区别。
+   *
+   * ifNoneMatch 非空时是手动的条件请求（#365 S2a）：同一张任务板上所有工作流的清单是同一份内容、同一个 ETag，
+   * 所以拿上一份（哪怕是另一个工作流取的）的 ETag 来问，没变就回 304、无正文，调用方复用手里那份。
+   * 页面显式带了 If-None-Match，浏览器就不再替我们做条件请求、而是把 304 原样交给页面。
+   */
+  async listFeed(workflowId: string, ifNoneMatch = ''): Promise<{ notModified: true } | { notModified: false; list: WorkItemList; etag: string }> {
+    const params = buildWorkItemListParams({ workflow_id: workflowId, with_links: true, slim: true, view: 'feed' })
+    try {
+      const res = await api.get('/work-items', { params, headers: ifNoneMatch ? { 'If-None-Match': ifNoneMatch } : undefined })
+      return { notModified: false, list: normalizeWorkItemList(res.data), etag: etagOf(res.headers) }
+    } catch (err) {
+      if (ifNoneMatch && statusOf(err) === 304) return { notModified: true }
+      throw err
     }
   },
 

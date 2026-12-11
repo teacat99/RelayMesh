@@ -85,6 +85,21 @@ func (systemdMgr) upgradeRestartCmds(_ sysOps, scope serviceScope) []svcCmd {
 	return []svcCmd{{argv: systemctlArgs(scope, "restart", systemdUnitName), tag: "agent-restart"}}
 }
 
+// rollbackRestartCmds：新版本若反复崩溃，可能已经触发 systemd 的启动频率限制，先清掉失败状态，否则重启会被拒绝。
+func (systemdMgr) rollbackRestartCmds(_ sysOps, scope serviceScope) []svcCmd {
+	return []svcCmd{
+		{argv: systemctlArgs(scope, "reset-failed", systemdUnitName), tag: "agent-reset-failed", ignoreErr: true},
+		{argv: systemctlArgs(scope, "restart", systemdUnitName), tag: "agent-restart"},
+	}
+}
+
+func (systemdMgr) logHint(scope serviceScope) string {
+	if scope.user {
+		return "journalctl --user -u " + systemdUnitName + " -n 50"
+	}
+	return "journalctl -u " + systemdUnitName + " -n 50"
+}
+
 // afterUpgradeCheck 给新进程一点时间起来，再看一眼状态：能立刻发现「换上去就崩」的情况，而不是报喜不报忧。
 func (systemdMgr) afterUpgradeCheck(s sysOps, scope serviceScope) (state, note string) {
 	s.settleWait()
@@ -92,11 +107,7 @@ func (systemdMgr) afterUpgradeCheck(s sysOps, scope serviceScope) (state, note s
 	out, _ := s.run(argv[0], argv[1:]...)
 	state = describeSystemdState(out)
 	if strings.TrimSpace(out) != "active" {
-		journal := "journalctl -u " + systemdUnitName + " -n 50"
-		if scope.user {
-			journal = "journalctl --user -u " + systemdUnitName + " -n 50"
-		}
-		note = "重启后服务的状态是 " + state + "，不是运行中：请查看日志：" + cmdLine(journal)
+		note = "重启后服务的状态是 " + state + "，不是运行中：请查看日志：" + cmdLine(systemdMgr{}.logHint(scope))
 	}
 	return state, note
 }

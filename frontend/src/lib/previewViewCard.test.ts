@@ -147,6 +147,45 @@ describe('预览视图阶段 B：统一消息卡骨架', () => {
     assert.ok(!/max-h-|line-clamp|overflow-/.test(body[1]))
   })
 
+  it('标题的二次展示（#328）：窄屏正文顶部多一行完整标题，桌面不重复，读屏不重复读', () => {
+    const p = src.match(/<p\b([^>]*data-testid="card-body-title"[^>]*)>/)
+    assert.ok(p, '正文里有 card-body-title')
+    const attrs = p[1]
+    assert.match(attrs, /\bsm:hidden\b/, '≥ sm（桌面）隐藏：头部放得下，只在手机出现')
+    assert.match(attrs, /\bbreak-words\b/, '长标题换行')
+    assert.ok(!/truncate|line-clamp|whitespace-nowrap|overflow-/.test(attrs), '不截断——这一行就是为了让被头部截断的标题读得全')
+    assert.match(attrs, /aria-hidden="true"/, '只是视觉上的重复，读屏读头部那一个')
+    assert.match(attrs, /v-if="title && !hideBodyTitle"/, '没有标题、或调用方关掉时不渲染（不是只隐藏）')
+    assert.match(attrs, /font-semibold/, '比正文醒目，才像「标题」')
+    // 位置：在 card-body 里面、默认槽（正文）之前
+    const bodyAt = src.indexOf('data-testid="card-body"')
+    const titleAt = src.indexOf('data-testid="card-body-title"')
+    const slotAt = src.indexOf('<slot />')
+    assert.ok(bodyAt >= 0 && bodyAt < titleAt && titleAt < slotAt, '顺序：card-body → 二次标题 → 正文槽')
+    // 内容就是 title 本身（不是另一份文案）
+    assert.match(src, /data-testid="card-body-title"\s*>\{\{ title \}\}<\/p>/)
+    // 头部原来的标题位不变：仍是单行截断、完整内容在悬停提示里、testid 沿用
+    const head = src.match(/<span v-if="title"([^>]*)>\{\{ title \}\}<\/span>/)
+    assert.ok(head, '头部仍有标题')
+    assert.match(head[1], /\btruncate\b/)
+    assert.ok(head[1].includes(`:data-testid="titleTestid ?? 'card-title'"`))
+    // 开关是反向的（hideBodyTitle，不传 = 展示）：Vue 里没传的布尔属性是 false，所以「默认展示」只能这样写
+    assert.match(src, /hideBodyTitle\?: boolean/)
+  })
+
+  it('标题只是固定文案的卡不重复它（回复卡、汇报没有标题时的兜底）；其余带标题的卡都走默认（展示）', () => {
+    assert.match(read('components/feedback/preview-view/PreviewReplyCard.vue'), /:title="`对第 \$\{turn\} 轮的确认`"\s+hide-body-title\b/, '回复卡的标题是固定文案')
+    assert.match(read('components/feedback/preview-view/PreviewReportCard.vue'), /:title="session\.title \|\| '方案汇报'"\s+:hide-body-title="!session\.title"/, '汇报没有标题时只有兜底「方案汇报」，不重复；有标题就展示')
+    for (const rel of [
+      'components/feedback/preview-view/PreviewConfirmCard.vue',
+      'components/feedback/preview-view/PreviewNoticeCard.vue',
+      'components/feedback/preview-view/PreviewBranchCard.vue',
+      'components/group/GroupMessageCard.vue',
+    ]) {
+      assert.ok(!/hide-body-title|hideBodyTitle/.test(read(rel)), `${rel} 不关掉二次标题（提问 / 计划 / 通知 / 分支 / 群消息都是手机上最需要看到标题的卡）`)
+    }
+  })
+
   it('类型标签用共享的 CARD_CHIP_CLASS（高 18px，带 leading-4，否则会把头部撑高；事件行共用同一份）', () => {
     const chip = src.match(/<span\b([^>]*data-testid="card-type"[^>]*)>/)
     assert.ok(chip)

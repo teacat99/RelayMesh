@@ -9,6 +9,25 @@
 @custom-variant dark (&:is(.dark *));
 
 /*
+ * 侧栏的两档精简（#403，用户 #20850）：窄屏 / 触屏与低屏上，会话卡不再把八样东西挤在标题行里。
+ *   compact：视口宽 < 768px（侧栏是手机抽屉的那一档，与 Tailwind 的 md 断点一致），或主指针是粗指针（触屏设备）。
+ *            这一档隐藏「N 轮」「完成计时」「提交哈希」「待接取徽标」，标题放宽到两行，状态与未读等动作类信息照旧；
+ *   low：视口高 < 560px（如手机横屏）：再收一档，摘要行与目录名也不画，内边距更小。
+ * 用 CSS 媒体查询而不是 JS 判断：首帧就是对的，不会先画一遍完整卡再缩。
+ * low 必须定义在 compact 之后：两档同时命中时 low 的规则在后，优先。改这里的条件要同步 lib/sidebarCategoryWiring.test.ts 里的钉子。
+ * compact 的「或」必须写成两段 @media：简写 `(@media (a), (b))` 里的逗号会被当成两个变体拆开，第二个被当成选择器，生成 `.compact\:x (pointer: coarse) {…}` 这种无效 CSS（构建会报 dangling combinator）。
+ */
+@custom-variant compact {
+  @media (max-width: 767px) {
+    @slot;
+  }
+  @media (pointer: coarse) {
+    @slot;
+  }
+}
+@custom-variant low (@media (max-height: 559px));
+
+/*
  * 自带的等宽字体：Noto Sans Mono 的拉丁字符子集（可变字重，约 32 KB），与应用同源提供。
  * 只有行内 code / kbd / samp / pre 会用到它（见下面 base 层的字体栈）；按 unicode-range 与实际使用懒加载——
  * 本机有 Cascadia Mono 的（Windows 11）排在它前面，根本不会下载；中日韩字符不在子集内，仍落到系统的 CJK 等宽字体。
@@ -668,7 +687,7 @@ html[data-mode-switch]::view-transition-new(root) {
    - 输入框 / 下拉框没有伪元素，改成让它们自己至少 44px 高（只在手机宽度的触屏上；复选框、单选框、滑块等不动）。 */
 @layer base {
   @media (pointer: coarse) and (max-width: 767.98px) {
-    :where(select, input:not([type]), input[type='text'], input[type='search'], input[type='number'], input[type='email'], input[type='url'], input[type='password'], input[type='tel']):not(.no-touch-hit, .no-touch-hit *) {
+    :where(select, input:not([type]), input[type='text'], input[type='search'], input[type='number'], input[type='email'], input[type='url'], input[type='password'], input[type='tel'], input[type='time']):not(.no-touch-hit, .no-touch-hit *) {
       min-height: 44px;
     }
   }

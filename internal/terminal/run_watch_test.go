@@ -69,17 +69,22 @@ func (o *watchOut) addRaw(s string) {
 func watchFixture(t *testing.T) *execFixture {
 	t.Helper()
 	f := newExecFixture(t)
-	f.svc.watch.timing = runWatchTiming{
-		Poll: 15 * time.Millisecond, PollSlow: 15 * time.Millisecond, MinGap: 3 * time.Millisecond,
-		ReadTimeout: 2 * time.Second, FinalRead: 2 * time.Second,
-		Authority: 5 * time.Second, Tail: 400 * time.Millisecond, MaxAge: 30 * time.Second,
-	}
+	f.fastWatch()
 	f.hookEvent(t, agentstate.EvSessionStart, "")
 	f.hookEvent(t, agentstate.EvStop, agentstate.StopCompleted)
 	if v := f.sessionView(t); v.State != "idle" {
 		t.Fatalf("setup: session state = %q", v.State)
 	}
 	return f
+}
+
+// fastWatch 把运行监视的节奏调快（测试里等不起生产的几秒一轮）。
+func (f *execFixture) fastWatch() {
+	f.svc.watch.timing = runWatchTiming{
+		Poll: 15 * time.Millisecond, PollSlow: 15 * time.Millisecond, MinGap: 3 * time.Millisecond,
+		ReadTimeout: 2 * time.Second, FinalRead: 2 * time.Second,
+		Authority: 5 * time.Second, Tail: 400 * time.Millisecond, MaxAge: 30 * time.Second,
+	}
 }
 
 // hookEvent 以编辑器 hook 的身份给这个对话报一个事件。
@@ -150,7 +155,7 @@ func (f *execFixture) submitWatched(t *testing.T, started bool) (*watchOut, stri
 		if id != res.RunID {
 			t.Fatalf("run id mismatch %s vs %s", id, res.RunID)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(slowMachineWait):
 		t.Fatal("假主机没有收到运行")
 	}
 	return out, res.RunID
@@ -500,5 +505,255 @@ func TestStopStatusOfMapsRunStates(t *testing.T) {
 		if got := stopStatusOf(state); got != want {
 			t.Errorf("stopStatusOf(%s) = %s, want %s", state, got, want)
 		}
+	}
+}
+
+// ---------- 对话没有会话时挂靠已有的身份（#409） ----------
+
+// adoptFixture 与 watchFixture 相反：watchConv 这个对话在状态核心里没有任何会话（hook 没汇报过），
+// 这台主机、目录 dir 上只有别的对话（conv-other）建出来的身份。
+func adoptFixture(t *testing.T, dir string) *execFixture {
+	t.Helper()
+	f := newExecFixture(t)
+	f.fastWatch()
+	now := time.Now()
+	if _, err := f.env.store.IngestAgentEvent(context.Background(), store.AgentIngestInput{
+		WorkflowID: watchWF, CredentialID: 7, HostName: "exec-host", ProjectDirectory: dir, ConversationID: "conv-other",
+		Event: agentstate.Event{Source: agentstate.SourceHook, Name: agentstate.EvSessionStart, At: now, Received: now},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+// sessionOf 找 watchConv 的会话；还没有就返回 false（不像 sessionView 那样直接判失败）。
+func (f *execFixture) sessionOf(t *testing.T, conv string) (store.AgentSessionView, bool) {
+	t.Helper()
+	list, err := f.env.store.ListAgentSessions(context.Background(), store.AgentSessionFilter{WorkflowID: watchWF}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range list {
+		if v.ConversationID == conv {
+			return v, true
+		}
+	}
+	return store.AgentSessionView{}, false
+}
+
+func (f *execFixture) countRows(t *testing.T, m any) int64 {
+	t.Helper()
+	var n int64
+	if err := f.env.store.DB().Model(m).Count(&n).Error; err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func TestRunWatchAdoptsAnExistingIdentityWhenTheConversationHasNoSession(t *testing.T) {
+	f := adoptFixture(t, "/work/app")
+	if _, ok := f.sessionOf(t, watchConv); ok {
+		t.Fatal("setup: the conversation must not have a session")
+	}
+	identities := f.countRows(t, &model.AgentIdentity{})
+	var mu sync.Mutex
+	var notified []AgentStateEvent
+	f.env.hub.SetAgentStateHook(func(ev AgentStateEvent) {
+		mu.Lock()
+		defer mu.Unlock()
+		notified = append(notified, ev)
+	})
+
+	out, runID := f.submitWatched(t, true)
+	out.add(jsonLine("system", "init"), jsonLine("thinking", "delta"))
+	var v store.AgentSessionView
+	eventually(t, 4*time.Second, "运行输出替没有会话的对话建出会话", func() bool {
+		var ok bool
+		v, ok = f.sessionOf(t, watchConv)
+		return ok && v.State == "working" && v.Sub == "thinking"
+	})
+	if v.StateSource != "run" || v.ClientKind != "cli" || v.HostName != "exec-host" {
+		t.Fatalf("adopted session = %+v", v)
+	}
+	if n := f.countRows(t, &model.AgentIdentity{}); n != identities {
+		t.Fatalf("挂靠不该造新身份：%d -> %d", identities, n)
+	}
+	mu.Lock()
+	if len(notified) == 0 || notified[0].SessionID == 0 || notified[0].IdentityID == 0 {
+		t.Fatalf("新会话该通知 Web：%+v", notified)
+	}
+	mu.Unlock()
+
+	// 工具、回复、结束照常推进，结束后回到空闲。
+	out.add(toolStarted("c1", "shellToolCall"))
+	f.waitView2(t, watchConv, "工具 Shell 运行中", func(v store.AgentSessionView) bool { return v.Sub == "tool:Shell" })
+	out.add(toolDone("c1", "shellToolCall", "success"), lnResultOK)
+	out.finishRun(termproto.RunExited, 0)
+	f.waitView2(t, watchConv, "本轮结束回到空闲", func(v store.AgentSessionView) bool { return v.State == "idle" && v.StateSource == "run" })
+	eventually(t, 2*time.Second, "监视收尾退出", func() bool { return !f.svc.watch.watching(runID) })
+
+	// 这个对话只有一个会话行；别的对话没被碰过。
+	list, err := f.env.store.ListAgentSessions(context.Background(), store.AgentSessionFilter{WorkflowID: watchWF}, time.Now())
+	if err != nil || len(list) != 2 {
+		t.Fatalf("sessions = %+v, %v", list, err)
+	}
+	if other, _ := f.sessionOf(t, "conv-other"); other.State != "idle" || other.StateSource != "hook" {
+		t.Fatalf("别的对话不该被运行改动：%+v", other)
+	}
+}
+
+// waitView2 等指定对话的会话满足条件（会话可能还没建出来）。
+func (f *execFixture) waitView2(t *testing.T, conv, what string, ok func(v store.AgentSessionView) bool) store.AgentSessionView {
+	t.Helper()
+	var v store.AgentSessionView
+	eventually(t, 4*time.Second, what, func() bool {
+		var found bool
+		v, found = f.sessionOf(t, conv)
+		return found && ok(v)
+	})
+	return v
+}
+
+func TestRunWatchRecordsNothingWhenNoIdentityIsAtTheRunDirectory(t *testing.T) {
+	f := adoptFixture(t, "/work/elsewhere") // 身份在别的目录：运行在 /work/app，对不上
+	identities, sessions := f.countRows(t, &model.AgentIdentity{}), f.countRows(t, &model.AgentSession{})
+
+	out, runID := f.submitWatched(t, true)
+	out.add(jsonLine("system", "init"), jsonLine("thinking", "delta"), toolStarted("c1", "shellToolCall"))
+	out.add(toolDone("c1", "shellToolCall", "success"), lnResultOK)
+	out.finishRun(termproto.RunExited, 0)
+	eventually(t, 3*time.Second, "监视收尾退出", func() bool { return !f.svc.watch.watching(runID) })
+
+	if _, ok := f.sessionOf(t, watchConv); ok {
+		t.Fatal("没有可挂靠的身份时，运行输出不该凭空造出会话")
+	}
+	if n := f.countRows(t, &model.AgentIdentity{}); n != identities {
+		t.Fatalf("身份 %d -> %d", identities, n)
+	}
+	if n := f.countRows(t, &model.AgentSession{}); n != sessions {
+		t.Fatalf("会话 %d -> %d", sessions, n)
+	}
+}
+
+func TestRunWatchRestoredRunAdoptsToo(t *testing.T) {
+	// 运行记录里的 cwd 是主机启动运行时报告的实际工作目录（假主机报 /home/test），接回时挂靠凭的是它。
+	f := adoptFixture(t, "/home/test")
+	out := &watchOut{f: f}
+	f.sim.onRun = func(s *hostSim, m termproto.Run) {
+		out.setID(m.ID)
+		s.started(m.ID)
+		out.add(jsonLine("system", "init"), jsonLine("thinking", "delta"),
+			toolStarted("c1", "readToolCall"), toolDone("c1", "readToolCall", "success"), toolStarted("c2", "shellToolCall"))
+	}
+	cmd, _ := headlessCmd{Bin: "agent", ChatID: watchConv, Dir: "/work/app", Posture: store.HeadlessPostureForce, Prompt: "x"}.build()
+	res, err := f.svc.submitHeadless(context.Background(), headlessSubmit{
+		Caller: launcherRunCaller, UserAgent: "test", Machine: f.a.code, Workflow: watchWF,
+		Cwd: "/work/app", Command: cmd, Description: "restored adopt",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, 2*time.Second, "假主机有了输出", func() bool { return out.ident() != "" && out.size() > 0 })
+	if _, ok := f.sessionOf(t, watchConv); ok {
+		t.Fatal("setup: nobody watches this run yet")
+	}
+
+	// Hub 重启后接回：工作目录从运行记录里取，把「现在的状态」记到挂靠的身份上。
+	f.svc.watch.restore(*f.dbRun(t, res.RunID))
+	v := f.waitView2(t, watchConv, "接回后挂靠并还原成最后一个工具", func(v store.AgentSessionView) bool { return v.Sub == "tool:Shell" })
+	if v.State != "working" || v.StateSource != "run" || v.ClientKind != "cli" {
+		t.Fatalf("restored adopted session = %+v", v)
+	}
+	out.add(toolDone("c2", "shellToolCall", "success"), lnResultOK)
+	out.finishRun(termproto.RunExited, 0)
+	f.waitView2(t, watchConv, "接回后读到结束", func(v store.AgentSessionView) bool { return v.State == "idle" })
+}
+
+// #409 现场：SDK 运行失败后用 CLI 新开了一个对话，这个对话 hook 一次都没汇报过——状态一直停在上一个会话的样子。
+// 对话编号从 init 里学到之后，运行输出要挂靠到这台主机、这个目录上已有的身份，工作流才有这个对话的状态。
+func TestRunWatchLearnedConversationWithoutAnyHookAdoptsTheIdentityAtTheRunLocation(t *testing.T) {
+	f := adoptFixture(t, "/work/app")
+	ctx := context.Background()
+	identities := f.countRows(t, &model.AgentIdentity{})
+	out := &watchOut{f: f}
+	f.sim.onRun = func(s *hostSim, m termproto.Run) {
+		out.setID(m.ID)
+		s.started(m.ID)
+	}
+	cmd, err := headlessCmd{Bin: "agent", New: true, Dir: "/work/app", Posture: store.HeadlessPostureForce, Prompt: "新对话"}.build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := f.svc.submitHeadless(ctx, headlessSubmit{
+		Caller: launcherRunCaller, UserAgent: "test", Machine: f.a.code, Workflow: watchWF,
+		Cwd: "/work/app", Command: cmd, Description: "learn adopt", NewConversation: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, 3*time.Second, "假主机收到运行", func() bool { return out.ident() != "" })
+	if _, ok := f.sessionOf(t, claimConvID); ok {
+		t.Fatal("setup: nobody has reported this conversation")
+	}
+
+	out.add(claimOutLines...)
+	v := f.waitView2(t, claimConvID, "学到对话编号后挂靠并显示运行的状态", func(v store.AgentSessionView) bool {
+		return v.State == "working" && v.Sub == "thinking"
+	})
+	if v.StateSource != "run" || v.ClientKind != "cli" || v.WorkflowID != watchWF {
+		t.Fatalf("adopted session = %+v", v)
+	}
+	if got := f.env.store.AgentLinkOf(ctx, watchWF).ConversationID; got != claimConvID {
+		t.Fatalf("学到的对话应记成工作流的对话，实际 %q", got)
+	}
+	if n := f.countRows(t, &model.AgentIdentity{}); n != identities {
+		t.Fatalf("挂靠不该造新身份：%d -> %d", identities, n)
+	}
+
+	out.add(lnResultOK)
+	out.finishRun(termproto.RunExited, 0)
+	f.waitView2(t, claimConvID, "结束后回到空闲", func(v store.AgentSessionView) bool { return v.State == "idle" && v.StateSource == "run" })
+	eventually(t, 3*time.Second, "监视收尾退出", func() bool { return !f.svc.watch.watching(res.RunID) })
+}
+
+func TestAdoptHintResolvesTheRunHostAndThrottlesFailures(t *testing.T) {
+	f := adoptFixture(t, "/work/app")
+	w := f.svc.watch
+	now := time.Now()
+	rw := func(machine, dir string) *runWatch {
+		return &runWatch{t: runWatchTarget{RunID: "r", Machine: machine, WorkflowID: watchWF, Conversation: watchConv, Dir: dir}}
+	}
+
+	// 身份主机名 exec-host 与主机清单里的主机名对得上，机器码就是这次运行的目标：给出挂靠位置。
+	hint := w.adoptHint(rw(f.a.code, "/work/app"), now)
+	if hint == nil || hint.Dir != "/work/app" || len(hint.Hosts) != 1 || hint.Hosts[0] != "exec-host" {
+		t.Fatalf("hint = %+v", hint)
+	}
+	// 目录是运行的工作目录原样给的（末尾分隔符在 store 里规整）。
+	if hint := w.adoptHint(rw(f.a.code, " /work/app/ "), now); hint == nil || hint.Dir != "/work/app/" {
+		t.Fatalf("hint with spaces = %+v", hint)
+	}
+	// 别台主机的运行、没有目录、没有机器码：不挂靠（不猜）。
+	if h := w.adoptHint(rw("RM-OTHER-HOST", "/work/app"), now); h != nil {
+		t.Fatalf("another machine must not adopt: %+v", h)
+	}
+	if h := w.adoptHint(rw(f.a.code, ""), now); h != nil {
+		t.Fatalf("no directory must not adopt: %+v", h)
+	}
+	if h := w.adoptHint(rw("", "/work/app"), now); h != nil {
+		t.Fatalf("no machine must not adopt: %+v", h)
+	}
+
+	// 找不到可用身份之后一段时间内不再查库；过了间隔再试。
+	r := rw(f.a.code, "/work/none")
+	if h := w.adoptHint(r, now); h != nil {
+		t.Fatalf("unknown directory: %+v", h)
+	}
+	r.t.Dir = "/work/app" // 假设这时别处的汇报让身份出现了
+	if h := w.adoptHint(r, now.Add(time.Second)); h != nil {
+		t.Fatalf("must be throttled right after a miss: %+v", h)
+	}
+	if h := w.adoptHint(r, now.Add(adoptRetryGap+time.Second)); h == nil {
+		t.Fatal("must retry after the gap")
 	}
 }

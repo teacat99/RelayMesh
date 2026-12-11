@@ -39,7 +39,9 @@ func (h *APIHandler) broadcastInboxChanged(workflowID string) {
 	h.broker.Broadcast("queued_feedback_updated", gin.H{"workflow_id": workflowID})
 }
 
-// ListConfirms GET /api/v1/workflows/:workflow_id/confirms?status=&kind=&task_seq=&doc_id=&limit=&offset=
+// ListConfirms GET /api/v1/workflows/:workflow_id/confirms?status=&kind=&task_seq=&doc_id=&limit=&offset=&slim=1
+//
+// slim=1（#365 S4）：已处理的确认项不带正文与选项说明（见 model.ConfirmItemView.Slim），带 slim:true 标记；待处理的照旧带全文。
 func (h *APIHandler) ListConfirms(c *gin.Context) {
 	wf := c.Param("workflow_id")
 	limit, _ := strconv.Atoi(c.Query("limit"))
@@ -65,7 +67,19 @@ func (h *APIHandler) ListConfirms(c *gin.Context) {
 		respondDocError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"items": views})
+	// slim=1（#365 S4）：已处理的确认项只给折叠行要的东西（标题 / 结局），正文与选项说明展开时再按编号取详情（GetConfirm）；
+	// 待处理的永远带全文——它们要就地作答。会话页每切一次工作流取最近 60 张已处理的，正文占了八成以上。
+	if queryBool(c, "slim") {
+		for i := range views {
+			if views[i].Status != model.ConfirmStatusPending {
+				views[i].Slim()
+			}
+		}
+	}
+	// 弱 ETag（#353 B）：切换工作流时每次都取一遍确认项，内容绝大多数时候没变
+	if err := respondJSONETag(c, gin.H{"items": views}); err != nil {
+		respondDocError(c, err)
+	}
 }
 
 // GetConfirm GET /api/v1/workflows/:workflow_id/confirms/:ref
@@ -112,7 +126,8 @@ func (h *APIHandler) GetConfirmsBoard(c *gin.Context) {
 		byKind[it.Kind]++
 	}
 
-	c.JSON(http.StatusOK, gin.H{
+	// 弱 ETag（#353 B）：切换工作流时每次都取一遍「待答复」数据，内容绝大多数时候没变
+	if err := respondJSONETag(c, gin.H{
 		"items":        items,
 		"review_tasks": []any{}, // 兼容旧页面，恒空
 		"guard_alerts": []any{}, // 兼容旧页面，恒空
@@ -124,7 +139,9 @@ func (h *APIHandler) GetConfirmsBoard(c *gin.Context) {
 			"by_risk":      byRisk,
 			"by_kind":      byKind,
 		},
-	})
+	}); err != nil {
+		respondDocError(c, err)
+	}
 }
 
 type confirmAnswerBody struct {

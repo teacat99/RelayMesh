@@ -101,6 +101,10 @@ const (
 	MaxRunCwdRunes       = 1024
 	DefaultRunTimeoutSec = 120
 	MaxRunTimeoutSec     = 7 * 24 * 3600
+	// MaxRunKillGraceMS 是 Run.KillGraceMS 的上限：再长就不是「宽限」，而是让一个不肯退出的进程占着名额不放。
+	MaxRunKillGraceMS = 60 * 1000
+	// MaxRunStatsSec 是 Run.StatsSec（资源采样间隔，秒）的上限：再稀就画不出曲线，也撑不起「变化够大才写一行」的判断。
+	MaxRunStatsSec = 60
 
 	// RunPreviewHead / RunPreviewTail 是结束时随 run_end 上报、Hub 落库的预览大小（合并 stdout / stderr，按到达顺序）。
 	RunPreviewHead = 4 << 10
@@ -141,6 +145,18 @@ type Run struct {
 	Cwd string `json:"cwd,omitempty"`
 	// TimeoutSec 为 0 时取 DefaultRunTimeoutSec；上限 MaxRunTimeoutSec。
 	TimeoutSec int `json:"timeout_sec,omitempty"`
+	// KillGraceMS 是这次运行被取消 / 超时时，SIGTERM 之后到强制 SIGKILL 之间的宽限（毫秒；#408）。
+	// 0 = 用守护进程自己的默认（3 秒）；上限 MaxRunKillGraceMS。
+	// 需要它的是「收尾本身要几秒」的运行（如 Cursor SDK 垫片：先取消模型请求、写出终局、再关桥并清理它留在进程组里的子进程）：
+	// 宽限不够，垫片在关桥之前就被 SIGKILL，桥的子进程会变成孤儿。旧守护进程不认这个字段（忽略），照旧 3 秒。
+	// 刻意只由 Hub 按运行类型填：模型发起的运行不能自己指定（见上面「没有 env 字段」的同一条理由）。
+	KillGraceMS int `json:"kill_grace_ms,omitempty"`
+	// StatsSec > 0 表示这次运行要采样资源占用（#407）：守护进程每隔这么多秒（收进 [1, MaxRunStatsSec]）读一次运行进程组的内存 / 进程数 / CPU，
+	// 变化够大（或满一分钟）就往 stdout 里写一行 system/rm_stats（与 Cursor SDK 垫片写的同一种行，Hub 据此画资源曲线），
+	// 并在运行起点量一次这次对话的存储大小（行里的 store_mb）。只对 stream-json 的输出生效：第一行不是 system/init 就一行都不写。
+	// 0 / 不带 = 不采样（现状，stdout 一个字节都不改）。旧守护进程不认这个字段（忽略）：没有数据，运行照常；只有 Linux 主机量得到数据。
+	// 刻意只由 Hub 按预设开关填：模型发起的运行不能自己指定（理由同上）。
+	StatsSec int `json:"stats_sec,omitempty"`
 }
 
 // RunStarted 报告进程已启动。
@@ -182,6 +198,10 @@ type RunEnd struct {
 	PrevHead []byte `json:"prev_head,omitempty"`
 	PrevTail []byte `json:"prev_tail,omitempty"`
 	Reason   string `json:"reason,omitempty"` // 补充说明（如 lost 时的原因）
+	// Sealed 是补报时带的加密敏感字段块（#329 第 2 期）：主机开启了加密，磁盘上的元信息里没有明文的内联输出与预览，
+	// 重连后补报的结束事件就带着这一块密文（密钥头 | 密文体），由持有私钥的 Hub 解开并还原 Out / Err / PrevHead / PrevTail。
+	// 首次上报时内存里本来就有明文，不带这一块。
+	Sealed []byte `json:"sealed,omitempty"`
 }
 
 // RunBrief 是运行清单里的一项（仍在运行的）。
@@ -275,6 +295,9 @@ func (e RunEnd) Sanitized() (RunEnd, bool) {
 	out.Err = clipBytes(e.Err, RunInlineMax)
 	out.PrevHead = clipBytes(e.PrevHead, RunPreviewHead)
 	out.PrevTail = clipBytes(e.PrevTail, RunPreviewTail)
+	if len(e.Sealed) > RunSealedMax {
+		out.Sealed = nil // 截断的密文没有意义：整块丢弃，结束事件本身照常处理
+	}
 	return out, true
 }
 

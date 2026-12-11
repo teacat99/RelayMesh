@@ -15,6 +15,7 @@ const (
 	TChallenge    = "challenge"
 	THello        = "hello"
 	TWelcome      = "welcome"
+	TProbeOK      = "probe_ok" // Hub → Agent：探测握手通过（#336，见 Hello.Probe）；随后 Hub 立刻断开，不登记这条连接
 	TApproved     = "approved"
 	TRejected     = "rejected"
 	TPolicy       = "policy"
@@ -102,11 +103,28 @@ func ParseType(data []byte) (string, error) {
 	return e.T, nil
 }
 
+// CapProbe 是 Hub 在挑战里声明的能力：认识 Hello.Probe（探测握手）。
+const CapProbe = "probe"
+
 // Challenge 是服务端发出的一次性挑战。
 type Challenge struct {
 	T     string `json:"t"`
 	V     int    `json:"v"`
 	Nonce string `json:"nonce"`
+	// Caps 是 Hub 声明的可选能力（#336）。旧版 Hub 没有这个字段，旧版 Agent 会忽略它——所以「认不认识探测握手」
+	// 只能由 Hub 主动声明：探测方只有在这里看到 CapProbe 才会发 Hello.Probe，否则旧 Hub 会把探测连接当成真 Agent，
+	// 登记并顶掉同一机器码的在线连接。
+	Caps []string `json:"caps,omitempty"`
+}
+
+// Has 报告挑战里是否声明了某项能力。
+func (c Challenge) Has(capability string) bool {
+	for _, x := range c.Caps {
+		if x == capability {
+			return true
+		}
+	}
+	return false
 }
 
 // Meta 是 Agent 自报的元数据。**全部不可信**：使用前必须经过 Sanitized。
@@ -143,11 +161,24 @@ type Meta struct {
 	// AutoWindow 是主机所有者给静默自动升级限定的时间段（主机本地时间，HH:MM-HH:MM）；空表示不限。
 	// 只用于展示：是否在时间段内由 Agent 自己判断，Hub 不据此做任何决定。
 	AutoWindow string `json:"auto_window,omitempty"`
+	// AutoUpgradeRemote 声明这个 Agent 愿意接受 Hub 远程设置自动升级的模式（auto_upgrade_set，#362）：取值只有
+	// AutoUpgradeRemoteAllowed。空串是不接受（旧版本、前台运行、不支持自动升级的系统）：Hub 不会发帧，界面只给「到主机上执行的命令」。
+	// 它只是一个能力声明——每次设置 Agent 仍会自己检查本机同意文件，拒绝与否以回执为准。
+	AutoUpgradeRemote string `json:"auto_upgrade_remote,omitempty"`
 	// GuiWake 声明这个 Agent 能处理 GUI 唤醒请求（gui_req，#295）：GuiWakeOn 表示主机所有者已在本机开启，
 	// GuiWakeOff 表示支持但没有开启；空串是不支持（旧版本）。它只是提示——每次请求 Agent 仍重读本机的同意文件。见 gui.go。
 	GuiWake string `json:"gui_wake,omitempty"`
 	// GuiWakeOps 是主机所有者在本机允许的 GUI 动作（逗号分隔，probe / resume / new 的子集，规范顺序）；只在 GuiWake 非空时有意义，用于提前给出提示。
 	GuiWakeOps string `json:"gui_wake_ops,omitempty"`
+	// LogRead 声明这个 Agent 能把设备端持久日志交给 Hub（log_read，#427 第二增量）：LogReadOn 表示设备所有者已在本机打开「允许 Hub 读取」，
+	// LogReadOff 表示支持但没有打开；空串是不支持（旧版本、桌面主机、临时身份）。它只是提示——每次请求 Agent 仍重读本机的开关，Hub 无法远程打开。见 logs.go。
+	LogRead string `json:"log_read,omitempty"`
+	// Env 是 Agent 的运行环境（EnvAndroid……）：Plat 只回答「这是哪个 GOOS-GOARCH 的程序」，回答不了「它跑在 App 里还是普通进程里」，
+	// 而后者决定界面该给什么提示（例如 Android App 离线多半是被系统限制了后台）。空串是没有声明（旧版本 / 普通主机）。
+	Env string `json:"env,omitempty"`
+	// Prov 是 Env 非空时本机选择的权限提供者（ProvNative / ProvShizuku / ProvSU）。它只用于展示，不放宽任何授权；
+	// 提供者失效时 Agent 不会悄悄回落到别的身份（见 #355 评估 §4.3）。
+	Prov string `json:"prov,omitempty"`
 }
 
 // Sanitized 返回净化并限长后的副本：控制字符、双向控制符、零宽字符、非法 UTF-8 一律去除；
@@ -181,10 +212,26 @@ func (m Meta) Sanitized() Meta {
 	if out.AutoUpgrade == AutoUpgradeSilent && ValidAutoWindow(m.AutoWindow) {
 		out.AutoWindow = m.AutoWindow
 	}
+	// 远程设置只在 Agent 同时声明了自动升级（模式非空）时才有意义；别的取值一律当作不接受。
+	if out.AutoUpgrade != "" && m.AutoUpgradeRemote == AutoUpgradeRemoteAllowed {
+		out.AutoUpgradeRemote = AutoUpgradeRemoteAllowed
+	}
 	switch m.GuiWake {
 	case GuiWakeOn, GuiWakeOff:
 		out.GuiWake = m.GuiWake
 		out.GuiWakeOps = CanonGuiOps(m.GuiWakeOps)
+	}
+	switch m.LogRead {
+	case LogReadOn, LogReadOff:
+		out.LogRead = m.LogRead
+	}
+	// 运行环境只放行已知取值；提供者只在环境已知时才有意义（没有环境的主机不需要这个概念）。
+	if m.Env == EnvAndroid {
+		out.Env = m.Env
+		switch m.Prov {
+		case ProvNative, ProvShizuku, ProvSU:
+			out.Prov = m.Prov
+		}
 	}
 	switch m.Priv {
 	case PrivRoot, PrivAdmin:
@@ -352,6 +399,10 @@ type Hello struct {
 	Sig      string        `json:"sig"`
 	Meta     Meta          `json:"meta"`
 	Sessions []SessionInfo `json:"sessions,omitempty"`
+	// Probe 为 true 表示这是一次「探测握手」（#336，升级前的预演）：Hub 只验证身份签名、协议版本与主机状态，
+	// 通过就回 ProbeOK 并断开，**不登记、不顶掉同一机器码的在线连接、不刷新主机记录**；不通过就用与真握手相同的关闭码拒绝。
+	// 只能在挑战里看到 CapProbe 之后才发：不认识它的旧 Hub 会把这次连接当成真 Agent 上线。
+	Probe bool `json:"probe,omitempty"`
 }
 
 // ErrUnsupportedVersion 表示协议版本不兼容。
@@ -406,6 +457,31 @@ type Policy struct {
 	// RecMaxLines 是单个会话记录保留的输出行数上限（按换行符计，超出后滚动丢弃最旧的分段）；0 表示不限制。
 	// 同样只能比 Agent 本机配置更严格。旧版 Agent 不认识这个字段，会照旧只按字节上限滚动。
 	RecMaxLines int `json:"rec_max_lines,omitempty"`
+
+	// RecEnc 是记录加密策略（#329 第 2 期）：非空表示此后新写入的终端记录事件要用信封加密封存，只有持有对应私钥的 Hub 解得开。
+	// 只能由 Hub 加严，Agent 不能自行放宽；空表示不要求加密。旧版 Agent 不认识这个字段，会照旧写明文
+	// （它也不会声明 HolderCapRecEnc，Hub 据此在设置页提示「未升级」）。
+	RecEnc *RecEnc `json:"rec_enc,omitempty"`
+}
+
+// RecEnc 是 Hub 下发给 Agent 的记录加密接收方：Hub 的 X25519 公钥与它的指纹。公钥不是机密。
+type RecEnc struct {
+	KID string `json:"kid"` // 公钥指纹：SHA-256 的前 8 字节，16 位小写十六进制
+	Pub string `json:"pub"` // X25519 公钥（32 字节，标准 base64）
+}
+
+// Equal 报告两份策略的内容是否相同。RecEnc 是指针，直接用 == 比较的是地址（每次生成的策略都是新对象，恒不相等），
+// 所以需要比较策略是否变了（握手后补推、去重）的地方必须用它。
+func (p Policy) Equal(o Policy) bool {
+	a, b := p.RecEnc, o.RecEnc
+	p.RecEnc, o.RecEnc = nil, nil
+	if p != o {
+		return false
+	}
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }
 
 // Welcome 是握手通过后的应答。
@@ -414,6 +490,14 @@ type Welcome struct {
 	Status      string `json:"status"`
 	MachineCode string `json:"machine_code"`
 	Policy      Policy `json:"policy"`
+}
+
+// ProbeOK 是探测握手通过后的应答（#336）：如果这是一次真握手，Hub 会给出的主机状态。
+type ProbeOK struct {
+	T string `json:"t"`
+	// Status 是真握手会得到的 welcome 状态：enabled（已启用，含临时启用）或 pending（发现窗口内的未知主机）。
+	Status      string `json:"status"`
+	MachineCode string `json:"machine_code"`
 }
 
 // Approved 在待启用的主机被管理员启用后，于同一连接推送。

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/teacat99/RelayMesh/v2/internal/asyncmode"
 	"github.com/teacat99/RelayMesh/v2/internal/model"
 	"github.com/teacat99/RelayMesh/v2/internal/store"
 )
@@ -153,9 +154,22 @@ func (s *Server) handleInbox(ctx context.Context, credCtx *CredentialContext, ar
 	}
 	s.emitBranchRead(wf, res.New)
 	out := s.formatInboxRead(ctx, wf, res, now, credCtx)
-	// 异步对话的回复窗口还在走（或刚到期）：读收件箱的回执最后告诉智能体该怎么等（#123）。
+	// 追踪块（#330 R1）放在最前面：读收件箱时第一眼就看到哪些任务久没更新、在等用户什么；同步会话没有，输出逐字节不变。
+	lead := s.trackingLines(ctx, wf, now, true)
+	// 重点消息的确认回执（#377）紧跟追踪块：与回执头共用同一次认领，哪边先来哪边带出、只出现一次；同步会话与没有新确认时没有这一行。
+	if line := s.keyAckLine(ctx, wf, now); line != "" {
+		lead = append(lead, line)
+	}
+	// 恢复胶囊的主动提醒（#348）紧跟其后：该存新胶囊了才有；与回执头共用同一份冷却，不会两头各提醒一遍。
+	if line := s.capsuleHeaderLine(ctx, wf, now); line != "" {
+		lead = append(lead, line)
+	}
+	if len(lead) > 0 {
+		out = strings.Join(lead, "\n") + "\n" + out
+	}
+	// 异步对话：读完收件箱，回执最后告诉智能体现在能不能收尾（wrapup: 行，#376）。
 	if info, mErr := s.store.WorkflowModeInfo(ctx, wf, now); mErr == nil {
-		if line := s.windowLineFor(ctx, info); line != "" {
+		if line := s.wrapupLineFor(ctx, info); line != "" {
 			out += "\n" + line
 		}
 	}
@@ -204,11 +218,45 @@ func (s *Server) handleInboxPeek(ctx context.Context, args workflowContextArgs) 
 		if peek.Unread > 0 {
 			out["stop_message"] = formatInboxStopMessage(wf, peek.InboxSummary)
 		}
+		// 收尾追问（#376）：新版 hook 的 stop 事件带 loop_count（已追问过几次），表示「请服务端决定还要不要再拦一次」；
+		// 旧版 hook 不带，仍只看上面的 stop_message（只管收件箱，客户端最多拦一次）。
+		if args.LoopCount != nil && strings.EqualFold(strings.TrimSpace(args.Source), "hook") {
+			out["stop_followup"] = s.stopFollowup(ctx, wf, int(*args.LoopCount), peek.InboxSummary, now)
+		}
 	}
 	if peek.Remind {
 		s.notifyInbox(wf) // 提醒次数变了，Web 上的状态标记要跟着刷新
 	}
 	return out, nil
+}
+
+// stopFollowup 回答 stop hook「智能体准备结束这一轮，要不要再拦一次」（#376）。
+//
+// 依据与回执里的 wrapup: 行是同一份收尾判定（任务 / 收件箱未读 / 没接上的答复）；轮数由已追问次数（loop_count）决定：
+// 有没做完的事最多两轮（第二轮是最后一次提醒），只有收件箱未读一轮。同步对话（或异步没生效）只有收件箱这一项，
+// 与旧版 hook 的行为一致，所以新版 hook 在任何对话里都可以只听这一个答案。
+//
+// 追问用完仍有没做完的事时（最后一次提醒已发出、或轮数用完放行）记一条可见的「收尾追问已用完」提示，
+// 让带着未完成任务结束这件事在网页上看得到（G5）。
+func (s *Server) stopFollowup(ctx context.Context, wf string, loopCount int, inbox store.InboxSummary, now time.Time) asyncmode.StopFollowup {
+	w := asyncmode.Wrapup{Unread: inbox.Unread, UnreadAnswers: inbox.UnreadAnswers}
+	async := false
+	if info, err := s.store.WorkflowModeInfo(ctx, wf, now); err == nil && info.State.Effective {
+		if st, err := s.store.WrapupStatusOf(ctx, info.Row, now); err == nil {
+			w, async = st.Wrapup, true
+		}
+	}
+	inboxText := ""
+	if w.Unread > 0 {
+		inboxText = formatInboxStopMessage(wf, inbox)
+	}
+	plan := asyncmode.PlanStopFollowup(w, loopCount, inboxText)
+	if async && (plan.Exhausted || (plan.Message != "" && plan.Round >= plan.MaxRounds && w.Pending() > 0)) {
+		if err := s.store.RecordStopNote(ctx, wf, w.Pending(), now); err == nil && s.onUpdate != nil {
+			s.onUpdate("workflow_mode_updated", map[string]string{"workflow_id": wf})
+		}
+	}
+	return plan
 }
 
 func (s *Server) handleInboxAck(ctx context.Context, args workflowContextArgs) (any, error) {
@@ -665,6 +713,8 @@ func (s *Server) decorateToolResult(ctx context.Context, credCtx *CredentialCont
 	}
 	// 异步对话的模式变化提醒：收件箱动作也要带（用户刚切了模式，智能体多半正是读收件箱时才发现）。
 	res = s.appendModeNotice(ctx, tool, wf, res)
+	// 重点消息的确认回执（#377）：智能体的下一次工具调用不论是哪个工具都能读到一次；回执头已经带了的不重复。
+	res = s.appendKeyAckNotice(ctx, tool, wf, res, now)
 	// 会话常驻提示词（#232）：恢复路径（inbox / checkpoint_get）每次都带，其余工具只在用户刚改过时带一次。
 	return s.appendResidentNotice(ctx, tool, raw, wf, res)
 }
@@ -713,5 +763,6 @@ const inboxInstructionsSection = `
 11. 追加指令收件箱（用户在你工作期间补充的信息）：
  - 用户随时可能在 Web 上给你追加消息，它们不会打断你，会先放进收件箱；回执末尾出现以 inbox: 开头的提示行，就说明有追加还没读；
  - 看到提示行后，先调用 workflow_context(action: "inbox", workflow_id: "...") 读取全文，把它当作用户的新指示处理（与普通反馈同级）；处理后用 action: "inbox_ack" 确认，下一次 interactive_feedback 汇报时也会一并确认；
+ - 读完先分大小再动手（同第 10 条）：问一句、查个现状这类小需求，当场用 interactive_feedback（异步对话里带 wait:false）答复信息，再接着做手头的事；要多步完成的大需求，先建任务放进待办队列并告诉用户任务号与排位，别因此丢下正在做的事；
  - 提示行里的预览只是开头几个字，必须读全文再行动；读到「已撤回」的追加就忽略它；
- - 只有调用 RelayMesh 的工具才会收到提示：在较长的一段工作之间主动调用一次 inbox（没有新消息时几乎没有开销）。`
+ - 只有调用 RelayMesh 的工具才会收到提示：在较长的一段工作之间想主动看一眼，先用 workflow_context(action: "inbox_peek", workflow_id: "...")——只报未读数与开头几个字（没有未读约几十 token，不带常驻规则与收尾行；不带 source / reminder 时是纯查询，不会记提醒），有未读再用 inbox 读全文；inbox 每次都会带整段常驻规则（约 1,000 token），不要拿它当轮询。`

@@ -20,6 +20,8 @@ import (
 //   - 更早的行 summary / response_text 只留第一行预览，user_messages / images 清空，并带 body_omitted: true；
 //   - 完整正文按 id 另取：GET /workflows/{id}/sessions/bodies?ids=a,b,c。
 //
+// ?light=2（#353）在此基础上去掉「按轮切一刀」：只有最新的若干张通知与最新的若干轮带正文（见 light2Keep），异步工作流里成百上千张通知不再整段带正文。
+//
 // 不带 light 参数的请求与以前逐字节一致（经典视图、旧页面、脚本不受影响）。
 // 轻量行里的预览不是正文：页面不能把它当正文渲染，body_omitted 为真时要显示骨架并去取正文。
 const (
@@ -36,6 +38,17 @@ const (
 
 	// 显式给 tail 时的上限，超过按此截断。
 	lightTailExplicitMax = 1000
+
+	// light=2（#353 A2）的「最近通知」：按时间取最新的这么多张通知保留完整正文——
+	// 预览视图把它们画在末尾与各个间隙窗口的最新一批里（见 frontend/src/lib/gapWindow.ts）。至少 light2MinRows 张，
+	// 再往前直到张数达到 light2TailRows 或正文字节数会超过 light2RowsBudgetBytes 为止（每条都很长的工作流不被这 60 张撑大）。
+	// 轮不在这里数：它们由「最新的若干轮」管，既不挤占通知的名额，也不会让只有轮的老式工作流整表比 light=1 更大。
+	light2TailRows        = 60
+	light2MinRows         = 12
+	light2RowsBudgetBytes = 256 << 10
+
+	// light=2 自动模式下，整张表的正文字节数不超过它就原样返回（小表本来就小，切了只会多出补取正文的往返）。
+	light2FullBelowBytes = 256 << 10
 
 	// sessionBodiesMaxIDs 是 /sessions/bodies 单次最多取多少个 id。
 	sessionBodiesMaxIDs = 50
@@ -117,10 +130,93 @@ func lightenSessions(sessions []model.FeedbackSession, tail int) int {
 	return cut
 }
 
-// wantsLight 判断请求是否要轻量表（?light=1 或 true）。
-func wantsLight(c *gin.Context) bool {
+// light2Keep 算 light=2 下哪些行保留完整正文（与 sessions 等长的标记；sessions 须按创建时间升序）。第二个返回值为 false 表示整张表原样。
+//
+// 与 light=1（lightCutoff）的区别：light=1 以「轮」为单位切一刀，刀之后的通知全部带正文。异步模式的工作流里通知远多于轮
+// （生产上最重的一个：369 轮 + 884 张通知 + 193 条追加），刀之后的间隙里挂着几百张带正文的通知，整表 3.9 MB。
+// light=2 改成两个集合的并集，不再有「刀」：
+//   - 最新的若干「通知」：light2TailRows 张 / light2RowsBudgetBytes 字节为界，至少 light2MinRows 张（只数通知，轮不占名额）；
+//   - 最新的若干「轮」：沿用 lightCutoff 的轮口径（tail > 0 就是 tail 轮，自动为 10～40 轮 + 字节预算），只数轮的行与轮的字节；
+//
+// 其余行（含各个间隙里的通知）都是轻量行：它们画不出骨架之外的东西时由页面按 id 另取正文（/sessions/bodies），
+// 间隙窗口只画每个间隙最新的一批，所以要补取的很少。
+//
+// 自动模式（tail = 0）下整张表的正文字节数不超过 light2FullBelowBytes 时不切；显式给 tail 的请求一律按规则切（测试与脚本要确定的行为）。
+func light2Keep(sessions []model.FeedbackSession, tail int) ([]bool, bool) {
+	if tail > lightTailExplicitMax {
+		tail = lightTailExplicitMax
+	}
+	if tail == 0 {
+		total := 0
+		for i := range sessions {
+			total += heavyBytes(&sessions[i])
+		}
+		if total <= light2FullBelowBytes {
+			return nil, false
+		}
+	}
+	keep := make([]bool, len(sessions))
+
+	rows, rowBytes := 0, 0
+	for i := len(sessions) - 1; i >= 0; i-- {
+		if sessions[i].Kind != model.FeedbackKindNotice {
+			continue // 轮由下面「最新的若干轮」管
+		}
+		n := heavyBytes(&sessions[i])
+		if rows >= light2TailRows || (rows >= light2MinRows && rowBytes+n > light2RowsBudgetBytes) {
+			break
+		}
+		keep[i] = true
+		rows++
+		rowBytes += n
+	}
+
+	rounds, roundBytes := 0, 0
+	for i := len(sessions) - 1; i >= 0; i-- {
+		if sessions[i].Kind == model.FeedbackKindNotice {
+			continue
+		}
+		n := heavyBytes(&sessions[i])
+		if tail > 0 {
+			if rounds >= tail {
+				break
+			}
+		} else if rounds >= lightTailMinRounds && (rounds >= lightTailMaxRounds || roundBytes+n > lightTailBudgetBytes) {
+			break
+		}
+		keep[i] = true
+		rounds++
+		roundBytes += n
+	}
+	return keep, true
+}
+
+// lightenSessions2 按 light2Keep 的规则把其余行轻量化，返回被轻量化的行数。
+func lightenSessions2(sessions []model.FeedbackSession, tail int) int {
+	keep, ok := light2Keep(sessions, tail)
+	if !ok {
+		return 0
+	}
+	n := 0
+	for i := range sessions {
+		if !keep[i] {
+			lightenSession(&sessions[i])
+			n++
+		}
+	}
+	return n
+}
+
+// lightLevel 读 ?light=：1 / true = 一级（按轮切，#169）；2 = 二级（行与轮的并集，#353）；其余（缺省、0、乱写）= 整表。
+func lightLevel(c *gin.Context) int {
 	v := strings.TrimSpace(c.Query("light"))
-	return v == "1" || strings.EqualFold(v, "true")
+	switch {
+	case v == "2":
+		return 2
+	case v == "1" || strings.EqualFold(v, "true"):
+		return 1
+	}
+	return 0
 }
 
 // lightTailParam 读 ?tail=<轮数>；没给、不是数字或不是正数都按「自动」（0）。

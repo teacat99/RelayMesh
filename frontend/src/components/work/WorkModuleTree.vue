@@ -81,12 +81,12 @@ const rows = computed<TreeRow[]>(() => {
 })
 
 function openOf(s: WorkModuleStats | null | undefined) {
-  return s ? s.todo + s.doing + s.review : 0
+  return s ? s.todo + (s.user_review ?? 0) + s.doing + s.review : 0
 }
 
 const allCounts = computed(() => {
   const c = store.counts
-  const open = (c.todo || 0) + (c.doing || 0) + (c.review || 0)
+  const open = (c.todo || 0) + (c.user_review || 0) + (c.doing || 0) + (c.review || 0)
   const total = open + (c.done || 0) + (c.shelved || 0)
   return { open, total }
 })

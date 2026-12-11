@@ -24,6 +24,13 @@ function emptyBoard(): ConfirmBoard {
   }
 }
 
+/** 去掉记录里的一个键，返回新对象（不改原对象，响应式引用靠换对象触发更新）。 */
+function withoutKey<T>(rec: Record<number, T>, key: number): Record<number, T> {
+  const next = { ...rec }
+  delete next[key]
+  return next
+}
+
 export const useConfirmStore = defineStore('confirms', () => {
   const workflowId = ref('')
   const board = ref<ConfirmBoard>(emptyBoard())
@@ -38,6 +45,15 @@ export const useConfirmStore = defineStore('confirms', () => {
   const focusRef = ref('')
   /** 每收到一次 confirm_updated 加一：不在交流页的组件（如任务详情里的关联确认项）靠它知道该重取了。 */
   const eventTick = ref(0)
+  /**
+   * 展开回看过的已处理确认项的完整版（按序号）：时间线上的历史走 slim，不带正文与选项说明（#365 S4），展开时才按需取，取到的放这里。
+   * 只在当前工作流内有效（reset 清空）；新鲜与否由 lib/confirms 的 recallDetail 按更新时间判断。
+   */
+  const details = ref<Record<number, ConfirmItem>>({})
+  /** 取详情失败的原因（按序号）；界面据此显示「重试」。 */
+  const detailErrors = ref<Record<number, string>>({})
+  /** 在途的详情请求（键含工作流：换工作流后，旧请求的收尾不会误删新请求）。 */
+  let detailInflight = new Map<string, Promise<void>>()
 
   let refreshTimer: ReturnType<typeof setTimeout> | null = null
   let requestSeq = 0
@@ -78,6 +94,9 @@ export const useConfirmStore = defineStore('confirms', () => {
     error.value = ''
     busy.value = new Set()
     focusRef.value = ''
+    details.value = {}
+    detailErrors.value = {}
+    detailInflight = new Map()
   }
 
   /** 点名一个确认项（深链用）：已经加载好就立刻点名，否则等这个工作流的确认项加载完再点名。 */
@@ -113,9 +132,10 @@ export const useConfirmStore = defineStore('confirms', () => {
     const mine = ++requestSeq
     if (!silent) loading.value = true
     try {
+      // 历史走 slim（#365 S4）：已处理的确认项只要标题与结局，正文与选项说明展开回看时才取（ensureDetail）；待确认区（board）永远是全文
       const [b, done] = await Promise.all([
         confirmsApi.board(id),
-        confirmsApi.list(id, { status: ['answered', 'dismissed', 'withdrawn', 'expired'], limit: HISTORY_LIMIT }),
+        confirmsApi.list(id, { status: ['answered', 'dismissed', 'withdrawn', 'expired'], limit: HISTORY_LIMIT, slim: true }),
       ])
       if (mine !== requestSeq || id !== workflowId.value) return
       board.value = b
@@ -137,6 +157,37 @@ export const useConfirmStore = defineStore('confirms', () => {
     } finally {
       if (mine === requestSeq) loading.value = false
     }
+  }
+
+  /**
+   * 取一张已处理确认项的完整版（#365 S4）：时间线历史是 slim 形态，展开回看时才需要正文与选项说明。
+   * 列表给的不是瘦身版、或已经取到新鲜的详情就什么都不做；同一张卡的并发调用共用一次请求；
+   * 每次真正发请求前清掉上次的失败（界面回到「正在加载」），所以「重试」按钮直接再调用它即可。换了工作流后晚到的响应直接丢弃。
+   */
+  function ensureDetail(item: ConfirmItem): Promise<void> {
+    const id = workflowId.value
+    if (!id || !item.slim) return Promise.resolve()
+    const cached = details.value[item.seq]
+    if (cached && cached.updated_at === item.updated_at) return Promise.resolve()
+    const key = `${id}:${item.seq}`
+    const running = detailInflight.get(key)
+    if (running) return running
+    if (item.seq in detailErrors.value) detailErrors.value = withoutKey(detailErrors.value, item.seq)
+    const inflight = detailInflight
+    const job = (async () => {
+      try {
+        const full = await confirmsApi.get(id, item.ref)
+        if (id !== workflowId.value) return
+        details.value = { ...details.value, [item.seq]: full }
+      } catch (err) {
+        if (id !== workflowId.value) return
+        detailErrors.value = { ...detailErrors.value, [item.seq]: confirmErrorMessage(err, '无法加载这张确认卡的正文') }
+      } finally {
+        inflight.delete(key)
+      }
+    })()
+    inflight.set(key, job)
+    return job
   }
 
   /** confirm_updated / SSE 重连 / 文档保存等之后的刷新；短时间内的多次事件合并成一次请求。 */
@@ -177,6 +228,10 @@ export const useConfirmStore = defineStore('confirms', () => {
     counts.pending = Math.max(0, counts.pending - removed)
     board.value = { ...board.value, items: remaining, counts }
     history.value = [...items, ...history.value.filter(i => !seqs.has(i.seq))]
+    // 接口返回的是全文：先记进详情缓存。随后的校准拉取换成瘦身版时，更新时间对得上就直接用它，展开回看不必再取一遍
+    const primed = { ...details.value }
+    for (const it of items) primed[it.seq] = it
+    details.value = primed
   }
 
   async function answer(ref: string, options: string[], note?: string, custom?: string): Promise<ConfirmItem> {
@@ -225,6 +280,9 @@ export const useConfirmStore = defineStore('confirms', () => {
     pendingCount,
     timelineItems,
     timelineSeqIndex,
+    details,
+    detailErrors,
+    ensureDetail,
     watchWorkflow,
     load,
     onServerEvent,

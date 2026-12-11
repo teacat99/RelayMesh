@@ -169,9 +169,11 @@ func TestLauncherSaveValidatesAndNormalizesHostCode(t *testing.T) {
 
 func TestLauncherLimitAndDelete(t *testing.T) {
 	e := newTestEnv(t)
+	e.store.SetTerminalLauncherLimit(4) // 安全阀调小（只改这个测试自己的库，不串扰并行的测试）：错误路径不必真的建几百条（默认值与 500 条的行为见 store 包的测试）
+	limit := e.store.TerminalLauncherLimit()
 	hdr := e.admin()
 	login := []string{"Authorization", humanAuth(testUser)}
-	for i := 0; i < store.MaxTerminalLaunchers; i++ {
+	for i := 0; i < limit; i++ {
 		res := e.call("PUT", fmt.Sprintf("/api/v1/terminal/launchers/n-%d", i), launcherBody(fmt.Sprintf("预设 %d", i), "ls"), hdr...)
 		if res.Status != 200 {
 			t.Fatalf("第 %d 条应能保存: %d %s", i, res.Status, res.Raw)
@@ -189,13 +191,13 @@ func TestLauncherLimitAndDelete(t *testing.T) {
 	if res := e.call("DELETE", "/api/v1/terminal/launchers/n-0", nil, login...); res.Status != http.StatusForbidden || res.str("code") != "unlock_required" {
 		t.Fatalf("没有解锁不应能删除: %d %s", res.Status, res.Raw)
 	}
-	if got := launchersOf(t, e); len(got) != store.MaxTerminalLaunchers {
+	if got := launchersOf(t, e); len(got) != limit {
 		t.Fatalf("被拒绝的删除不应生效: %d", len(got))
 	}
 	if res := e.call("DELETE", "/api/v1/terminal/launchers/n-0", nil, hdr...); res.Status != 200 {
 		t.Fatalf("解锁后应可删除: %d %s", res.Status, res.Raw)
 	}
-	if got := launchersOf(t, e); len(got) != store.MaxTerminalLaunchers-1 {
+	if got := launchersOf(t, e); len(got) != limit-1 {
 		t.Fatalf("应少了一条: %d", len(got))
 	}
 	logs := e.auditEvents(EvLauncherDelete)

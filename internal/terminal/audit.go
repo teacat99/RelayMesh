@@ -42,7 +42,12 @@ const (
 	EvSessionsLost      = "sessions_lost"       // 守护进程重启后报告：有会话已不存在（含原因）
 	EvRecordRead        = "record_read"         // 人类查看了某个会话在主机上的记录（只记录谁看了哪个会话，不含内容）
 	EvRecordDownload    = "record_download"     // 人类下载了某个会话的记录
-	EvRecordPolicy      = "record_policy"       // 修改主机的录制策略
+	EvAgentLogRead      = "agent_log_read"      // 人类在 Web 上读取了某台主机的设备日志（#427）：只记谁、哪台主机、来源、行数与结果（被拒绝 / 超时也记），绝不含日志内容
+	EvRecordPolicy      = "record_policy"       // 修改主机的录制策略（含界面上改「终端记录保留天数」：详情 record_days=N / default）
+	EvRunRetention      = "run_retention"       // 修改「模型运行记录保留天数」（#363）：详情里是新天数与按它现在会进入清理范围的条数
+	EvRecordEncrypt     = "record_encrypt"      // 在界面里开启 / 关闭 / 恢复默认「记录加密」开关（#363）：只记新状态与密钥是否可用，绝不含密钥
+	EvRunPrune          = "run_prune"           // 手动清理 Hub 库里已结束的模型运行记录（#363）：详情里是截止时间与实际删除条数
+	EvAgentRunLimits    = "agent_run_limits"    // 修改「运行频率限额」的六项（#385）：智能体发起的运行四项 + GUI 唤醒每日次数 + 自动续跑次数；详情是保存之后六项的覆盖值，没设置过的写 default
 	EvLifecycle         = "lifecycle_changed"   // 修改主机默认或某个会话的生命周期（永久保持 / 空闲回收）
 	EvLauncherSave      = "launcher_save"       // 新建或修改了终端启动预设（只记预设编号与主机，不含命令内容——命令里可能带令牌）
 	EvLauncherDelete    = "launcher_delete"     // 删除了终端启动预设
@@ -64,6 +69,7 @@ const (
 	EvAutoUpgradeOK       = "agent_auto_upgrade_ok"       // 升级完成：主机带着新版本重新上线了
 	EvAutoUpgradeFail     = "agent_auto_upgrade_fail"     // 升级失败（原因代码与说明在详情里，含发布签名验证失败）
 	EvAutoUpgradeRollback = "agent_auto_upgrade_rollback" // 新版本没有连上服务端，已自动还原成旧版本
+	EvAutoUpgradeSet      = "agent_auto_upgrade_set"      // 管理员在 Web 上远程设置某台主机的自动升级模式（#362）：谁、哪台主机、请求的模式、原模式与结果（含 Agent 的拒绝原因）
 
 	// 模型执行（M6）。命令文本与输出从不写入审计，只记录谁在哪台主机上做了什么类型的事。
 	EvExecStart   = "exec_start"       // 模型发起一次运行（含需批准模式下提交的请求）

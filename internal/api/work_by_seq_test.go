@@ -91,13 +91,17 @@ func TestWorkItemBySeqREST(t *testing.T) {
 	}
 
 	// ③ 已暂缓 / 已结束的任务照样取得到（任务页的默认清单里没有它们，深链不能依赖清单）
-	if r := call("PUT", "/api/v1/work-items/"+strconv.Itoa(idA2), map[string]any{"state": "shelved", "progress": "等用户另行安排"}); r.Code != http.StatusOK {
+	// 置暂缓必须写明怎么回来（#424）：没写被拒（400，写明出路），写了恢复条件才行，并随任务带回。
+	if r := call("PUT", "/api/v1/work-items/"+strconv.Itoa(idA2), map[string]any{"state": "shelved", "progress": "等用户另行安排"}); r.Code != http.StatusBadRequest || !strings.Contains(r.Raw, "怎么回来") {
+		t.Fatalf("置暂缓没写恢复条件应 400 并说明: %d %s", r.Code, r.Raw)
+	}
+	if r := call("PUT", "/api/v1/work-items/"+strconv.Itoa(idA2), map[string]any{"state": "shelved", "progress": "等用户另行安排", "resume_when": "用户安排排期后"}); r.Code != http.StatusOK {
 		t.Fatalf("置暂缓: %d %s", r.Code, r.Raw)
 	}
 	r := get("wf-a", 2)
 	want(r, idA2, 2, "甲二")
-	if it := itemOf(t, r); it["state"] != "shelved" {
-		t.Fatalf("暂缓的任务应照常取到: %v", it)
+	if it := itemOf(t, r); it["state"] != "shelved" || it["resume_when"] != "用户安排排期后" {
+		t.Fatalf("暂缓的任务应照常取到，并带着恢复条件: %v", it)
 	}
 
 	// ④ 这张板上没有这个序号：404 并说清楚

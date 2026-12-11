@@ -225,7 +225,7 @@ type WakeResult struct {
 	Vars     sessionprompt.Vars
 }
 
-// ResolveWakeTemplate 按分层选出模板。hasWorkflow 影响内置默认的写法（见 sessionprompt.Builtin）。
+// ResolveWakeTemplate 按分层选出模板。hasWorkflow 原样传给 sessionprompt.Builtin（v3 起内置默认不随它变化，见那里的说明）。
 // 网页启动提示词的内置默认不在这里（它由 WebWorkflowStartPrompt 生成），builtin 层返回空串，由调用方兜底。
 func (s *Store) ResolveWakeTemplate(ctx context.Context, kind sessionprompt.Kind, workflowID, presetBody string, hasWorkflow bool) (string, WakeLayer) {
 	if body := strings.TrimSpace(presetBody); body != "" {
@@ -246,6 +246,44 @@ func (s *Store) ResolveWakeTemplate(ctx context.Context, kind sessionprompt.Kind
 		return g, WakeLayerGlobal
 	}
 	return sessionprompt.Builtin(kind, hasWorkflow), WakeLayerBuiltin
+}
+
+// WakeSession 是一个工作流编号对应的会话，在「唤醒词」这件事上的现状（#410，Q360）。
+//
+// 预设留空提示词时，是按它自己绑定的工作流编号去找会话模板的。编号对应的会话，和用户在常驻页里写唤醒词的那个会话不是同一个时
+// （同一个目录常常有「网页新建的会话」「启用 Agent 建的会话」「SDK 预设绑的会话」好几个），界面上只会看到「内置默认」，
+// 很难看出是绑到了另一个会话。表单据此写明「留空时跟随的是哪一个会话、它有没有自己写这一格」。
+type WakeSession struct {
+	WorkflowID string `json:"workflow_id"`
+	// Title 取这个工作流最近一条会话的标题（与 %title 变量同源）；没有会话时为空。
+	Title string `json:"title"`
+	// Known 表示 Hub 里有没有这个编号的会话（或它已经写过自己的模板）；没有可能是编号写错了，也可能是智能体还没用它报到过。
+	Known bool `json:"known"`
+	// OwnResume / OwnNew：会话自己写了「续聊」「新开对话」这两格模板吗；空白 = 没写 = 往下用全局覆盖或内置默认。
+	OwnResume bool `json:"own_resume"`
+	OwnNew    bool `json:"own_new"`
+}
+
+// WakeSessionOf 读一个工作流编号对应的会话现状。编号为空返回只有零值的结构；读不出来一律当「没有」，不报错
+// （它只给界面写提示用，不能因为它让预览失败）。
+func (s *Store) WakeSessionOf(ctx context.Context, workflowID string) WakeSession {
+	wf := strings.TrimSpace(workflowID)
+	out := WakeSession{WorkflowID: wf}
+	if wf == "" {
+		return out
+	}
+	var brief model.FeedbackSession
+	if err := s.db.WithContext(ctx).Select("title").Where("workflow_id = ?", wf).Order("created_at DESC").Limit(1).Take(&brief).Error; err == nil {
+		out.Title, out.Known = strings.TrimSpace(brief.Title), true
+	}
+	if row, err := s.GetWorkflowPrompt(ctx, wf); err == nil {
+		out.OwnResume = strings.TrimSpace(row.WakeResume) != ""
+		out.OwnNew = strings.TrimSpace(row.WakeNew) != ""
+		if out.OwnResume || out.OwnNew {
+			out.Known = true
+		}
+	}
+	return out
 }
 
 // RenderWake 一步到位：选模板、现算「现状」变量、渲染。出错一律宽容（变量缺了显示「（暂无）」），
@@ -325,7 +363,7 @@ func (s *Store) fillWakeLive(ctx context.Context, v *sessionprompt.Vars, wf stri
 		v.Inbox = strconv.Itoa(sum.Unread)
 	}
 
-	if tasks, total := s.gateTasks(ctx, wf, 5); total > 0 {
+	if tasks, total, err := s.gateTasks(ctx, wf, 5); err == nil && total > 0 {
 		var parts []string
 		for _, t := range tasks {
 			parts = append(parts, "#"+strconv.Itoa(t.Seq))

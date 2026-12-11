@@ -1,4 +1,4 @@
-import type { HostView, LauncherRunPlan, LauncherRunView, TerminalLauncher } from '../../api/terminal'
+import type { HostView, LauncherRunPlan, LauncherRunView, LauncherSDK, TerminalLauncher } from '../../api/terminal'
 import { relativeTime, runLimitText } from './format'
 import { effectiveAfterNew, effectiveSource, hostReadiness } from './launcher'
 
@@ -217,17 +217,21 @@ export function runSummary(l: Pick<TerminalLauncher, 'run'>): string {
   if (!r) return ''
   const parts: string[] = []
   const source = effectiveSource(r)
+  const sdk = r.engine === 'sdk'
+  // 没固定编号的「指定会话」：CLI 接工作流里最近汇报的对话；SDK 只认自己建的对话，接工作流里 SDK 记着的那个（#396）。
   if (r.conversation_id) parts.push(`固定对话 ${r.conversation_id.slice(0, 8)}`)
-  else if (source === 'continue') parts.push('最近会话（接着目录里 Cursor CLI 认的最近对话）')
+  else if (source === 'continue') parts.push(sdk ? '最近会话（接着目录里垫片认的最近 SDK 对话）' : '最近会话（接着目录里 Cursor CLI 认的最近对话）')
   else if (source === 'new' && r.workflow_id) {
     switch (effectiveAfterNew(r)) {
       case 'stay': parts.push('新会话（每次运行都新开对话）'); break
       case 'continue': parts.push('新会话（第一次新开，成功后自动切成最近会话）'); break
       default: parts.push(`第一次新开对话，之后接着工作流 ${r.workflow_id} 里的对话`)
     }
-  } else if (r.workflow_id) parts.push(`工作流 ${r.workflow_id} 里最近的对话`)
+  } else if (r.workflow_id) parts.push(sdk ? `工作流 ${r.workflow_id} 里 SDK 记着的对话` : `工作流 ${r.workflow_id} 里最近的对话`)
   if (r.model) parts.push(r.model)
-  parts.push(r.posture === 'force' ? '放开全部命令（--force）' : '只放行白名单内的操作')
+  // SDK 垫片不看 --force / 白名单（SDK 自己没有这套权限姿态），写出来会误导；改写 SDK 专属开关里被改过的那几项（#384）。
+  if (sdk) parts.push(...sdkOptionParts(r.sdk))
+  else parts.push(r.posture === 'force' ? '放开全部命令（--force）' : '只放行白名单内的操作')
   // 设了最长运行时间才写（没设就是 7 天，不是你的选择，不占位置）。
   const limit = runLimitText((r.max_run_minutes ?? 0) * 60)
   if (limit) parts.push(`最长运行 ${limit}`)
@@ -243,6 +247,9 @@ export function runSummary(l: Pick<TerminalLauncher, 'run'>): string {
 /** 点「运行」成功之后弹出的提示。 */
 export function runNotice(plan: LauncherRunPlan): { title: string; description: string } {
   const lines: string[] = []
+  // 引擎不同，说的程序与「接到哪个对话由谁决定」也不同（#384）；CLI 的文案与以前一个字都不变。
+  const product = plan.engine === 'sdk' ? 'Cursor SDK' : 'Cursor CLI'
+  const decider = plan.engine === 'sdk' ? 'SDK 垫片' : 'CLI'
   if (plan.run_state === 'awaiting_approval') {
     lines.push('这台主机的执行模式是「需批准」：到 ExecMesh 的运行记录里批准后才会开始。')
   } else if (plan.new_conversation) {
@@ -252,9 +259,9 @@ export function runNotice(plan: LauncherRunPlan): { title: string; description: 
       : plan.after_new === 'continue'
         ? '运行成功之后，预设会自动切换成「最近会话」'
         : '之后再点「运行」都接着它，不会再新开'
-    lines.push(`在主机上新开了一个 Cursor CLI 对话（不打开终端）：它会带着工作流编号接入，${after}；结果会显示在这条预设下面，聊天里也会有记录。`)
+    lines.push(`在主机上新开了一个 ${product} 对话（不打开终端）：它会带着工作流编号接入，${after}；结果会显示在这条预设下面，聊天里也会有记录。`)
   } else if (plan.continue) {
-    lines.push('在主机上接着这个目录里最近的 Cursor CLI 对话运行一次（--continue，不打开终端）：接到哪个对话由 CLI 决定，实际接上的对话会写在运行记录里；结果会显示在这条预设下面，聊天里也会有记录。')
+    lines.push(`在主机上接着这个目录里最近的 ${product} 对话运行一次（--continue，不打开终端）：接到哪个对话由 ${decider} 决定，实际接上的对话会写在运行记录里；结果会显示在这条预设下面，聊天里也会有记录。`)
   } else {
     lines.push('在主机上接着原对话运行一次（不打开终端）；结果会显示在这条预设下面，聊天里也会有记录。')
   }
@@ -262,11 +269,68 @@ export function runNotice(plan: LauncherRunPlan): { title: string; description: 
   if (typeof plan.max_run_seconds === 'number' && plan.max_run_seconds > 0 && plan.max_run_seconds < DEFAULT_RUN_LIMIT_SEC) {
     lines.push(`这次运行最长 ${runLimitText(plan.max_run_seconds)}，到点会被强制结束。`)
   }
+  // Key 由 Hub 保管（#384 二期）：说清给主机的是一次性票据、不是 Key 本身；主机上的 Key（默认）一个字都不加
+  if (plan.key_hub) lines.push('Cursor API Key 由 Hub 保管：这次运行给垫片的是一张一次性票据（命令里没有 Key 本身），垫片凭它现取 Key、只放内存。')
   for (const w of plan.warnings ?? []) lines.push(w)
   return {
     title: plan.run_state === 'awaiting_approval' ? `「${plan.name}」等待批准` : `已开始运行「${plan.name}」`,
     description: lines.join('\n'),
   }
+}
+
+/** SDK 预设里被改过的开关，各一句人话（默认值不写，不占位置）；清单的一句话说明与方案预览都用它（#384）。 */
+export function sdkOptionParts(s: LauncherSDK | undefined): string[] {
+  const out: string[] = []
+  if (!s) return out
+  if (s.mode === 'plan') out.push('规划模式（只出方案、不改文件）')
+  if (s.settings === false) {
+    // 设置层关着时垫片才转发 MCP、「MCP 转发」才起作用；开着时 MCP 由设置层决定，预设里存着的范围不写出来（#384 Q331 a）。
+    if (s.mcp === 'workflow') out.push('MCP 只转 RelayMesh')
+    else if (s.mcp === 'off') out.push('不转 MCP')
+    out.push('不加载 Cursor 设置层（用户级 hook 不触发）')
+  }
+  if (s.sub_agents) out.push('允许子 Agent')
+  if (s.max) out.push('Max 变体')
+  if (s.model_params?.length) out.push(`模型参数 ${s.model_params.join(' ')}`)
+  if (s.name) out.push(`智能体名「${s.name}」`)
+  // 桥内存上限（#400）：只写改过的（与默认相同的不会存进来）；0 = 不限。
+  if (typeof s.rss_limit_mb === 'number') out.push(s.rss_limit_mb === 0 ? '桥内存不限' : `桥内存上限 ${s.rss_limit_mb} MB`)
+  // Cursor API Key 的来源（#384 二期）：只有选了「Hub 保管」才写（主机上的 Key 是默认，不占位置）
+  if (s.key_source === 'hub') out.push('Cursor API Key 由 Hub 保管')
+  return out
+}
+
+/** 内存数字的口语写法：不到 1 GB 写 MB（取整），再大写 GB（一位小数）。 */
+export function fmtMegabytes(mb: number): string {
+  if (!Number.isFinite(mb) || mb < 0) return '—'
+  return mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${Math.round(mb)} MB`
+}
+
+/**
+ * 运行的资源现状一行：「内存 350 MB · 5 个进程 · CPU 3% · 峰值 436 MB」，CLI 运行（#407）再加「对话存储 37 MB」，label 说明是实时的还是结束前最后一次。
+ * SDK 运行（#384）：垫片采样；进行中但还没采到第一次时给一句等待说明；已结束又没有数据（非 Linux 主机不采样）返回 null。
+ * CLI 运行（#407）：主机守护进程采样（预设开了「记录资源占用」）；有数据（运行输出里有资源行）就显示，与预设现在的开关无关；
+ * 没数据时，只有预设开着采样（opts.sampling）且运行还在进行才给等待说明，其余返回 null——没开采样的预设一行都不多。
+ */
+export function sdkResourceInfo(v: Pick<LauncherRunView, 'engine' | 'sdk' | 'active'>, opts?: { sampling?: boolean }): { label: string; text: string } | null {
+  const sdkRun = v.engine === 'sdk'
+  const s = v.sdk
+  if (!s) {
+    if (!v.active || !(sdkRun || opts?.sampling)) return null
+    return {
+      label: '资源',
+      text: sdkRun ? '等待垫片的第一次采样（只有 Linux 主机采样）' : '等待主机的第一次采样（只有 Linux 主机、且主机上的 Agent 已升级到带资源采样的版本才采样）',
+    }
+  }
+  const parts = [`内存 ${fmtMegabytes(s.rss_mb)}`, `${s.procs} 个进程`, `CPU ${Number.isFinite(s.cpu_pct) ? Math.round(s.cpu_pct) : 0}%`]
+  if (s.peak_mb && s.peak_mb > 0) parts.push(`峰值 ${fmtMegabytes(s.peak_mb)}`)
+  if (s.store_mb && s.store_mb > 0) parts.push(`对话存储 ${fmtMegabytes(s.store_mb)}`)
+  return { label: v.active && s.live ? '实时' : '最后一次', text: parts.join(' · ') }
+}
+
+/** 资源一行的开头：「资源（实时）」；等待采样时 label 就是「资源」，不再套括号。 */
+export function sdkResourceHead(label: string): string {
+  return label === '资源' ? '资源' : `资源（${label}）`
 }
 
 /** 进行中的运行每隔多久读一次现状 / 没有进行中的运行时多久读一次（别处点的运行、或运行已结束要跟上）。 */
@@ -324,6 +388,77 @@ export function othersSummary(others: readonly LauncherRunView[]): string {
 /** 能不能取消：还没结束的（含待批准）都可以；结束了的没有什么可取消。 */
 export function otherRunCancellable(o: LauncherRunView): boolean {
   return o.active
+}
+
+// ---------- 停止一次进行中的预设运行（#408） ----------
+// 会话页底部的「停止」与预设清单里「运行中…」旁的「停止」共用这一套：两步确认（点一下变「确认停止」，几秒内再点才发出），
+// 发出后按钮写「停止中…」，直到这次运行不再进行（主机收到停止信号、让智能体收尾、再回报结束要几秒；SDK 引擎的运行会先让
+// 垫片有序收尾，主机离线时要等它重连才会送达）。停止只结束这一次运行：对话本身没有结束，之后可以再点「运行」接着聊。
+
+/** 第一次点「停止」之后，这么久内没有再点就恢复原样（与「其他非交互运行」的取消同一个节奏）。 */
+export const STOP_ARM_MS = 4000
+/** 发出停止之后，按钮最久写这么久「停止中…」：主机收尾要几秒；主机离线时可能一直等不到，不能让按钮一直灰着。 */
+export const STOPPING_MAX_MS = 30_000
+
+export type StopPhase = 'idle' | 'armed' | 'stopping'
+
+/** 发出过停止的运行：运行编号 → 发出的时刻（毫秒）。 */
+export type StopRequests = Readonly<Record<string, number>>
+
+/** 登记一次停止；顺手清掉已经过了「停止中」上限的旧条目（它们不会再被用到）。 */
+export function withStopRequest(requests: StopRequests, runId: string, at: number): StopRequests {
+  const kept = Object.entries(requests).filter(([id, t]) => id !== runId && at - t < STOPPING_MAX_MS)
+  return { ...Object.fromEntries(kept), [runId]: at }
+}
+
+/** 撤销一次登记（请求没发出去时：按钮回到可点）。 */
+export function withoutStopRequest(requests: StopRequests, runId: string): StopRequests {
+  const { [runId]: _undone, ...rest } = requests
+  return rest
+}
+
+/** 能不能停：还没结束的（含待批准——那一种叫「撤回」）；结束了的没有什么可停。 */
+export function runStoppable(run: Pick<LauncherRunView, 'active'> | null | undefined): boolean {
+  return !!run?.active
+}
+
+/**
+ * 这次运行的「停止」按钮此刻在哪一步：发出过停止、还没过 STOPPING_MAX_MS = 停止中；
+ * 点过第一下、还没确认 = 待确认；其余 = 平常。已经过了上限的「停止中」回到平常（可以再点一次）。
+ */
+export function stopPhase(runId: string, armedId: string, requests: StopRequests, nowMs: number): StopPhase {
+  const at = requests[runId]
+  if (at !== undefined && nowMs - at < STOPPING_MAX_MS) return 'stopping'
+  return armedId === runId ? 'armed' : 'idle'
+}
+
+/** 待批准的运行还没开始执行，停止它叫「撤回」。 */
+const withdrawing = (state: string): boolean => state === 'awaiting_approval'
+
+/** 按钮上的字。 */
+export function stopButtonText(phase: StopPhase, state: string): string {
+  const verb = withdrawing(state) ? '撤回' : '停止'
+  if (phase === 'stopping') return `${verb}中…`
+  if (phase === 'armed') return `确认${verb}`
+  return verb
+}
+
+/** 按钮的悬停提示：说清会发生什么、对话本身会怎样。 */
+export function stopButtonTitle(phase: StopPhase, state: string, engine?: string): string {
+  if (withdrawing(state)) {
+    return phase === 'armed' ? '再点一次确认撤回；几秒内不点就恢复' : phase === 'stopping' ? '正在撤回…' : '撤回这次待批准的运行：它不会再执行'
+  }
+  if (phase === 'armed') return '再点一次确认停止这次运行；几秒内不点就恢复'
+  if (phase === 'stopping') {
+    return `已请求停止，等主机回报结束（${engine === 'sdk' ? 'SDK 运行会先有序收尾，' : ''}通常几秒；主机离线时要等它重连）`
+  }
+  return '停止这次运行：主机会终止它。对话本身不受影响，之后可以再点「运行」接着聊'
+}
+
+/** 发出停止后的提示：说清接下来会怎样。 */
+export function stopNotice(state: string): { title: string; description: string } {
+  if (withdrawing(state)) return { title: '已撤回', description: '这次待批准的运行不会再执行；对话本身不受影响，之后可以再点「运行」接着聊。' }
+  return { title: '已请求停止', description: '主机收到后会终止这次运行；结束后可以再点「运行」接着聊。' }
 }
 
 /**

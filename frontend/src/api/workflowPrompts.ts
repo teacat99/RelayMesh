@@ -13,6 +13,55 @@ export interface ResidentRevision {
   created_at: string
 }
 
+/** 授权规则的一个历史版本（#388）：text 为空表示那一版是「恢复默认」。 */
+export interface AuthRevision {
+  id: number
+  rev: number
+  text: string
+  level?: 'L0' | 'L1'
+  actor?: string
+  created_at: string
+}
+
+/** 会话授权里「默认版本」：工作流选用的档位（没选则默认档位）。 */
+export interface AuthBase {
+  id: number
+  name: string
+  level: 'L0' | 'L1'
+  rules: string
+  is_default: boolean
+  /** 工作流自己选的档位编号；0 = 没选、跟随默认档位。 */
+  selected_id: number
+}
+
+/** 回执里 auth: 行此刻的样子（已套上自定义覆盖）。 */
+export interface AuthEffective {
+  name: string
+  level: 'L0' | 'L1'
+  rules: string
+  /** auth: 行原文（含前缀）。 */
+  line: string
+  /** 规则太长，回执里被截断了。 */
+  cut: boolean
+}
+
+/** 会话自己的授权规则（#388）：档位是默认版本，这里是自定义覆盖与它的历史。 */
+export interface WorkflowAuthView {
+  /** 有自定义覆盖（rules 不为空）。 */
+  custom: boolean
+  rules: string
+  level: '' | 'L0' | 'L1'
+  /** 自定义的版本号；0 表示从没自定义过。 */
+  rev: number
+  /** 自定义规则的字数上限与 auth: 行整行的字数上限（以服务端为准）。 */
+  max: number
+  line_max: number
+  base: AuthBase
+  effective: AuthEffective
+  /** 最近的历史版本，新的在前（服务端只留最近 10 个）。 */
+  revisions: AuthRevision[]
+}
+
 /** 某个工作流的常驻提示词设置。 */
 export interface WorkflowPromptsView {
   workflow_id: string
@@ -36,6 +85,8 @@ export interface WorkflowPromptsView {
   wake_new?: string
   /** 唤醒词模板的字数上限（以服务端为准）。 */
   wake_max?: number
+  /** 会话自己的授权规则（#388）。老版 Hub 没有这一项（界面据此降级成只显示档位）。 */
+  auth?: WorkflowAuthView
 }
 
 /** 保存唤醒词模板时要改的项：只带有变化的，空串 = 清除（回到全局覆盖 / 内置默认）。 */
@@ -53,6 +104,20 @@ export interface ResidentPreview {
   max: number
   /** 保存之后会得到的版本号（文字没变就是当前版本）。 */
   rev: number
+}
+
+/** 授权规则的预览：智能体在回执里实际看到的 auth: 行（服务端用与回执同一个函数生成）。 */
+export interface AuthPreview {
+  effective: AuthEffective
+  /** 整理之后的规则与等级（规则为空 = 恢复默认，等级沿用现有）。 */
+  rules: string
+  level: '' | 'L0' | 'L1'
+  empty: boolean
+  length: number
+  max: number
+  /** 保存之后会得到的版本号（内容没变就是当前版本）。 */
+  rev: number
+  changed: boolean
 }
 
 function base(workflowId: string): string {
@@ -80,6 +145,36 @@ export const workflowPromptsApi = {
   async preview(workflowId: string, resident: string): Promise<ResidentPreview> {
     const { data } = await api.post<ResidentPreview>(`${base(workflowId)}/preview`, { resident })
     return data
+  },
+
+  /**
+   * 保存这个会话的自定义授权（#388）：rules 为空串 = 恢复默认（回到所选档位）；level 缺省时沿用现有自定义的等级。
+   * 内容没变不涨版本（changed=false）；超过上限 / 等级不对后端返回 400 并写明原因。
+   */
+  async saveAuth(
+    workflowId: string,
+    rules: string,
+    level?: 'L0' | 'L1',
+  ): Promise<{ prompts: WorkflowPromptsView; changed: boolean }> {
+    const body: { auth_rules: string; auth_level?: string } = { auth_rules: rules }
+    if (level) body.auth_level = level
+    const { data } = await api.put<{ prompts: WorkflowPromptsView; changed: boolean }>(base(workflowId), body)
+    return { prompts: data.prompts, changed: !!data.changed }
+  },
+
+  async previewAuth(workflowId: string, rules: string, level?: 'L0' | 'L1'): Promise<AuthPreview> {
+    const body: { auth_rules: string; auth_level?: string } = { auth_rules: rules }
+    if (level) body.auth_level = level
+    const { data } = await api.post<AuthPreview>(`${base(workflowId)}/auth/preview`, body)
+    return data
+  },
+
+  /** 把授权历史里某个版本的规则与等级存成新的当前版本（空规则的版本就是恢复默认）。 */
+  async restoreAuth(workflowId: string, revisionId: number): Promise<{ prompts: WorkflowPromptsView; changed: boolean }> {
+    const { data } = await api.post<{ prompts: WorkflowPromptsView; changed: boolean }>(`${base(workflowId)}/auth/restore`, {
+      revision_id: revisionId,
+    })
+    return { prompts: data.prompts, changed: !!data.changed }
   },
 
   /** 把某个历史版本的文字存成新的当前版本（版本号继续往前走，不会改写历史）。 */

@@ -144,6 +144,100 @@ func TestGoStop_OnlyOnceAndOnlyWhenCompleted(t *testing.T) {
 	}
 }
 
+// 收尾追问（#376）：新版 Hub 在回复里给 stop_followup，hook 只听它的——文案、轮数都由服务端按收尾判定决定。
+func TestGoStop_FollowsServerFollowupAcrossRounds(t *testing.T) {
+	s := newGoSandbox(t)
+	round1 := map[string]any{"message": "第一轮：还有任务没做完", "round": 1, "max_rounds": 2, "reason": "pending"}
+	round2 := map[string]any{"message": "最后一次提醒", "round": 2, "max_rounds": 2, "reason": "pending"}
+	f := newFakeMCP(t, map[string]any{"unread": 0, "stop_followup": round1})
+	s.config(map[string]any{"workflow_id": "wf-1", "mcp_url": f.url()})
+
+	out := s.run(s.project, stopPayload(s.project, "completed", 0), tokenEnv(), "stop").json(t)
+	if out["followup_message"] != round1["message"] || len(out) != 1 {
+		t.Fatalf("第一轮应按服务端文案拦一次: %v", out)
+	}
+	f.mu.Lock()
+	f.peek = map[string]any{"unread": 0, "stop_followup": round2}
+	f.mu.Unlock()
+	out = s.run(s.project, stopPayload(s.project, "completed", 1), tokenEnv(), "stop").json(t)
+	if out["followup_message"] != round2["message"] || len(out) != 1 {
+		t.Fatalf("第二轮（最后一次提醒）也应拦: %v", out)
+	}
+	hits := f.hits()
+	for i, want := range []float64{0, 1} {
+		args := hits[i].args()
+		if args["loop_count"] != want || args["source"] != "hook" || args["agent_event"] != "stop" {
+			t.Fatalf("第 %d 次 stop 要把已追问次数交给服务端: %v", i+1, args)
+		}
+	}
+}
+
+// 服务端说「这次不拦」（message 为空）就不拦，即使回复里还带着旧口径的 unread / stop_message。
+func TestGoStop_ServerFollowupOverridesLegacyFields(t *testing.T) {
+	s := newGoSandbox(t)
+	f := newFakeMCP(t, map[string]any{
+		"unread": 2, "stop_message": stopMsg,
+		"stop_followup": map[string]any{"message": "", "round": 3, "max_rounds": 2, "exhausted": true},
+	})
+	s.config(map[string]any{"workflow_id": "wf-1", "mcp_url": f.url()})
+	if out := s.run(s.project, stopPayload(s.project, "completed", 0), tokenEnv(), "stop").json(t); len(out) != 0 {
+		t.Fatalf("服务端没给追问文案时不拦: %v", out)
+	}
+}
+
+// 没被追问过的第一次 stop（payload 没带 loop_count）按 0 处理；被中断 / 出错的轮不追问也不带 loop_count；
+// 客户端硬上限：已追问 3 次起无论服务端说什么都不拦。
+func TestGoStop_FollowupGuards(t *testing.T) {
+	s := newGoSandbox(t)
+	ask := map[string]any{"message": "还有事", "round": 1, "max_rounds": 2, "reason": "pending"}
+	f := newFakeMCP(t, map[string]any{"unread": 0, "stop_followup": ask})
+	s.config(map[string]any{"workflow_id": "wf-1", "mcp_url": f.url()})
+
+	noLoop := `{"hook_event_name":"stop","status":"completed","workspace_roots":["` + s.project + `"]}`
+	if out := s.run(s.project, noLoop, tokenEnv(), "stop").json(t); out["followup_message"] != "还有事" {
+		t.Fatalf("没带 loop_count 按第一次处理: %v", out)
+	}
+	for _, c := range []struct{ name, status string }{{"用户中止", "aborted"}, {"出错", "error"}} {
+		if out := s.run(s.project, stopPayload(s.project, c.status, 0), tokenEnv(), "stop").json(t); len(out) != 0 {
+			t.Fatalf("%s 不应拦: %v", c.name, out)
+		}
+	}
+	if out := s.run(s.project, stopPayload(s.project, "completed", maxStopLoops), tokenEnv(), "stop").json(t); len(out) != 0 {
+		t.Fatalf("客户端硬上限之后不应再拦: %v", out)
+	}
+	hits := f.hits()
+	if len(hits) != 4 {
+		t.Fatalf("四次 stop 都要汇报: %d", len(hits))
+	}
+	if hits[0].args()["loop_count"] != float64(0) {
+		t.Fatalf("没带 loop_count 的第一次应交 0: %v", hits[0].args())
+	}
+	for i := 1; i < 4; i++ {
+		if _, has := hits[i].args()["loop_count"]; has {
+			t.Fatalf("不会被拦的 stop 不请服务端决定追问（第 %d 次）: %v", i+1, hits[i].args())
+		}
+	}
+}
+
+// 客户端硬上限用字面值写（不引用常量，免得常量一改测试跟着变）：轮数由服务端定，loop_count 0、1、2 都照服务端说的拦；
+// 但无论服务端说什么，loop_count 到 3 起一律放行——这是不让编辑器掉进追问死循环的最后一道保险。
+func TestGoStop_ClientCapIsFixedAboveServerRounds(t *testing.T) {
+	s := newGoSandbox(t)
+	ask := map[string]any{"message": "还有事", "round": 1, "max_rounds": 2, "reason": "pending"}
+	f := newFakeMCP(t, map[string]any{"unread": 0, "stop_followup": ask})
+	s.config(map[string]any{"workflow_id": "wf-1", "mcp_url": f.url()})
+	for _, lc := range []int{0, 1, 2} {
+		if out := s.run(s.project, stopPayload(s.project, "completed", lc), tokenEnv(), "stop").json(t); out["followup_message"] != "还有事" {
+			t.Fatalf("loop_count=%d：客户端不替服务端提前收口，应照服务端说的拦：%v", lc, out)
+		}
+	}
+	for _, lc := range []int{3, 4, 29} {
+		if out := s.run(s.project, stopPayload(s.project, "completed", lc), tokenEnv(), "stop").json(t); len(out) != 0 {
+			t.Fatalf("loop_count=%d：硬上限之后不论服务端说什么都不再拦：%v", lc, out)
+		}
+	}
+}
+
 func TestGoStop_MissingStatusIsReportedAsCompleted(t *testing.T) {
 	s := newGoSandbox(t)
 	f := newFakeMCP(t, map[string]any{"unread": 0})

@@ -150,8 +150,20 @@ type AgentIngestInput struct {
 	Latest bool
 	// Conversation 为 true 表示「记到这个工作流里 ConversationID 这个对话的会话上」（不管它有没有结束）：
 	// Hub 读到非交互运行的输出时清楚自己在续哪个对话——最近活动的会话可能是另一个，这个对话也可能刚被 hook 记成了 ended。
-	// 同样不造新身份：这个对话还没有任何 hook 汇报过，就什么都不记（res.IdentityID 为 0）。
+	// 同样不造新身份：这个对话还没有任何 hook 汇报过，就什么都不记（res.IdentityID 为 0）——除非带了 Adopt（见下）。
 	Conversation bool
+	// Adopt 只对 Conversation 事件有意义（#409）：这个对话在状态核心里还没有任何会话——hook 没来得及汇报，或这台主机上的
+	// CLI 根本不汇报（那样对话的运行输出再多，状态也会一直停在「空闲」）——时，允许把会话建到「已经存在的」身份上：
+	// 项目目录一致、主机名在 Adopt.Hosts 里。仍然不造新身份；找不到这样的身份、或工作流已经绑定了别的目录，就什么都不记。
+	Adopt *AgentAdopt
+}
+
+// AgentAdopt 描述运行所在的位置，供运行输出的事件在对话没有会话时挂靠到已有的身份上。
+// 主机名在身份表里是 hook / MCP 汇报的名字（常是短名），而运行记录里是机器码：由调用方按主机清单解析出「这台主机在身份表里
+// 可能叫什么」（见 terminal 的 matchHosts，不猜、不做前缀匹配），这里只做精确匹配。
+type AgentAdopt struct {
+	Dir   string   // 运行的工作目录
+	Hosts []string // 候选主机名（身份表里的 host_name，精确匹配）
 }
 
 // AgentIngestResult 是 IngestAgentEvent 的结果。IdentityID 为 0 表示认不出身份（没有项目目录），什么都没记。
@@ -597,6 +609,60 @@ func shortID(id string) string {
 	return id
 }
 
+// adoptIdentityLocked 为「对话还没有任何会话」的运行输出事件找一个可以挂靠的已有身份（见 AgentIngestInput.Adopt）：
+// 项目目录一致、主机名在候选里，同一位置有几个身份就取最近有动静的。不造身份；找不到返回 ok=false。
+// 工作流已经绑定了另一个目录（最近一个带目录的汇报会话）时也不挂靠——运行在别处，不能凭它给工作流改绑项目
+// （身份决定工作流归属哪个项目，影响项目访问控制）。调用方持有 agent.mu。
+func (s *Store) adoptIdentityLocked(ctx context.Context, wf string, a AgentAdopt, now time.Time) (*agentIdentityEntry, bool, error) {
+	dir := normalizeProjectDir(a.Dir)
+	hosts := make([]string, 0, len(a.Hosts))
+	for _, h := range a.Hosts {
+		if h = strings.TrimSpace(h); h != "" {
+			hosts = append(hosts, h)
+		}
+	}
+	if dir == "" || len(hosts) == 0 {
+		return nil, false, nil
+	}
+	if b := s.agentBindingForLocked(ctx, wf, now); b.dir != "" && b.dir != dir {
+		return nil, false, nil
+	}
+	var row model.AgentIdentity
+	err := s.db.WithContext(ctx).Where("project_directory = ? AND host_name IN ?", dir, hosts).
+		Order("last_seen_at DESC, id DESC").Limit(1).Take(&row).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return s.identityEntryByIDLocked(ctx, row.ID, now)
+}
+
+// AgentIdentityHostsAt 返回身份表里在这个项目目录上出现过的主机名（去重，最近有动静的在前，最多 50 个）。
+// 运行输出的事件在对话没有会话时，调用方据此把「运行所在的主机」对到身份表里的名字（见 AgentAdopt）。
+func (s *Store) AgentIdentityHostsAt(ctx context.Context, dir string) ([]string, error) {
+	dir = normalizeProjectDir(dir)
+	if dir == "" {
+		return nil, nil
+	}
+	var names []string
+	if err := s.db.WithContext(ctx).Model(&model.AgentIdentity{}).
+		Where("project_directory = ? AND host_name <> ''", dir).
+		Order("last_seen_at DESC, id DESC").Limit(50).Pluck("host_name", &names).Error; err != nil {
+		return nil, err
+	}
+	seen := make(map[string]bool, len(names))
+	out := names[:0]
+	for _, n := range names {
+		if !seen[n] {
+			seen[n] = true
+			out = append(out, n)
+		}
+	}
+	return out, nil
+}
+
 // identityEntryByIDLocked 按身份编号取内存里的身份条目（没有就从库里恢复）。身份行不存在就 ok=false。调用方持有 agent.mu。
 func (s *Store) identityEntryByIDLocked(ctx context.Context, id uint, now time.Time) (*agentIdentityEntry, bool, error) {
 	for _, e := range s.agent.identities {
@@ -704,6 +770,7 @@ func (s *Store) IngestAgentEvent(ctx context.Context, in AgentIngestInput) (Agen
 		idEntry *agentIdentityEntry
 		err     error
 	)
+	adopted := false
 	switch {
 	case in.Conversation:
 		var ok bool
@@ -711,7 +778,14 @@ func (s *Store) IngestAgentEvent(ctx context.Context, in AgentIngestInput) (Agen
 			return res, nil
 		}
 		if idEntry, ok, err = s.conversationSessionLocked(ctx, wf, conv, ev.Received, claimed); !ok {
-			return res, err
+			if err != nil || in.Adopt == nil {
+				return res, err
+			}
+			// 这个对话还没有任何会话：挂靠到运行所在位置上已有的身份（见 AgentIngestInput.Adopt）。
+			if idEntry, ok, err = s.adoptIdentityLocked(ctx, wf, *in.Adopt, ev.Received); !ok {
+				return res, err
+			}
+			adopted = true
 		}
 	case in.Latest:
 		var ok bool
@@ -732,6 +806,20 @@ func (s *Store) IngestAgentEvent(ctx context.Context, in AgentIngestInput) (Agen
 	sess, serr := s.agentSessionLocked(ctx, idEntry.id, conv)
 	if serr != nil {
 		return res, serr
+	}
+	// 运行输出已经替这个对话挂靠建过会话（见 Adopt），hook 的汇报后到、又落在另一个身份上：折进运行建好的那一行，
+	// 不再给同一个对话建第二行——第二行会停在 hook 第一次汇报的状态（比如空闲）上，正是「运行有输出、状态却停在空闲」。
+	// 运行权威有效期间 hook 的汇报本来就只留记录，折进去之后照此办理。
+	if sess.id == 0 && ev.Source == agentstate.SourceHook && !in.Conversation && !in.Latest && conv != "" &&
+		m.runAuthorityLocked(wf, conv, ev.Received) {
+		if other, ok, oerr := s.conversationSessionLocked(ctx, wf, conv, ev.Received, claimed); ok && other.id != idEntry.id {
+			if osess, oserr := s.agentSessionLocked(ctx, other.id, conv); oserr == nil && osess.id != 0 {
+				idEntry, sess = other, osess
+				res.IdentityID = idEntry.id
+			}
+		} else if oerr != nil && err == nil {
+			err = oerr
+		}
 	}
 	// 认领者说了算：这个对话的会话如果建在了别的工作流名下，先归过来——下面的「运行权威」分支会提前返回，
 	// 不在这里纠正，会话就永远卡在原来的工作流里（#182 现场：hook 配置改绑之后，事件全被当作只留记录的汇报吞掉）。
@@ -819,6 +907,9 @@ func (s *Store) IngestAgentEvent(ctx context.Context, in AgentIngestInput) (Agen
 		}
 	}
 	res.SessionID = sess.id
+	if adopted && isNew && sess.id != 0 {
+		log.Printf("[agent] 对话 %s 的运行输出没有对应的会话（hook 没汇报过）：会话已挂靠到身份 #%d 上（主机、目录一致）", shortID(conv), idEntry.id)
+	}
 
 	m.ingested++
 	if m.ingested >= agentPruneEveryIngests || ev.Received.Sub(m.lastPrune) > agentPruneEvery {
@@ -1128,6 +1219,34 @@ func (s *Store) waitingYouWorkflows(ctx context.Context, workflows []string) (ma
 	return out, nil
 }
 
+// agentLiveEventTimes 返回内存里各会话最近一次被采纳的事件时间（会话 id → 时间），只含已经写过库的会话。
+// 没有写库的事件（被节流的思考心跳、折叠的轮询）只推进内存里的快照，所以读展示状态时要拿它盖掉库里略旧的 last_event_at。
+func (s *Store) agentLiveEventTimes() map[uint]time.Time {
+	m := &s.agent
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[uint]time.Time, len(m.sessions))
+	for _, e := range m.sessions {
+		if e.id != 0 && !e.snap.LastEventAt.IsZero() {
+			out[e.id] = e.snap.LastEventAt
+		}
+	}
+	return out
+}
+
+// agentRunLive 报告 Hub 此刻是否正在读这个对话的非交互运行输出（运行权威有效，监视协程每一轮都会续期）。
+// 展示状态用它挡住「事件静默满 2 小时就判离线」：运行还活着，只是工具开始到结束之间输出里没有行（#409）。
+func (s *Store) agentRunLive(wf, conv string, now time.Time) bool {
+	wf, conv = strings.TrimSpace(wf), strings.TrimSpace(conv)
+	if wf == "" || conv == "" {
+		return false
+	}
+	m := &s.agent
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.runAuthorityLocked(wf, conv, now)
+}
+
 // ListAgentSessions 返回会话的展示状态（最近有动静的在前）。now 由调用方给，便于测试。
 func (s *Store) ListAgentSessions(ctx context.Context, f AgentSessionFilter, now time.Time) ([]AgentSessionView, error) {
 	limit := f.Limit
@@ -1174,7 +1293,7 @@ func (s *Store) ListAgentSessions(ctx context.Context, f AgentSessionFilter, now
 		return nil, err
 	}
 
-	// 每个工作流只有「最近活动的那个会话」归屏幕信号（托管终端里跑的就是它）。
+	// 每个工作流只有「最近活动的那个会话」归屏幕信号（托管终端里跑的就是它），也只有它能拿 MCP 调用当活动证据（见下面的 mcpAlive）。
 	liveRow := map[string]uint{}
 	for _, r := range rows {
 		if r.WorkflowID == "" || r.State == string(agentstate.StateEnded) {
@@ -1185,8 +1304,13 @@ func (s *Store) ListAgentSessions(ctx context.Context, f AgentSessionFilter, now
 		}
 	}
 	th := agentstate.DefaultThresholds()
+	liveAt := s.agentLiveEventTimes()
 	out := make([]AgentSessionView, 0, len(rows))
 	for _, r := range rows {
+		// 思考心跳与折叠后的「等后台命令」轮询不写库（库里的 last_event_at 最多落后一次心跳，30 秒），展示要用内存里最新的。
+		if t, ok := liveAt[r.ID]; ok && t.After(r.LastEventAt) {
+			r.LastEventAt = t
+		}
 		id := byID[r.IdentityID]
 		var mcpAt time.Time
 		if id.LastMCPAt != nil {
@@ -1195,8 +1319,18 @@ func (s *Store) ListAgentSessions(ctx context.Context, f AgentSessionFilter, now
 		if t, ok := s.AgentLastActivity(r.WorkflowID); ok && t.After(mcpAt) {
 			mcpAt = t
 		}
+		// MCP 调用只证明「调它的那个会话」还活着（hook 静默期间 Agent 仍在调工具），不能给同一个工作流里的每个会话续命：
+		// 没收到 stop / session_end 的残留会话（子代理的 task-… 会话从不发，Cursor 窗口异常关闭也会留下）一旦靠别人的调用
+		// 一直「工作中」，预设运行的「已经有智能体在运行」检查就会永远拒绝（#384：残留 37 天的会话让 SDK 试用被 409 拦了五次）。
+		// 所以只有工作流里最近有动静的那个会话用它判活，其余会话（含没有工作流编号、分不出归属的旧行）按自己的事件时间判断
+		// （先卡住，满 2 小时离线）。展示用的 last_mcp_at 不变（它是身份层的事实）。
+		var mcpAlive time.Time
+		if liveRow[r.WorkflowID] == r.ID {
+			mcpAlive = mcpAt
+		}
 		in := agentstate.EvalInput{
-			Snap: snapshotFromRow(r), Now: now, LastMCPAt: mcpAt, WaitingYou: waiting[r.WorkflowID],
+			Snap: snapshotFromRow(r), Now: now, LastMCPAt: mcpAlive, WaitingYou: waiting[r.WorkflowID],
+			RunLive: s.agentRunLive(r.WorkflowID, r.ConversationID, now),
 		}
 		var scr *AgentScreenView
 		if liveRow[r.WorkflowID] == r.ID {

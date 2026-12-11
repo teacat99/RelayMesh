@@ -31,6 +31,7 @@ func setupWorkItemMCP(t *testing.T) (*Server, *[]workEvent) {
 		defer mu.Unlock()
 		*events = append(*events, workEvent{name, data})
 	})
+	srv.waitUnit = testWaitUnit // 这些用例只看回执内容，不量耗时：「阻塞到超时」不必真睡 1 秒（见 testWaitUnit）
 	return srv, events
 }
 
@@ -163,6 +164,9 @@ func TestWorkflowContextTaskListDefaultsAndFilters(t *testing.T) {
 		}
 		if kind != "" {
 			args["kind"] = kind
+		}
+		if state == "shelved" { // #424：置暂缓必须写明怎么回来
+			args["resume_when"] = "等排期"
 		}
 		call(args)
 	}

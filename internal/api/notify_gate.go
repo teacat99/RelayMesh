@@ -2,11 +2,11 @@ package api
 
 import (
 	"context"
-	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/teacat99/RelayMesh/v2/internal/deeplink"
 	"github.com/teacat99/RelayMesh/v2/internal/mcp"
 	"github.com/teacat99/RelayMesh/v2/internal/model"
 	"github.com/teacat99/RelayMesh/v2/internal/notify"
@@ -53,7 +53,7 @@ func (g *gateNotifier) NotifyRequest(s *model.FeedbackSession) {
 		SessionID:    s.ID,
 		Title:        projectTitle(s.ProjectDirectory, s.WorkflowID),
 		Preview:      s.Title, // 与升级前的浏览器通知一致：正文是这条请求的标题
-		DeepLink:     deepLinkTo(s.WorkflowID, s.ID),
+		DeepLink:     deeplink.Home(s.WorkflowID, s.ID),
 	}
 	g.gate.Publish(ev, func(notify.Event, notify.Decision) { g.ntfy.NotifyRequest(&snap) })
 }
@@ -76,7 +76,7 @@ func (g *gateNotifier) NotifyNotice(s *model.FeedbackSession) {
 		Sender:       sender,
 		Title:        title,
 		Preview:      noticePreview(s.Title, s.Summary),
-		DeepLink:     deepLinkTo(s.WorkflowID, s.ID),
+		DeepLink:     deeplink.Home(s.WorkflowID, s.ID),
 	}
 	g.gate.Publish(ev, g.pushEvent)
 }
@@ -101,7 +101,7 @@ func (g *gateNotifier) NotifyAsk(item *model.ConfirmItem) {
 		Sender:       sender,
 		Title:        title,
 		Preview:      preview,
-		DeepLink:     deepLinkTo(item.WorkflowID, ""),
+		DeepLink:     deeplink.Confirm(item.WorkflowID, model.ConfirmRef(item.Seq)), // 点开选中工作流并点名这张卡
 	}
 	g.gate.Publish(ev, g.pushEvent)
 }
@@ -119,7 +119,7 @@ func (g *gateNotifier) NotifyGroup(n mcp.GroupNotice) {
 			Conversation: n.GroupID,
 			Title:        n.GroupTitle,
 			Preview:      "群里 Agent 之间的消息太密，已暂停互相投递",
-			DeepLink:     groupDeepLink(n.GroupID),
+			DeepLink:     deeplink.Group(n.GroupID),
 		}, g.pushEvent)
 	}
 	g.gate.Publish(notify.Event{
@@ -130,12 +130,9 @@ func (g *gateNotifier) NotifyGroup(n mcp.GroupNotice) {
 		Sender:       n.SenderLabel,
 		Title:        n.GroupTitle,
 		Preview:      notify.Excerpt(n.Text),
-		DeepLink:     groupDeepLink(n.GroupID),
+		DeepLink:     deeplink.Group(n.GroupID),
 	}, g.pushEvent)
 }
-
-// groupDeepLink 打开群聊页。
-func groupDeepLink(groupID string) string { return "/group/" + url.PathEscape(groupID) }
 
 // RunEndHook 返回装到终端 Hub 上的「运行结束」挂钩：run_end，只有 ntfy 通道。
 func (g *gateNotifier) RunEndHook() func(terminal.RunEndEvent) {
@@ -172,7 +169,7 @@ func (g *gateNotifier) AutoResumeHook() func(terminal.AutoResumeEvent) {
 			WorkflowID:   ev.WorkflowID,
 			Title:        strings.TrimSpace(ev.Name),
 			Preview:      preview,
-			DeepLink:     "/exec",
+			DeepLink:     deeplink.Exec,
 		}, func(notify.Event, notify.Decision) { g.ntfy.NotifyAutoResume(in) })
 	}
 }
@@ -211,7 +208,7 @@ func (g *gateNotifier) ScreenHook() func(terminal.ScreenEvent) {
 			Sender:       sender,
 			Title:        title,
 			Preview:      preview,
-			DeepLink:     "/exec",
+			DeepLink:     deeplink.Exec,
 		}, g.pushEvent)
 	}
 }
@@ -221,10 +218,16 @@ const agentStateEventName = "agent_state"
 
 // pushEvent 把放行的新消息类事件交给 ntfy（预览能不能带由闸按偏好算好，随裁决一起来）。
 func (g *gateNotifier) pushEvent(ev notify.Event, d notify.Decision) {
+	conversation := ev.Conversation
+	if ev.Kind == notify.KindCapsuleDue {
+		// 闸里要带会话（会话静音要能挡住它），但 ntfy 的聚合按会话合并同一会话的多条消息、显示「N 条新消息」并沿用最后一条的类型与优先级：
+		// 胶囊提醒不该被合进同一会话的 Agent 文本里，也不该把它们吞掉，所以交给 ntfy 时不带会话，各自成一条。
+		conversation = ""
+	}
 	g.ntfy.NotifyEvent(ntfy.EventInfo{
 		ID:           ev.ID,
 		Kind:         string(ev.Kind),
-		Conversation: ev.Conversation,
+		Conversation: conversation,
 		Title:        ev.Title,
 		Sender:       ev.Sender,
 		Preview:      ev.Preview,
@@ -271,21 +274,6 @@ func projectTitle(projectDirectory, workflowID string) string {
 		dir = strings.TrimSpace(workflowID)
 	}
 	return dir
-}
-
-// deepLinkTo 生成站内深链：按工作流（可选再按会话）打开主界面里对应的会话。
-func deepLinkTo(workflowID, sessionID string) string {
-	q := url.Values{}
-	if wf := strings.TrimSpace(workflowID); wf != "" {
-		q.Set("wf", wf)
-	}
-	if sid := strings.TrimSpace(sessionID); sid != "" {
-		q.Set("s", sid)
-	}
-	if len(q) == 0 {
-		return "/"
-	}
-	return "/?" + q.Encode()
 }
 
 // noticePreview 组合 notice 的预览：有标题时是「标题：正文开头」，否则只有正文开头；两者都没有就是空串。

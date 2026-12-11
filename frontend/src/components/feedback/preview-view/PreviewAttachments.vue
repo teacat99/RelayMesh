@@ -3,7 +3,10 @@
 //
 // 行为与阶段 1 的版本完全一致：固定宽高比骨架（加载前后高度不变）、串行下载队列里的百分比 / 已传大小、下载失败可点重试、
 // 就绪后淡入、点击放大预览；底部一体化标题栏，左边编号、右边文件名；底色统一 bg-muted。
-// 图片的下载由 imageLoader 带鉴权串行进行，入队在列表里（按阅读顺序）；这里只负责展示与「点到谁优先下载谁」。
+// 图片的下载由 imageLoader 带鉴权串行进行；入队在这里：缩略图挂上才登记、卸载时注销（还在排队没开始下的就不再下），
+// 所以只有渲染出来的那几条（窗口化之后是最新十来条，往上翻才会多）的图会下载，不再为整个工作流看不见的旧轮次排队（#353 D）。
+// 这里同时负责展示与「点到谁优先下载谁」。
+import { computed, onBeforeUnmount, watch } from 'vue'
 import { AlertCircle, Loader2 } from 'lucide-vue-next'
 import type { SessionImage } from '../../../api/types'
 import { formatBytes, useImageLoader } from '../../../composables/useImageLoader'
@@ -20,6 +23,24 @@ const props = defineProps<{
 
 const imageLoader = useImageLoader()
 const previewStore = usePreviewStore()
+
+// 这一块要下载的图（去重：同一张图列两次只算一份关心；内联 base64 的不走下载队列）。
+// 图片列表变了（追加条目被确认后内联 base64 换成按需取图的直链）按差量登记 / 注销。
+const wantedUrls = computed(() => {
+  const urls = (props.images ?? []).map(img => getImageUrl(img)).filter(url => url && !url.startsWith('data:'))
+  return [...new Set(urls)]
+})
+watch(
+  wantedUrls,
+  (now, before) => {
+    for (const url of now) if (!before?.includes(url)) imageLoader.want(url)
+    for (const url of before ?? []) if (!now.includes(url)) imageLoader.unwant(url)
+  },
+  { immediate: true },
+)
+onBeforeUnmount(() => {
+  for (const url of wantedUrls.value) imageLoader.unwant(url)
+})
 
 function open(img: SessionImage, index: number) {
   const url = getImageUrl(img)

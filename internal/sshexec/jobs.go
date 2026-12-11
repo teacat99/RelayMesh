@@ -517,15 +517,24 @@ collect() { if [ "$MODE" = session ]; then members; else tree "$PID"; fi; }
 sig() { for p in $(collect); do kill -s "$1" "$p" 2>/dev/null; done; }
 sig TERM
 i=0
+t0=$(date +%s 2>/dev/null)
 while [ "$i" -lt 30 ]; do
   [ -z "$(collect)" ] && break
   sleep 0.1 2>/dev/null || sleep 1
   i=$((i+1))
+  # 宽限除了数圈，还要按墙钟计：进程很多的主机上，每圈枚举进程就要几百毫秒，30 圈会拖成十几二十秒；
+  # sleep 不支持小数的主机每圈固定 1 秒，同样会拖到 30 秒。date 不支持 %s（取不到纯数字）时只靠圈数，不做算术，
+  # 免得 dash 因为非法算术直接退出脚本。date 只有整秒精度，所以取「差值 ≥ 4」，实际宽限在 3~4 秒之间。
+  now=$(date +%s 2>/dev/null)
+  case "$t0:$now" in
+    *[!0-9:]*|:*|*:) ;;
+    *) if [ $((now - t0)) -ge 4 ]; then break; fi ;;
+  esac
 done
 if [ -n "$(collect)" ]; then sig KILL; sleep 0.3 2>/dev/null; echo "RM_KILLED"; else echo "RM_TERMED"; fi
 `
 
-// CancelCommand 生成取消脚本：对整个进程组先发 TERM，宽限约 3 秒后发 KILL。
+// CancelCommand 生成取消脚本：对整个进程组先发 TERM，宽限约 3 秒（按墙钟，最多 4 秒）后发 KILL。
 func CancelCommand(runID string) (cmd string, stdin []byte, err error) {
 	if !ValidRunID(runID) {
 		return "", nil, fmt.Errorf("%w：运行 ID 无效", ErrProtocol)

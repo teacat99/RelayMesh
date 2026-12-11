@@ -382,3 +382,88 @@ func TestStatus_ReportsOnlyAValidEnabledConsent(t *testing.T) {
 		t.Fatalf("无效的文件不能自报为已开启：%q %q", mode, ops)
 	}
 }
+
+// maintain 是实验档位：缺省 off；只认 off / observe，写错整份文件无效（GUI 唤醒关闭），不会悄悄变成别的意思。
+func TestResolve_MaintainDefaultsOffAndRejectsTypos(t *testing.T) {
+	r, err := Consent{Enabled: true, Endpoint: goodEndpoint}.Resolve()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Maintain != MaintainOff || r.Observes() {
+		t.Fatalf("缺省应当是 off：%q", r.Maintain)
+	}
+	for in, want := range map[string]string{"": MaintainOff, "off": MaintainOff, "observe": MaintainObserve} {
+		r, err := Consent{Enabled: true, Endpoint: goodEndpoint, Maintain: in}.Resolve()
+		if err != nil || r.Maintain != want || r.Observes() != (want == MaintainObserve) {
+			t.Errorf("maintain=%q → %+v, %v；想要 %q", in, r, err, want)
+		}
+	}
+	for _, bad := range []string{"Observe", "OFF", "observe ", " observe", "on", "true", "act", "heal", "observed", "observe,act"} {
+		_, err := Consent{Enabled: true, Endpoint: goodEndpoint, Maintain: bad}.Resolve()
+		if err == nil {
+			t.Errorf("maintain=%q 应当被拒绝", bad)
+			continue
+		}
+		if consentCode(t, err) != termproto.GuiErrDisabled || !strings.Contains(err.Error(), "off") || !strings.Contains(err.Error(), "observe") {
+			t.Errorf("maintain=%q 的错误应当说明可选值：%v", bad, err)
+		}
+	}
+}
+
+func TestLoadConsent_MaintainFromFile(t *testing.T) {
+	dir := t.TempDir()
+	writeRaw(t, dir, `{"enabled":true,"endpoint":"`+goodEndpoint+`","maintain":"observe"}`)
+	r, err := LoadConsent(dir)
+	if err != nil || !r.Observes() {
+		t.Fatalf("observe 应当读到：%+v, %v", r, err)
+	}
+	writeRaw(t, dir, `{"enabled":true,"endpoint":"`+goodEndpoint+`"}`)
+	if r, err := LoadConsent(dir); err != nil || r.Observes() {
+		t.Fatalf("不写 maintain 就是 off：%+v, %v", r, err)
+	}
+	for _, bad := range []string{
+		`"maintain":"obsrve"`, `"maintain":"Observe"`, `"maintain":true`, `"maintain":1`, `"maintain":null,"maintian":"observe"`,
+	} {
+		writeRaw(t, dir, `{"enabled":true,"endpoint":"`+goodEndpoint+`",`+bad+`}`)
+		_, err := LoadConsent(dir)
+		if err == nil {
+			t.Errorf("%s 应当让同意文件无效", bad)
+			continue
+		}
+		if consentCode(t, err) != termproto.GuiErrDisabled {
+			t.Errorf("%s：错误码 = %v", bad, err)
+		}
+	}
+}
+
+func TestWriteConsent_RoundTripsMaintain(t *testing.T) {
+	dir := t.TempDir()
+	if err := WriteConsent(dir, Consent{Enabled: true, Endpoint: goodEndpoint, Allow: []string{termproto.GuiOpProbe}, Maintain: MaintainObserve}); err != nil {
+		t.Fatal(err)
+	}
+	c, err := ReadConsent(dir)
+	if err != nil || c.Maintain != MaintainObserve {
+		t.Fatalf("读回 = %+v, %v", c, err)
+	}
+	data, _ := os.ReadFile(ConsentPath(dir))
+	if !strings.Contains(string(data), `"maintain": "observe"`) {
+		t.Errorf("同意文件里应当看得见 maintain：%s", data)
+	}
+
+	// 不用 maintain 的人，文件里不出现这个键（与升级前的格式一致）
+	other := t.TempDir()
+	if err := WriteConsent(other, Consent{Enabled: true, Endpoint: goodEndpoint}); err != nil {
+		t.Fatal(err)
+	}
+	if data, _ := os.ReadFile(ConsentPath(other)); strings.Contains(string(data), "maintain") {
+		t.Errorf("没设 maintain 就不该写这个键：%s", data)
+	}
+
+	// 无效取值写不进去，已有的文件也不被破坏
+	if err := WriteConsent(dir, Consent{Enabled: true, Endpoint: goodEndpoint, Maintain: "act"}); err == nil {
+		t.Fatal("无效 maintain 不该写成功")
+	}
+	if c, err := ReadConsent(dir); err != nil || c.Maintain != MaintainObserve {
+		t.Errorf("失败的写入不该动原文件：%+v, %v", c, err)
+	}
+}

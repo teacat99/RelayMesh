@@ -119,7 +119,8 @@ export function createWorkSearchState(fetcher: WorkSearchFetcher) {
     hits.value = hitList
     total.value = res.total
     scopeTotal.value = res.scope_total
-    facets.value = res.facets.states
+    // 旧服务端的分面里没有「评审」（#325）：缺的状态按 0 补齐，状态芯片上的数字不会显示成 undefined
+    facets.value = { ...emptyStateCounts(), ...res.facets.states }
     terms.value = res.terms
     info.value = res.search
     nextOffset.value = res.next_offset

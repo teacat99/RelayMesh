@@ -67,6 +67,7 @@ func holderUsage(env Env) {
   status    显示守护进程的版本、持久性与全部会话
   restart   请求守护进程退出：会结束其中全部会话和模型正在运行的命令；由服务管理器（systemd / launchd / 计划任务）负责重新拉起
   stop      同 restart，但不期待被拉起（用于确认它已退出）
+  auto-renew  enable / disable / status：让 Agent 在守护进程完全空闲（没有运行中的会话、没有模型命令）时自动请它换上新版本；默认关闭，只能在本机开启
 
 选项:
   --data-dir <目录>        数据目录（默认按用户 / 系统区分）
@@ -84,10 +85,16 @@ func holderUsage(env Env) {
   --drain                  排空后再退出：不结束运行中的会话和模型命令，等它们自然结束（期间不再接受新的）（restart / stop）
   --yes                    不再询问（restart / stop）
   --wait <时长>            等待守护进程退出 / 被拉起的最长时间（默认 30s）
+  --idle-minutes <N>       守护进程要连续完全空闲多少分钟才换新（默认 10；仅 auto-renew enable）
+  --drain-minutes <N>      请求排空之后最多等多少分钟，超时就撤销排空（默认 30；仅 auto-renew enable）
+  --user                   针对当前用户级安装的服务（仅 auto-renew）
 
 说明:
   守护进程只监听本机的 Unix 套接字（权限仅限当前用户），不监听任何网络端口。
   升级二进制后运行中的守护进程仍是旧版本，下次需要时执行 holder restart（会结束其中的会话和模型命令；想等它们自然结束就加 --drain）即可换上新版本。
+  Windows 上守护进程用自己的一份程序文件：holder restart 会在守护进程退出后、启动计划任务之前，先把它换成已安装的新版本（旧文件备份成 .prev，新守护进程没起来会自动还原）。
+  带 --drain 时守护进程是自己排空后退出的，之后由计划任务拉起的仍是磁盘上的旧文件——Windows 上想换新请不带 --drain（在没有重要会话时重启）。
+  不想每次手动换：在本机执行 holder auto-renew enable，Agent 会在守护进程完全空闲时自己请它换新（有会话或命令在跑就不动，默认关闭）。
 `, env.Prog)
 }
 
@@ -105,6 +112,8 @@ func cmdHolder(ctx context.Context, args []string, env Env) int {
 		return cmdHolderStop(ctx, args[1:], env, true)
 	case "stop":
 		return cmdHolderStop(ctx, args[1:], env, false)
+	case "auto-renew":
+		return cmdHolderAutoRenew(ctx, args[1:], env)
 	case "help", "--help", "-h":
 		holderUsage(env)
 		return 0
@@ -203,10 +212,18 @@ func dialAdmin(ctx context.Context, socket, version string) (*holder.Client, err
 }
 
 func describeDialError(env Env, err error, socket string) string {
+	return describeDialErrorWith(env, realInvocation(), err, socket, pathExists)
+}
+
+// describeDialErrorWith 是 describeDialError 的纯形式：身份与「路径是否存在」由参数给出，便于测试每一种「其实在跑」的提示。
+func describeDialErrorWith(env Env, iv invocation, err error, socket string, exists func(string) bool) string {
 	if errors.Is(err, holder.ErrNotRunning) {
 		msg := fmt.Sprintf("会话守护进程没有运行（套接字 %s）", socket)
-		// 最常见的「其实在跑」：系统级安装的守护进程以 root / 管理员运行，普通身份默认去找的是自己目录下的套接字
-		if hint := systemHolderHint(env, realInvocation(), socket, pathExists); hint != "" {
+		// 最常见的「其实在跑」：系统级安装的守护进程以 root / 管理员运行，普通身份默认去找的是自己目录下的套接字；
+		// 反过来（#367）：Windows 用户级安装（含「最高权限」）的守护进程在用户目录里，管理员窗口默认去找的却是系统级的那个
+		if hint := systemHolderHint(env, iv, socket, exists); hint != "" {
+			msg += "\n" + hint
+		} else if hint := userHolderHint(iv, socket, exists); hint != "" {
 			msg += "\n" + hint
 		}
 		return msg
@@ -414,6 +431,7 @@ func cmdHolderStop(ctx context.Context, args []string, env Env, expectRestart bo
 	deadline := time.Now().Add(hf.wait)
 	gone := false
 	kicked := false
+	var lastKick holderKick // Windows：启动守护进程之前换程序文件的结果，新守护进程没起来时据此还原
 	for time.Now().Before(deadline) {
 		if ctx.Err() != nil {
 			return 1
@@ -429,12 +447,16 @@ func cmdHolderStop(ctx context.Context, args []string, env Env, expectRestart bo
 				}
 				// Windows 由计划任务拉起守护进程，兜底的看门狗触发器每 5 分钟才一次：这里直接启动任务，免得干等。
 				// （systemd / launchd 会自己立刻拉起，不需要这一步。）
+				// 启动之前先把守护进程的程序文件换成已安装的新版本：计划任务启动的就是那份文件，不换的话重启只会把旧代码复活（#364）。
 				if !kicked && runtime.GOOS == "windows" {
 					kicked = true
-					if task, kerr := kickHolderTask(env); kerr != nil {
+					k, kerr := kickHolderTask(env, true)
+					lastKick = k
+					printHolderRefresh(env, k.Refresh)
+					if kerr != nil {
 						env.errorf("没能立刻启动守护进程的计划任务（%v）；计划任务的看门狗最迟 5 分钟内会把它拉起来。\n", kerr)
 					} else {
-						env.printf("已让计划任务 %s 立刻启动守护进程…\n", task)
+						env.printf("已让计划任务 %s 立刻启动守护进程…\n", k.Task)
 					}
 				}
 			}
@@ -454,10 +476,25 @@ func cmdHolderStop(ctx context.Context, args []string, env Env, expectRestart bo
 	case !gone:
 		env.errorf("守护进程在 %s 内没有退出，请执行下面这条命令检查：%s\n", hf.wait, cmdLine(env.Prog+" holder status"))
 		return 1
+	case expectRestart && lastKick.Refresh.Prev != "":
+		// Windows：程序文件刚换成新的，新守护进程却没起来——把旧文件放回去、再启动一次，别让这台主机没有守护进程。
+		if rerr := restoreWindowsHolderImage(lastKick.Refresh); rerr != nil {
+			env.errorf("新版守护进程在 %s 内没有起来，把旧的程序文件还原回去也失败了（%v）。\n旧文件备份在 %s，请手动复制回 %s 后再启动计划任务；日志在数据目录的 agent-holder.log。\n",
+				hf.wait, rerr, lastKick.Refresh.Prev, lastKick.Refresh.Image)
+			return 1
+		}
+		if _, kerr := kickHolderTask(env, false); kerr != nil {
+			env.errorf("新版守护进程在 %s 内没有起来：已把守护进程的程序文件还原成旧版本，但没能立刻启动计划任务（%v），看门狗最迟 5 分钟内会把旧版本拉起来。\n日志在数据目录的 agent-holder.log。\n", hf.wait, kerr)
+			return 1
+		}
+		env.errorf("新版守护进程在 %s 内没有起来：已把守护进程的程序文件还原成旧版本并重新启动了计划任务（旧版本照常工作）。\n请把数据目录里 agent-holder.log 的内容发给我们排查。\n", hf.wait)
+		return 1
 	case expectRestart:
 		manager := "系统服务的状态（用户级安装加 --user；macOS 看 launchd）：" + cmdLine("systemctl status relaymesh-holder")
 		if s, serr := realSys(); serr == nil && s.onProcdHost() {
 			manager = "日志（OpenWrt 上服务由 procd 管理；Agent 与守护进程的日志都在里面）：" + cmdLine("logread -e relaymesh-agent")
+		} else if serr == nil && s.onUserlandHost() {
+			manager = "看护的状态（这台主机没有 systemd，服务由程序自带的看护管理；看护被停掉或没起来时用 supervise up 重新启动它）：" + cmdLine(env.Prog+" supervise status")
 		}
 		if runtime.GOOS == "windows" {
 			manager = "任务计划程序里的 RelayMeshHolder 任务（兜底的看门狗触发器最迟 5 分钟内会把它拉起来）。"

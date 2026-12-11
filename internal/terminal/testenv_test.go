@@ -162,6 +162,12 @@ func withOpenTimeout(d time.Duration) envOption {
 func withAttachTimeout(d time.Duration) envOption {
 	return func(o *Options, _ *testEnv) { o.AttachTimeout = d }
 }
+func withMobileOpenAllowance(d time.Duration) envOption {
+	return func(o *Options, _ *testEnv) { o.MobileOpenAllowance = d }
+}
+func withPingInterval(d time.Duration) envOption {
+	return func(o *Options, _ *testEnv) { o.PingInterval = d }
+}
 func withFakeClock() envOption {
 	return func(o *Options, e *testEnv) { o.Now = e.clock.Now }
 }
@@ -318,6 +324,15 @@ func newTestEnv(t *testing.T, opts ...envOption) *testEnv {
 		t.Fatal(err)
 	}
 	e.hub = hub
+	// 后台的 SDK 自动检测在测试里默认关掉：它会在维护循环里自己去探测有 SDK 预设的主机，混进「到达主机的最后一条命令」
+	// 这类断言。要验证它的用例直接调 maybeAutoDetect / autoDetect（或自己把开关打开，见 sdk_autodetect_test.go）。
+	hub.sdk.autoOff.Store(true)
+	// 资源曲线的清理闸门（maybePruneCurve）是「每小时一次、启动后第一次维护就清」，而它会把预设已不存在的桶当孤儿删掉；
+	// 曲线用例用的预设 id（p-curve、p-flush 等）多半不在库里。正常速度下用例比第一次维护（约一秒）跑得快，-race 加上机器高负载时
+	// 却会比它慢，桶就在用例中途被清掉（「运行结束之后不该再多出桶：2 → 0」「没有新数据时不该多出行：[]」）。
+	// 所以测试环境默认把「上次清理」记成此刻，让清理一小时之内不来；要验证清理的用例自己处理闸门：
+	// TestMaybePruneCurveRunsHourly… 用往后推两小时的时刻去调，TestMaintainRunsTheCurvePrune 把闸门放开后等清理发生。
+	hub.curvePrunedAt.Store(time.Now().Unix())
 
 	engine := gin.New()
 	hub.Mount(engine)
@@ -499,19 +514,23 @@ type fakeAgent struct {
 	wire *wireCount
 	ext  string
 
-	mu          sync.Mutex
-	sessions    map[string]*fakeSession
-	order       []string
-	chans       map[uint32]*fakeChan
-	policies    []termproto.Policy
-	uninstalls  []termproto.Uninstall        // 收到的卸载请求
-	upgrades    []termproto.Upgrade          // 收到的 Web 升级请求
-	offers      []termproto.AutoUpgradeOffer // 收到的自动升级回答
-	offerRaw    []string                     // 它们的原始 JSON（验证回答里没有多余字段）
-	grants      []termproto.AutoUpgradeGrant // 收到的静默升级批准 / 拒绝
-	grantRaw    []string                     // 它们的原始 JSON（验证没有多余字段、没有泄露别的东西）
-	frameOrder  []string                     // uninstall / policy 帧到达的先后（验证 Hub 先下发卸载、再下发关闭策略）
-	approvedPol termproto.Policy             // 批准时（approved 帧）随带的策略
+	mu         sync.Mutex
+	sessions   map[string]*fakeSession
+	order      []string
+	chans      map[uint32]*fakeChan
+	policies   []termproto.Policy
+	uninstalls []termproto.Uninstall        // 收到的卸载请求
+	upgrades   []termproto.Upgrade          // 收到的 Web 升级请求
+	offers     []termproto.AutoUpgradeOffer // 收到的自动升级回答
+	offerRaw   []string                     // 它们的原始 JSON（验证回答里没有多余字段）
+	grants     []termproto.AutoUpgradeGrant // 收到的静默升级批准 / 拒绝
+	grantRaw   []string                     // 它们的原始 JSON（验证没有多余字段、没有泄露别的东西）
+	autoSets   []termproto.AutoUpgradeSet   // 收到的「远程设置自动升级模式」请求（#362）
+	autoSetRaw []string                     // 它们的原始 JSON（验证帧里只有 t / id / mode）
+	// autoSetHook 非空时决定怎么回执远程设置：返回 nil 表示不回（模拟卡死的 Agent）；为空则照办（回 ok 与请求的模式）。
+	autoSetHook func(termproto.AutoUpgradeSet) *termproto.AutoUpgradeSetResult
+	frameOrder  []string         // uninstall / policy 帧到达的先后（验证 Hub 先下发卸载、再下发关闭策略）
+	approvedPol termproto.Policy // 批准时（approved 帧）随带的策略
 	rejected    bool
 	inputs      [][]byte
 	acks        []uint64
@@ -524,14 +543,19 @@ type fakeAgent struct {
 	recReqs   []termproto.RecordRead
 	recStats  []termproto.RecordStat
 	opens     []termproto.Open
+	killed    []string // 收到 kill 且确实存在的会话 ID（按到达顺序）
 	lifecycle []termproto.SetLifecycle
 	recFail   string // 非空时对 record_read / record_stat 回复 record_fail
 	recSilent bool   // 为 true 时不回复记录请求（模拟卡死的 Agent）
+	// recHook 非空时由它自己用原始帧回答 record_read（测试加密记录：帧来自真实的记录引擎，可被篡改）。
+	recHook func(a *fakeAgent, m termproto.RecordRead)
 
 	refuseOpen   string // 非空时对 open 回复 open_failed
 	refuseCode   string // 与 refuseOpen 同时使用：open_failed 里带的稳定失败码（SSH 网关用）
 	silentOpen   bool   // 为 true 时不回复 open（模拟卡死的 Agent）
 	refuseAttach string // 非空时对 attach 回复 attach_failed
+	// openDelay 大于 0 时，open 收到后过这么久才处理并应答（模拟手机网络卡顿：请求到了，应答却迟到，#426）。
+	openDelay time.Duration
 
 	// extra 在 handle 没有匹配到已知类型时被调用，让专项测试（如模型执行）挂接自己的主机行为。
 	extra func(t string, data []byte)
@@ -761,6 +785,21 @@ func (a *fakeAgent) handle(typ websocket.MessageType, data []byte) {
 		a.grants = append(a.grants, m)
 		a.grantRaw = append(a.grantRaw, string(data))
 		a.mu.Unlock()
+	case termproto.TAutoUpgradeSet:
+		var m termproto.AutoUpgradeSet
+		_ = json.Unmarshal(data, &m)
+		a.mu.Lock()
+		a.autoSets = append(a.autoSets, m)
+		a.autoSetRaw = append(a.autoSetRaw, string(data))
+		hook := a.autoSetHook
+		a.mu.Unlock()
+		res := &termproto.AutoUpgradeSetResult{T: termproto.TAutoUpgradeSetResult, ID: m.ID, OK: true, Mode: m.Mode}
+		if hook != nil {
+			res = hook(m)
+		}
+		if res != nil {
+			a.send(*res)
+		}
 	case termproto.TOpen:
 		var m termproto.Open
 		_ = json.Unmarshal(data, &m)
@@ -828,11 +867,27 @@ func (a *fakeAgent) handle(typ websocket.MessageType, data []byte) {
 func (a *fakeAgent) onOpen(m termproto.Open) {
 	a.mu.Lock()
 	a.opens = append(a.opens, m)
-	refuse, refuseCode, silent := a.refuseOpen, a.refuseCode, a.silentOpen
+	refuse, refuseCode, silent, delay := a.refuseOpen, a.refuseCode, a.silentOpen, a.openDelay
 	a.mu.Unlock()
 	if silent {
 		return
 	}
+	if delay > 0 {
+		// 放进协程：别堵住读循环（迟到期间 Hub 的其它帧，如心跳，照常处理）。
+		go func() {
+			select {
+			case <-time.After(delay):
+				a.answerOpen(m, refuse, refuseCode)
+			case <-a.ctx.Done():
+			}
+		}()
+		return
+	}
+	a.answerOpen(m, refuse, refuseCode)
+}
+
+// answerOpen 真正处理一个 open：拒绝，或建出会话并应答 opened。
+func (a *fakeAgent) answerOpen(m termproto.Open, refuse, refuseCode string) {
 	if refuse != "" {
 		a.send(termproto.OpenFailed{T: termproto.TOpenFailed, Req: m.Req, Reason: refuse, Code: refuseCode})
 		return
@@ -934,6 +989,7 @@ func (a *fakeAgent) kill(sid string) {
 		a.mu.Unlock()
 		return
 	}
+	a.killed = append(a.killed, sid)
 	code := 137
 	var targets []uint32
 	for ch, c := range a.chans {
@@ -1039,7 +1095,7 @@ func (e *testEnv) enrollAgentWith(meta termproto.Meta, body map[string]any) *fak
 	a.enableBody = res.Body
 	select {
 	case <-a.approved:
-	case <-time.After(3 * time.Second):
+	case <-time.After(slowMachineWait):
 		e.t.Fatal("Agent 未收到 approved")
 	}
 	eventually(e.t, 2*time.Second, "Hub 登记为在线", func() bool { return e.hub.onlineAgent(a.code) != nil })
@@ -1150,9 +1206,18 @@ func writeAck(t *testing.T, ws *websocket.Conn, offset uint64) {
 	}
 }
 
-// eventually 在期限内轮询条件。
+// slowMachineWait 是「等一件应当会发生的事」的最短等待期。
+//
+// 用例里写的 2~5 秒是「正常的机器上绰绰有余」的估计，不是产品承诺的时延；一旦遇到 -race、满载或与别的包并行，
+// 这些估计会被拉长一个数量级（门禁前几轮与 -race 预检里，多个与产品无关的用例因此失败）。事情一发生就立即返回，
+// 所以放宽期限只会让真正的故障多等一会儿，不会拖慢通过的运行。要断言「必须在某个时延内完成」的用例（产品承诺的
+// 上限、负向的静默窗口）不要用它。
+const slowMachineWait = 20 * time.Second
+
+// eventually 在期限内轮询条件；期限不低于 slowMachineWait。
 func eventually(t *testing.T, timeout time.Duration, what string, cond func() bool) {
 	t.Helper()
+	timeout = max(timeout, slowMachineWait)
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		if cond() {
@@ -1184,12 +1249,17 @@ func (a *fakeAgent) onRecordRead(m termproto.RecordRead) {
 	a.recReqs = append(a.recReqs, m)
 	silent, fail := a.recSilent, a.recFail
 	rec := a.records[m.SID]
+	hook := a.recHook
 	a.mu.Unlock()
 	if silent {
 		return
 	}
 	if fail != "" {
 		a.send(termproto.RecordFail{T: termproto.TRecordFail, Req: m.Req, Reason: fail})
+		return
+	}
+	if hook != nil {
+		hook(a, m)
 		return
 	}
 	if rec == nil {

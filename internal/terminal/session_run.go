@@ -521,10 +521,7 @@ func containsApproveNote(ws []string) bool {
 
 // sessionRunLineText 是提交运行时聊天里的系统行：谁、接着哪个对话、什么模型与权限。不含提示词，也不含命令。
 func sessionRunLineText(plan LauncherRunPlan) string {
-	posture := "只放行白名单内的操作"
-	if plan.Posture == store.HeadlessPostureForce {
-		posture = "放开全部命令（--force）"
-	}
+	posture := planPostureText(plan)
 	modelName := plan.Model
 	if modelName == "" {
 		modelName = "默认模型"

@@ -115,12 +115,29 @@ type runWatchTarget struct {
 	// 监视只从输出的 init 事件里看一眼它实际接上的对话，写一条系统行说明（运行记录里能看出这次接上了谁），然后收工——
 	// **不**把它记成工作流的对话、也不按它判定状态或认领：它可能是编辑器里的别的对话，不能凭它认定「这是这个工作流的对话」。
 	Peek bool
+	// SDK 表示这次运行是 Cursor SDK 引擎（#384，从命令判断）：只影响系统行里「由谁决定」的说法。
+	SDK bool
+	// Launcher 是这次运行所属的预设编号（#401，由运行记录的调用方与线程得出，见 launcherOfRun）：运行里的资源行（SDK 垫片写的，
+	// 或 #407 里 CLI 主机守护进程写的）按它归档成资源曲线；空 = 不是预设发起的运行，不记曲线。
+	Launcher string
 	// Timeout 是这次运行自己的超时（0 = 不知道）：监视的寿命据此收短（见 runWatchTiming.lifetime）。
 	Timeout time.Duration
+	// Dir 是这次运行的工作目录（#409）：对话在状态核心里还没有任何会话（hook 没汇报过，或这台主机上的 CLI 不汇报）时，
+	// 凭「这台主机 + 这个目录」把运行输出挂靠到已经存在的身份上，否则运行输出再多、状态也一直停在上一个会话的样子。空 = 不挂靠。
+	Dir string
 	// Restored 表示这是 Hub 重启后接回来的运行：它的输出里已经有一段历史，第一次读完只需要还原「现在的状态」，
 	// 不要把历史事件整串重放（那会在事件流水里重复记一遍）。
 	Restored bool
 }
+
+// watchable 报告这样的目标会不会被监视（start 的闸门；RunID 要提交之后才有，不在这里看）：要有主机与工作流编号，
+// 并且知道（或要学到、或要看一眼）这次运行接的对话。提交时也用它判断「这次运行有没有人读输出」（statsSecondsFor）。
+func (t runWatchTarget) watchable() bool {
+	return t.Machine != "" && t.WorkflowID != "" && (t.Conversation != "" || t.Learn || t.Peek)
+}
+
+// adoptRetryGap 是挂靠没有找到可用身份之后，隔多久才再试一次：原因多半要等别的汇报（hook、MCP）来改变，不必每个信号都查库。
+const adoptRetryGap = 30 * time.Second
 
 // runWatch 是一次运行的监视状态。除 wake / end 两个通道外，其余字段只由监视协程自己读写。
 type runWatch struct {
@@ -138,6 +155,20 @@ type runWatch struct {
 
 	claimLogged bool // 认领对话失败只记一次日志（见 claim）
 	peeked      bool // 最近会话（Peek）：已经看到实际接上的对话并写了系统行，监视可以收工
+
+	adoptNextTry time.Time // 对话没有会话、挂靠又没找到可用身份之后，下次最早什么时候再试（见 adoptHint）
+	adoptLogged  bool      // 「没有会话、也找不到可挂靠的身份」只记一次日志
+
+	// stats 是 SDK 垫片最新一条资源数据（system/rm_stats，#384）：监视协程写，界面读（runViewOf 经 sdkView），所以用原子指针。
+	// 运行结束、监视退出之后它随 rw 一起丢掉——终局的资源数据从运行记录的输出预览里取（extractRunSDK）。
+	stats atomic.Pointer[RunSDKView]
+
+	// curve 是这次运行的资源曲线聚合（#401、#407）：只有预设发起的运行才有（nil = 不记）；只由监视协程读写。
+	curve          *curveAgg
+	curveLogged    bool // 资源曲线写库失败只记一次日志
+	curveGapLogged bool // 主机日志有缺口只记一次日志
+	// ended 表示运行已经终结、监视正在收尾（finish）：之后的读取只是把尾巴读完，不再按「运行活着」补齐曲线的分钟。
+	ended bool
 }
 
 // runWatcher 管理所有在监视的运行。
@@ -158,7 +189,7 @@ func newRunWatcher(h *Hub) *runWatcher {
 
 // start 开始监视一次运行。重复登记、缺字段、已达上限、已在关闭都静默忽略（监视是旁路，不能影响运行本身）。
 func (r *runWatcher) start(t runWatchTarget) {
-	if r == nil || t.RunID == "" || t.Machine == "" || t.WorkflowID == "" || (t.Conversation == "" && !t.Learn && !t.Peek) {
+	if r == nil || t.RunID == "" || !t.watchable() {
 		return
 	}
 	r.mu.Lock()
@@ -172,6 +203,11 @@ func (r *runWatcher) start(t runWatchTarget) {
 		return
 	}
 	rw := &runWatch{t: t, wake: make(chan struct{}, 1), end: make(chan model.TerminalRun, 1), replay: t.Restored}
+	if t.Launcher != "" {
+		// 预设发起的运行都建聚合器（#407：CLI 预设开了「记录资源占用」之后也有曲线）。没有 rm_stats 行的运行什么都不会记、也不会补齐当前分钟，
+		// 所以对不采样的运行（关着开关的 CLI 预设、旧主机）没有任何副作用；Hub 重启后接回的运行也不用再去判断「它当初有没有开采样」。
+		rw.curve = newCurveAgg(t.Launcher, t.RunID)
+	}
 	r.by[t.RunID] = rw
 	r.wg.Add(1)
 	r.mu.Unlock()
@@ -323,6 +359,9 @@ func (r *runWatcher) poll(ctx context.Context, rw *runWatch) bool {
 	}
 	got := false
 	caughtUp := false
+	// 资源曲线（#401）：这一轮读到的样本在收尾时落库；只有「运行还活着、这一轮读到了头」才按上一行补齐当前分钟
+	// （读失败 / 没读到头 = 不知道这一分钟的真实情况，宁可空白也不画假数据）。
+	defer func() { r.curveFlush(rw, caughtUp && !rw.ended) }()
 	for i := 0; i < runWatchPages; i++ {
 		rctx, cancel := context.WithTimeout(ctx, r.timing.ReadTimeout)
 		page, err := peer.readRun(rctx, rw.t.RunID, "stdout", rw.off, runWatchPageBytes)
@@ -332,6 +371,7 @@ func (r *runWatcher) poll(ctx context.Context, rw *runWatch) bool {
 		}
 		if page.Gap {
 			rw.parser.Resync() // 中间一段被丢掉了：半行作废，重新对齐
+			r.curveGap(rw)
 		}
 		progressed := page.Next > rw.off
 		if len(page.Data) > 0 {
@@ -358,6 +398,26 @@ func (r *runWatcher) poll(ctx context.Context, rw *runWatch) bool {
 // consume 解析一段输出，把产生的信号折进状态。
 func (r *runWatcher) consume(rw *runWatch, data []byte) {
 	r.signals(rw, rw.parser.Feed(data))
+	if st := rw.parser.takeStats(); st != nil {
+		rw.stats.Store(st.view(true, r.h.now())) // 资源数据与状态信号无关：Peek / 还没学到对话编号的运行也照样记
+	}
+	if all := rw.parser.takeStatsAll(); rw.curve != nil && len(all) > 0 {
+		rw.curve.add(all, r.h.now()) // 资源曲线要每一行（按分钟聚合），落库在这一轮 poll 收尾时（curveFlush）
+	}
+}
+
+// sdkView 返回一次运行此刻最新的 SDK 资源数据；没有在监视、或还没读到任何资源行时为 nil。
+func (r *runWatcher) sdkView(id string) *RunSDKView {
+	if r == nil || id == "" {
+		return nil
+	}
+	r.mu.Lock()
+	rw := r.by[id]
+	r.mu.Unlock()
+	if rw == nil {
+		return nil
+	}
+	return rw.stats.Load()
 }
 
 func (r *runWatcher) signals(rw *runWatch, sigs []runSignal) {
@@ -430,12 +490,33 @@ func (r *runWatcher) endReplay(rw *runWatch) {
 
 // emit 把一个信号作为运行输出来源的事件记到对话的会话上。状态变了（或出现了新会话）返回要通知 Web 的事件。
 func (r *runWatcher) emit(rw *runWatch, sig runSignal, at time.Time) (AgentStateEvent, bool) {
-	res, err := r.h.store.IngestAgentEvent(r.h.bgCtx, store.AgentIngestInput{
+	in := store.AgentIngestInput{
 		WorkflowID: rw.t.WorkflowID, ConversationID: rw.t.Conversation, Conversation: true,
 		Event: agentstate.Event{
 			Source: agentstate.SourceRun, Name: sig.Name, Tool: sig.Tool, Status: sig.Status, Received: at,
 		},
-	})
+	}
+	res, err := r.h.store.IngestAgentEvent(r.h.bgCtx, in)
+	if err == nil && res.IdentityID == 0 {
+		// 这个对话在状态核心里还没有任何会话（hook 没汇报过）：凭运行所在的主机与目录挂靠到已有的身份上（#409）。
+		// 不造身份；找不到就和从前一样什么都不记。
+		if a := r.adoptHint(rw, at); a != nil {
+			in.Adopt = a
+			if !rw.t.SDK {
+				in.ClientKind = "cli" // 非 SDK 的非交互运行就是 Cursor CLI；SDK 的运行不报类型
+			}
+			res, err = r.h.store.IngestAgentEvent(r.h.bgCtx, in)
+		}
+		if err == nil && res.IdentityID == 0 && !rw.adoptLogged {
+			rw.adoptLogged = true
+			where := "运行没有记录工作目录"
+			if rw.t.Dir != "" {
+				where = "找不到这台主机、目录 …/" + dirBase(rw.t.Dir) + " 上已有的身份可以挂靠"
+			}
+			log.Printf("[terminal] 运行 %s（对话 %s）的状态暂时没有地方可记：这个对话 hook 还没汇报过，%s——hook 汇报之后会自动接上，否则状态不会更新（通常是这台主机上的 hook 没有配置到这个目录）",
+				rw.t.RunID, shortConv(rw.t.Conversation), where)
+		}
+	}
 	if err != nil && !rw.logged {
 		rw.logged = true
 		log.Printf("[terminal] 运行 %s 的状态事件写库失败（内存里的状态照常推进）：%v", rw.t.RunID, err)
@@ -447,6 +528,45 @@ func (r *runWatcher) emit(rw *runWatch, sig runSignal, at time.Time) (AgentState
 		WorkflowID: rw.t.WorkflowID, IdentityID: res.IdentityID, SessionID: res.SessionID,
 		State: string(res.Snapshot.State), Sub: res.Snapshot.Sub, Source: string(res.Snapshot.Source), Since: res.Snapshot.Since,
 	}, true
+}
+
+// adoptHint 给对话没有会话的运行输出找挂靠的位置（见 store.AgentIngestInput.Adopt）：目录取运行的工作目录；
+// 主机名在身份表里是 hook / MCP 汇报的名字，与主机清单里的写法常常不同（短名 / 备注），所以按这个目录上出现过的身份主机名逐个
+// 对到本次运行的主机（matchHosts：机器码 → 显示名 → 主机名，大小写不敏感；对不上、或对上不止一台就不挂靠，不猜）。
+// 没有可用位置返回 nil，并在 adoptRetryGap 内不再重试（挂靠成功之后会话已经存在，不会再走到这里）。
+func (r *runWatcher) adoptHint(rw *runWatch, now time.Time) *store.AgentAdopt {
+	dir := strings.TrimSpace(rw.t.Dir)
+	if dir == "" || rw.t.Machine == "" || now.Before(rw.adoptNextTry) {
+		return nil
+	}
+	rw.adoptNextTry = now.Add(adoptRetryGap)
+	names, err := r.h.store.AgentIdentityHostsAt(r.h.bgCtx, dir)
+	if err != nil || len(names) == 0 {
+		return nil
+	}
+	hosts, err := r.h.store.ListTerminalHosts(r.h.bgCtx)
+	if err != nil {
+		return nil
+	}
+	var mine []string
+	for _, n := range names {
+		if idx := matchHosts(hosts, n); len(idx) == 1 && strings.EqualFold(hosts[idx[0]].MachineCode, rw.t.Machine) {
+			mine = append(mine, n)
+		}
+	}
+	if len(mine) == 0 {
+		return nil
+	}
+	return &store.AgentAdopt{Dir: dir, Hosts: mine}
+}
+
+// dirBase 取目录的最后一段（日志里不写整条路径）；Windows 与类 Unix 的分隔符都认。
+func dirBase(dir string) string {
+	dir = strings.TrimRight(strings.TrimSpace(dir), `/\`)
+	if i := strings.LastIndexAny(dir, `/\`); i >= 0 {
+		return dir[i+1:]
+	}
+	return dir
 }
 
 // notify 把状态变化交给接入的挂钩（没有接线就什么都不做）。
@@ -473,7 +593,13 @@ func (r *runWatcher) learn(rw *runWatch, conv string) bool {
 	}
 	rw.t.Conversation = ev.ConversationID
 	now := r.h.now()
-	r.h.store.RecordAgentEvent(r.h.bgCtx, rw.t.WorkflowID, store.AgentEvent{ConversationID: ev.ConversationID}, now)
+	if rw.t.SDK {
+		// SDK 学到的对话只记进 SDK 自己的记忆（#396）：记成 hook 汇报的那条对话链路，编辑器 / CLI 的预设与「一键唤醒」
+		// 会去接一个它们认不得的对话；SDK 预设自己也只认这份记忆。
+		r.h.store.RecordSDKConversation(r.h.bgCtx, rw.t.WorkflowID, ev.ConversationID, now)
+	} else {
+		r.h.store.RecordAgentEvent(r.h.bgCtx, rw.t.WorkflowID, store.AgentEvent{ConversationID: ev.ConversationID}, now)
+	}
 	if !rw.replay { // 重启接回的运行读的是历史：这句话当时已经记过了
 		meta, _ := json.Marshal(map[string]any{"mode": "launcher_conversation", "run_id": rw.t.RunID})
 		r.h.guardian.addWakeLine(r.h.bgCtx, rw.t.WorkflowID, "system", launcherLearnActor,
@@ -507,7 +633,7 @@ func (r *runWatcher) peek(rw *runWatch, conv string) bool {
 	}
 	meta, _ := json.Marshal(map[string]any{"mode": "launcher_continue", "run_id": rw.t.RunID, "conversation": ev.ConversationID})
 	r.h.guardian.addWakeLine(r.h.bgCtx, rw.t.WorkflowID, "system", launcherLearnActor,
-		"这次运行接上了对话 "+shortConv(ev.ConversationID)+"（最近会话：由 Cursor CLI 决定，不一定是这个工作流的）", string(meta), r.h.now())
+		"这次运行接上了对话 "+shortConv(ev.ConversationID)+"（最近会话：由 "+continueDecider(rw.t.SDK)+" 决定，不一定是这个工作流的）", string(meta), r.h.now())
 	return true
 }
 
@@ -548,7 +674,9 @@ func (r *runWatcher) claim(rw *runWatch, until time.Time) {
 // finish 在运行终结后收尾：补读还没读到的输出，再按终态给出定论。
 // 它在监视协程里运行——不能在连接的读协程里读输出（读取要等读协程转交数据帧，会互等）。
 func (r *runWatcher) finish(ctx context.Context, rw *runWatch, rec model.TerminalRun) {
+	rw.ended = true // 运行已经终结：drain 里的读取只是读尾巴，不再补齐曲线的分钟
 	r.drain(ctx, rw)
+	r.curveFlush(rw, false)
 	if rw.replay {
 		r.endReplay(rw)
 	}
@@ -642,18 +770,28 @@ func convOfRun(rec model.TerminalRun) string {
 
 // restore 在 Hub 重启、恢复未终结的运行记录后，为其中系统发起的非交互运行重新接上监视。
 func (r *runWatcher) restore(rec model.TerminalRun) {
+	if t, ok := restoreTarget(rec); ok {
+		r.start(t)
+	}
+}
+
+// restoreTarget 把一条未终结的运行记录还原成监视目标；不是系统发起的非交互运行返回 false。
+// 对话来源与引擎都只从命令判断（重启后内存里什么都没有，预设也可能已经被改过）。
+func restoreTarget(rec model.TerminalRun) (runWatchTarget, bool) {
 	switch rec.CredentialName {
 	case headlessCallerName, launcherRunCaller, sessionRunCaller:
 	default:
-		return
+		return runWatchTarget{}, false
 	}
 	conv := convFromRunCommand(rec.Command)
 	cont := conv == "" && isContinueCommand(rec.Command)
-	r.start(runWatchTarget{
+	return runWatchTarget{
 		RunID: rec.RunID, Machine: rec.Target, WorkflowID: strings.TrimSpace(rec.WorkflowID),
 		// 命令里有 --continue 的是最近会话的运行（#191）：只看一眼实际接上的对话；
 		// 都没有 --resume 与 --continue 的是新开对话的运行（#176）：对话编号重新从输出的 init 事件里读（历史输出整段重放）。
-		Conversation: conv, Learn: conv == "" && !cont, Peek: cont, Restored: true,
-		Timeout: time.Duration(rec.TimeoutSec) * time.Second,
-	})
+		Conversation: conv, Learn: conv == "" && !cont, Peek: cont, Restored: true, SDK: isSDKCommand(rec.Command),
+		Launcher: launcherOfRun(rec.CredentialName, rec.Thread), // 重启后从运行记录里认回它属于哪个预设（资源曲线按它归档）
+		Timeout:  time.Duration(rec.TimeoutSec) * time.Second,
+		Dir:      strings.TrimSpace(rec.Cwd),
+	}, true
 }

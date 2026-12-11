@@ -99,7 +99,8 @@ async function loadItems(silent = false) {
   }
   if (!silent) itemsLoading.value = true
   try {
-    const res = await workItemsApi.list({ workflow_id: wf, closed_days: workStore.filter.closedDays || undefined })
+    // queue：排序偏好与任务页共用，选了「队列」时这里也要有位置（#378）
+    const res = await workItemsApi.list({ workflow_id: wf, closed_days: workStore.filter.closedDays || undefined, queue: true })
     if (mine !== itemsSeq) return
     items.value = res.items
     modules.value = res.modules

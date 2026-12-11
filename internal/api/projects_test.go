@@ -83,9 +83,14 @@ func TestProjectsRESTLifecycle(t *testing.T) {
 	}
 	if r := call("GET", "/api/v1/workflows/wf-a/project", nil); r.Code != 200 || r.Body["project"] == nil {
 		t.Fatalf("工作流反查: %s", r.Raw)
+	} else if r.Body["board_key"] != "p"+strconv.Itoa(pid) {
+		// board_key（#365 S2）：项目内的工作流落在项目板上，前端据此在发 work-items 请求之前就能按板命中缓存
+		t.Fatalf("项目内的工作流应带项目板的 board_key: %s", r.Raw)
 	}
 	if r := call("GET", "/api/v1/workflows/nobody/project", nil); r.Code != 200 || r.Body["project"] != nil {
 		t.Fatalf("无归属应为 null: %s", r.Raw)
+	} else if r.Body["board_key"] != "w:nobody" {
+		t.Fatalf("没有项目的工作流自己一张独立板: %s", r.Raw)
 	}
 
 	// 模块：先建，再把文档绑进去（带 module_path 保存）。

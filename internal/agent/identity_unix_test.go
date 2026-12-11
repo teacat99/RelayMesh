@@ -3,8 +3,10 @@
 package agent
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -71,5 +73,31 @@ func TestLoadIdentityRejectsDirectory(t *testing.T) {
 	}
 	if _, err := LoadIdentity(dir); err == nil {
 		t.Fatal("目录不能当作身份文件")
+	}
+}
+
+// 属主是别的用户的身份文件读不了：返回的错误带说明文字，并且 errors.Is 认 ErrIdentityNotOwned——
+// status 之类的只读命令据此提示「用 sudo 再看」，而不是让人以为身份坏了。
+func TestLoadIdentityOwnedByAnotherUser(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("要把文件的属主改成别人，需要 root")
+	}
+	dir := t.TempDir()
+	id, err := LoadOrCreateIdentity(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chown(id.Path, 12345, 12345); err != nil {
+		t.Skipf("这个环境不允许改属主：%v", err)
+	}
+	_, err = LoadIdentity(dir)
+	if !errors.Is(err, ErrIdentityNotOwned) {
+		t.Fatalf("属主是别人应返回 ErrIdentityNotOwned，得到 %v", err)
+	}
+	if msg := err.Error(); !strings.Contains(msg, "属主不是当前用户") || !strings.Contains(msg, "12345") {
+		t.Errorf("错误文字应说明属主：%s", msg)
+	}
+	if errors.Is(err, ErrNoIdentity) {
+		t.Error("不能把「读不了」当成「没有身份」")
 	}
 }

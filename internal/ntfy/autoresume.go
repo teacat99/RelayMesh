@@ -3,6 +3,8 @@ package ntfy
 import (
 	"fmt"
 	"strings"
+
+	"github.com/teacat99/RelayMesh/v2/internal/deeplink"
 )
 
 // 「不再自动续跑」推送（#151）：预设里打开了「异常退出时自动续跑」，系统在预算用完、连续没有进展或没法提交时决定不再自己重试，
@@ -66,6 +68,6 @@ func BuildAutoResumeMessage(cfg Config, in AutoResumeInfo, host string, merged i
 		Body:     strings.Join(lines, "\n"),
 		Priority: cfg.msgPriority(KindAutoResume),
 		Tags:     []string{"no_entry_sign"},
-		Click:    cfg.ClickURL,
+		Click:    deeplink.Join(cfg.ClickURL, deeplink.Exec),
 	}
 }

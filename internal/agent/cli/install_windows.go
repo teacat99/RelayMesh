@@ -87,6 +87,17 @@ func runOEM(name string, args ...string) (string, error) {
 	return decodeOEM(out), err
 }
 
+// runHidden 执行命令并原样返回合并输出（不做 OEM 解码）：用来运行新程序自己（Go 程序，输出是 UTF-8），
+// 不弹控制台窗口，60 秒硬上限。继承调用者（Agent）的环境——升级前预演要在与真实服务相同的环境里试。
+func runHidden(name string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
 var procGetOEMCP = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetOEMCP")
 
 func decodeOEM(b []byte) string {
@@ -220,6 +231,7 @@ func uninstallWindows(_ context.Context, env Env, c common, purge bool, cfg reso
 	for _, p := range res.Removed {
 		env.printf("已删除: %s\n", p)
 	}
+	printLeftovers(env, res)
 	if !purge {
 		env.printf("已保留身份（机器码不变）；如需一并删除请加 --purge。\n")
 	}
@@ -252,10 +264,11 @@ func statusWindows(_ context.Context, env Env) int {
 }
 
 // kickHolderTask 在守护进程退出后立刻启动它的计划任务（见 kickWindowsHolderTask）。
-func kickHolderTask(Env) (string, error) {
+// refresh 为真时启动前先把守护进程的程序文件换成已安装的新版本（#364）。
+func kickHolderTask(env Env, refresh bool) (holderKick, error) {
 	w, err := realWinOps()
 	if err != nil {
-		return "", err
+		return holderKick{}, err
 	}
-	return kickWindowsHolderTask(w)
+	return kickWindowsHolderTask(env, w, refresh)
 }

@@ -175,6 +175,10 @@ func TestAgentRevPersistsForOfflineHostsAndRefreshesOnReconnect(t *testing.T) {
 	m.Ver, m.Rev = "v1.6.0", revB
 	a := e.enrollAgent(m, "")
 
+	// 客户端读到 welcome 就返回了，而服务端写完 welcome 之后还要落库、再登记在线。不等它登记就关连接，
+	// 「主机离线」在登记之前就成立；随后第二条连接落库新指纹，可能先于第一条连接收尾时落的旧指纹，把新指纹盖回去
+	// （隔离重复跑约 1.5%～6% 偶发失败，与预认证排队无关，HEAD 上同样出现）。登记发生在落库之后，等登记就等到了落库。
+	eventually(t, 3*time.Second, "主机上线", func() bool { return e.hub.onlineAgent(a.code) != nil })
 	a.close()
 	eventually(t, 3*time.Second, "主机离线", func() bool { return e.hub.onlineAgent(a.code) == nil })
 	off := hostViewOf(t, e, a.code)
@@ -185,6 +189,7 @@ func TestAgentRevPersistsForOfflineHostsAndRefreshesOnReconnect(t *testing.T) {
 	// 带着新代码（指纹与服务端自带的一致）重新上线：落库的指纹刷新，不再提醒。
 	m.Ver, m.Rev = "v1.7.0", revA
 	b := e.connectEnabled(a.priv, m)
+	eventually(t, 3*time.Second, "主机重新上线", func() bool { return e.hub.onlineAgent(a.code) != nil })
 	b.close()
 	eventually(t, 3*time.Second, "主机再次离线", func() bool { return e.hub.onlineAgent(a.code) == nil })
 	back := hostViewOf(t, e, a.code)

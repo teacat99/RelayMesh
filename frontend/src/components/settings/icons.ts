@@ -13,7 +13,6 @@ import {
   ScrollText,
   Search,
   Shield,
-  ShieldCheck,
   Sparkles,
   Stethoscope,
   Terminal
@@ -27,8 +26,7 @@ export const SETTINGS_ICONS: Record<SettingsCategoryId, Component> = {
   prompts: FileText,
   speech: Mic,
   presets: MessageSquareQuote,
-  authProfiles: ShieldCheck,
-  sessionPrompts: ScrollText,
+  sessionRules: ScrollText,
   search: Search,
   sessionData: Database,
   termPrefs: Terminal,

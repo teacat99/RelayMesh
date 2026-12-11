@@ -335,13 +335,28 @@ export function deepLinkTarget(query: Record<string, unknown> | null | undefined
 }
 
 /**
- * 地址上有没有还没处理完的深链：home 路由且带了 wf 或 s。处理它的是 useNotifyRuntime.openDeepLink——解析目标、选中、再把参数去掉。
+ * 地址上有没有还没处理完的深链：home 路由且带了 wf 或 s。处理它的是 useNotifyRuntime.openDeepLink——解析目标、选中、再把一次性参数去掉。
  * 在它完成之前，「默认选中的会话」只是占位、马上会被目标取代，会话页据此不为占位会话取整表 / 任务 / 确认项（#169）。
+ *
+ * 会话路由（#353 C1）之后，处理完的地址会一直留着 `?wf=<当前工作流>`，所以「带了 wf」不再等于「还没处理」：
+ *   - 传了 selectedKey（界面此刻显示的工作流键）：只有 wf 与它不同才算还没处理（地址说去 X、界面还停在 Y）；带着 s / q 一律算（一次性目标，处理完才会去掉）；
+ *   - writingRoute 为真：正在把界面的选中写回地址，地址是旧的、界面才是新的，不算深链（见 lib/sessionRoute.ts）；
+ *   - 没传 selectedKey：沿用旧语义（带了 wf 或 s 就算），给不关心选中状态的调用方与旧单测。
  */
-export function isDeepLinkPending(routeName: unknown, query: Record<string, unknown> | null | undefined): boolean {
+export function isDeepLinkPending(
+  routeName: unknown,
+  query: Record<string, unknown> | null | undefined,
+  selectedKey?: string,
+  writingRoute = false,
+): boolean {
   if (routeName !== 'home') return false
-  const { wf, sid } = deepLinkTarget(query)
-  return !!(wf || sid)
+  const { wf, sid, q } = deepLinkTarget(query)
+  if (sid) return true
+  if (!wf) return false
+  if (selectedKey === undefined) return true
+  if (q) return true
+  if (writingRoute) return false
+  return wf !== selectedKey
 }
 
 export interface PickableSession {

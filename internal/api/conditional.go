@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -53,6 +54,67 @@ func respondConditionalJSON(c *gin.Context, etag string, body []byte) {
 		return
 	}
 	c.Data(http.StatusOK, "application/json; charset=utf-8", body)
+}
+
+// respondJSONETag 序列化 v 并按内容带弱 ETag 回应（#353 B）：正文与 c.JSON(200, v) 逐字节一致，If-None-Match 命中回 304。
+//
+// 用在「切换工作流时每次都要取一遍、而内容绝大多数时候没变」的列表接口上（任务清单、分支动态、检查点、确认项、进展流、文档目录……）：
+// 服务端照常查库与序列化（版本以内容为准，不靠 updated_at 推断，写路径忘了刷新时间也不会让页面拿到过期的 304），省掉的是传输与浏览器的重复解析。
+// 序列化失败时什么也没写、返回错误，调用方按自己接口的错误口径处理。
+func respondJSONETag(c *gin.Context, v any) error {
+	body, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	respondConditionalJSON(c, weakETag(body), body)
+	return nil
+}
+
+// weakETagIgnoringNumber 与 weakETag 一样给内容算弱校验符，但把正文里「"key":<数值>」的数值部分略过不算（键名与冒号仍计入）。
+//
+// 为什么要它（#353 B 热更后复测，D-519）：任务清单里每个带截止时间、还没关闭的任务都带 due_in_sec（距截止的秒数，读取时现算），
+// 它每过一秒就变一次——整份正文因此每次都不一样，内容哈希永远对不上，生产上 388 KB 的清单一次 304 也没拿到（实验库里没有带截止的任务，所以测试没发现）。
+// 页面并不用这个数（倒计时用 due_at 与浏览器时钟算），而「逾期 / 24 小时内到期」的状态变化由 due_state 体现，那是正文里别的字段，
+// 照常计入版本——所以略过 due_in_sec 的数值既不会漏掉真正的变化，也不会让一个秒级漂移的字段毁掉整份缓存。
+// 代价：命中 304 时浏览器复用的那份里，due_in_sec 可能是几十秒甚至更久以前的值（要精确倒计时请用 due_at 自己算）。
+//
+// 匹配的是 JSON 里真正的键：键名两侧是未转义的双引号，而字符串值里出现的双引号一定带反斜杠，所以文本里碰巧写着 due_in_sec 的字符串不会被误判。
+// 数值的字符集取 JSON 数字允许的那几个（-+.eE 与数字）；键后面不是数字（null、字符串……）时一个字节也不略过。
+// 没出现这个键时与 weakETag 完全相同。
+func weakETagIgnoringNumber(content []byte, key string) string {
+	needle := []byte(`"` + key + `":`)
+	h := sha256.New()
+	rest := content
+	for {
+		at := bytes.Index(rest, needle)
+		if at < 0 {
+			_, _ = h.Write(rest)
+			break
+		}
+		end := at + len(needle)
+		_, _ = h.Write(rest[:end])
+		for end < len(rest) && isJSONNumberByte(rest[end]) {
+			end++
+		}
+		rest = rest[end:]
+	}
+	sum := h.Sum(nil)
+	return `W/"` + hex.EncodeToString(sum[:16]) + `"`
+}
+
+func isJSONNumberByte(b byte) bool {
+	return (b >= '0' && b <= '9') || b == '-' || b == '+' || b == '.' || b == 'e' || b == 'E'
+}
+
+// respondJSONETagIgnoring 同 respondJSONETag，但 ETag 不计入 volatileKey 这个键的数值（见 weakETagIgnoringNumber）。
+// 正文仍是完整、最新的（200 时带当下的数值），只是版本比较不再被它拖累。
+func respondJSONETagIgnoring(c *gin.Context, v any, volatileKey string) error {
+	body, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	respondConditionalJSON(c, weakETagIgnoringNumber(body, volatileKey), body)
+	return nil
 }
 
 // marshalSessionsPayload 序列化「{"sessions": [...]}」整表响应（与 c.JSON(200, gin.H{"sessions": sessions}) 逐字节一致），

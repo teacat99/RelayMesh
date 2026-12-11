@@ -5,8 +5,8 @@
 
 import type { BranchAssign, BranchBrief, BranchExpose, BranchFeed, BranchFeedItem, BranchParamEvent, BranchPreset, BranchTasks } from '../api/branches'
 
-/** 一个主会话最多同时有几个活动分支（与服务端 MaxActiveBranches 一致；这里只用来提前提示，真正的校验在服务端）。 */
-export const MAX_ACTIVE_BRANCHES = 8
+/** 一个主会话最多同时有几个活动分支（与服务端 MaxActiveBranches 一致；这里只用来提前提示，真正的校验在服务端）。8 → 32（#339，Q244）。 */
+export const MAX_ACTIVE_BRANCHES = 32
 
 export interface BranchPresetInfo {
   id: BranchPreset
@@ -191,6 +191,34 @@ export function branchLaunchStatus(b: Pick<BranchBrief, 'launch' | 'expose'>): L
     label: l.presets > 1 ? `可启动 · ${l.presets} 条预设` : '可启动',
     hint: `主会话的智能体可以用 preset_run 运行${named || '预设'}${count}唤醒这个分支。运行仍要主机在线、受频率与权限限制；你关掉「启动」后，主会话下一次调用立刻被拒。`,
   }
+}
+
+/** 「配置…」入口清单里的一项：对应运行面板里的一种启动方式。 */
+export interface LaunchConfigEntry {
+  /** 启动方式的 id（runMethods 的 RunMethodId）；点开面板直接落在它上面。 */
+  id: string
+  /** 按钮上的文字：方式名 +（续聊预设已有几条）+ 省略号（点它会打开面板）。 */
+  text: string
+  /** 悬停提示。 */
+  title: string
+}
+
+/**
+ * 分支面板里「启动方式」块的配置入口（#383 二期 B1）：运行面板里每一种此刻可选的启动方式一个按钮，点开直接落在那个方式上，
+ * 不用先去分支的会话页、再在页头找「运行」。方式清单由调用方传入（runMethods 的 visibleMethods，数据驱动：#384 接入 Cursor SDK 时，
+ * 这里自动多了一个按钮，没有改这里）。续聊预设顺带写出已有几条（读不出来就不写）；别的方式的状态由面板左栏自己写，这里不猜。
+ */
+export function launchConfigEntries(b: Pick<BranchBrief, 'launch'>, methods: readonly { id: string; label: string }[]): LaunchConfigEntry[] {
+  return methods.map(m => {
+    const note = m.id === 'preset' && b.launch ? `（${b.launch.presets} 条）` : ''
+    return { id: m.id, text: `${m.label}${note}…`, title: `打开运行面板，为这个分支配置「${m.label}」` }
+  })
+}
+
+/** 主会话页上每个进行中的分支行里「启动方式」按钮打开面板时，标题栏写在「运行」后面的名字：「分支「X」」；没有标题就写编号。 */
+export function launchTargetLabel(b: Pick<BranchBrief, 'title' | 'branch_workflow_id'>): string {
+  const t = b.title?.trim()
+  return `分支「${t || b.branch_workflow_id}」`
 }
 
 // ---------- 状态：发消息 / 替分支定夺请示（#264 I-2）----------
@@ -661,6 +689,37 @@ export function branchPreview(item: BranchFeedItem): string {
   return head + (text.length > 60 ? `${text.slice(0, 60)}…` : text || '分支消息')
 }
 
+// ---------- 瘦身的消息流（#365 S5）----------
+
+/**
+ * 分支消息流请求的查询参数。slim = 消息正文截到 200 字（服务端给 truncated / text_runes 标记），
+ * 要看全文时再按编号取（branchesApi.message）；事件行与没超长的消息不受影响。
+ */
+export function branchFeedParams(limit: number, slim: boolean): Record<string, number> {
+  return slim ? { limit, slim: 1 } : { limit }
+}
+
+/** 全文缓存的键：工作流 + 消息编号（同一个会话页的消息编号全局唯一，带上工作流是为了切换会话时互不串）。 */
+export function branchFullKey(workflowId: string, id: number | undefined): string {
+  return `${workflowId}:${id ?? 0}`
+}
+
+/** 这条消息现在该显示的正文：取到了全文就用全文，否则用消息流里给的（可能是截短的）。 */
+export function branchShownText(item: Pick<BranchFeedItem, 'text'>, full: string | undefined): string {
+  return full ?? item.text ?? ''
+}
+
+/** 这条消息的正文还是截短的吗（要给「展开全文」入口）：是消息、消息流标了 truncated、而且还没取到全文。 */
+export function branchTextIsClipped(item: Pick<BranchFeedItem, 'kind' | 'truncated'>, full: string | undefined): boolean {
+  return item.kind === 'message' && item.truncated === true && full === undefined
+}
+
+/** 「展开全文」按钮的文案；消息流带了全文字数就写上（共 N 字）。 */
+export function branchExpandLabel(item: Pick<BranchFeedItem, 'text_runes'>): string {
+  const n = item.text_runes ?? 0
+  return n > 0 ? `展开全文（共 ${n} 字）` : '展开全文'
+}
+
 // ---------- 条目复用 ----------
 
 function sameFeedItem(a: BranchFeedItem, b: BranchFeedItem): boolean {
@@ -669,6 +728,8 @@ function sameFeedItem(a: BranchFeedItem, b: BranchFeedItem): boolean {
     a.id === b.id &&
     a.at === b.at &&
     a.text === b.text &&
+    a.truncated === b.truncated &&
+    a.text_runes === b.text_runes &&
     a.state === b.state &&
     a.event === b.event &&
     a.branch === b.branch &&

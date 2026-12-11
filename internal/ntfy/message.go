@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/teacat99/RelayMesh/v2/internal/deeplink"
 	"github.com/teacat99/RelayMesh/v2/internal/model"
 )
 
@@ -84,7 +85,9 @@ func BuildRequestMessage(cfg Config, in RequestInfo, merged int) Message {
 		Body:     strings.Join(lines, "\n"),
 		Priority: cfg.msgPriority(KindRequest),
 		Tags:     []string{"speech_balloon"},
-		Click:    cfg.ClickURL,
+		// 点开直接落在这条请求所在的工作流与会话上；只给控制台地址的话，落点是首页默认选中的「全库最新待答复」，
+		// 几个工作流同时有请求时点哪条都可能落到别的工作流（#332）。
+		Click: deeplink.Join(cfg.ClickURL, deeplink.Home(in.WorkflowID, in.SessionID)),
 	}
 }
 

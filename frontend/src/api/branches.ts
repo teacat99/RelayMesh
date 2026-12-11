@@ -7,6 +7,17 @@
 // （请求头由 lib/terminal/unlockRetry 的 carriesUnlock 决定带不带）；终端不可用时服务端不拒绝，而是把放宽的项压回原值并在响应里带 clamped。
 
 import { api } from './client'
+import { branchFeedParams } from '../lib/branch'
+import {
+  normalizeBoardModePlan,
+  normalizeBoardModeResult,
+  normalizeBoardModeView,
+  type BoardModeName,
+  type BoardModePlan,
+  type BoardModeResult,
+  type BoardModeView,
+  type SetBoardModeRequest,
+} from '../lib/boardMode'
 import type { BoardWhyCode } from '../lib/workItems'
 
 /** 向主会话开放的范围（只有人能改）；与 internal/model/branch.go 的 BranchExpose 逐字段一致。 */
@@ -125,6 +136,10 @@ export interface BranchFeedItem {
   /** 发言者所在会话的标题。 */
   actor_title?: string
   text?: string
+  /** 瘦身的消息流（slim=1，#365 S5）里这条消息的正文被截短了（只有前 200 字）；全文用 branchesApi.message 按编号取。 */
+  truncated?: boolean
+  /** truncated 时全文的字数。 */
+  text_runes?: number
   /** message：queued 对方还没读 / delivered 已读 / acked 已确认 / expired。 */
   state?: string
   /**
@@ -233,10 +248,20 @@ export const branchesApi = {
     return (res.data?.branches ?? []) as BranchBrief[]
   },
 
-  /** 一个会话页的分支消息流：自己的角色、关系概况、两个方向的消息与建立 / 结束事件。 */
-  async feed(workflowId: string, limit = 100): Promise<BranchFeed> {
-    const res = await api.get(`/workflows/${encodeURIComponent(workflowId)}/branch-feed`, { params: { limit } })
+  /**
+   * 一个会话页的分支消息流：自己的角色、关系概况、两个方向的消息与建立 / 结束事件。
+   * slim（#365 S5）：消息正文截到 200 字（带 truncated / text_runes），要看全文再用 message 按编号取。
+   */
+  async feed(workflowId: string, opts: { limit?: number; slim?: boolean } = {}): Promise<BranchFeed> {
+    const params = branchFeedParams(opts.limit ?? 100, opts.slim === true)
+    const res = await api.get(`/workflows/${encodeURIComponent(workflowId)}/branch-feed`, { params })
     return res.data.branch_feed as BranchFeed
+  },
+
+  /** 分支消息流里一条消息的全文（瘦身流里 truncated 的消息展开时取）；不属于这个会话的消息流时 404。 */
+  async message(workflowId: string, messageId: number): Promise<{ id: number; text: string }> {
+    const res = await api.get(`/workflows/${encodeURIComponent(workflowId)}/branch-feed/messages/${messageId}`)
+    return res.data.message as { id: number; text: string }
   },
 
   /**
@@ -278,5 +303,33 @@ export const branchesApi = {
   async close(workflowId: string): Promise<{ changed: boolean; branch: BranchBrief; returnedTasks: number[] }> {
     const res = await api.post(`/workflows/${encodeURIComponent(workflowId)}/branch/close`)
     return { changed: !!res.data.changed, branch: res.data.branch as BranchBrief, returnedTasks: (res.data.returned_tasks ?? []) as number[] }
+  },
+
+  /**
+   * 分支任务板模式的现状（#379；workflowId 是分支自己的编号）：存的模式、实际用的板、能不能切换。
+   * 不是分支时 is_branch 为 false（不是错误）；旧服务端没有这个接口（404）时抛错，调用方当作没有开关。
+   */
+  async boardMode(workflowId: string): Promise<BoardModeView> {
+    const res = await api.get(`/workflows/${encodeURIComponent(workflowId)}/board-mode`)
+    const view = normalizeBoardModeView(res.data?.board_mode)
+    if (!view) throw new Error('任务板模式的响应格式不对')
+    return view
+  },
+
+  /** 切换前的预检（只读，不写任何东西）：切完在哪张板、独立板上有什么、要不要二选一、还会连带发生什么。 */
+  async previewBoardMode(workflowId: string, mode: BoardModeName): Promise<BoardModePlan> {
+    const res = await api.get(`/workflows/${encodeURIComponent(workflowId)}/board-mode/preview`, { params: { mode } })
+    const plan = normalizeBoardModePlan(res.data?.plan)
+    if (!plan) throw new Error('预检结果的格式不对')
+    return plan
+  },
+
+  /**
+   * 应用一次切换（整个切换在服务端的一个事务里；幂等，已经是这个模式 changed 为 false）。
+   * 数量与预检不符回 409（弹窗期间内容变了，要重新预检）；没带二次确认的删除回 400。
+   */
+  async setBoardMode(workflowId: string, req: SetBoardModeRequest): Promise<{ result: BoardModeResult; view: BoardModeView | null }> {
+    const res = await api.put(`/workflows/${encodeURIComponent(workflowId)}/board-mode`, req)
+    return { result: normalizeBoardModeResult(res.data?.result ?? { changed: res.data?.changed }), view: normalizeBoardModeView(res.data?.board_mode) }
   },
 }

@@ -25,6 +25,11 @@
   .agent-panel-followup-input { display: flex; gap: 6px; align-items: flex-start; padding: 6px; border-top: 1px solid #bbb; }
   [role="textbox"] { flex: 1; min-height: 26px; border: 1px solid #888; padding: 2px 4px; white-space: pre-wrap; }
   .ui-prompt-input-submit-button { width: 32px; height: 32px; }
+  .new-toolbar { position: relative; display: flex; gap: 6px; padding: 6px; border-top: 1px solid #bbb; }
+  .trigger-cover { position: absolute; left: 0; top: 0; right: 0; height: 32px; z-index: 29; background: rgba(0, 0, 0, 0.02); }
+  .popup { position: absolute; top: 34px; left: 6px; width: 240px; background: #fff; border: 1px solid #888; z-index: 30; }
+  .popup-scroll { max-height: 80px; overflow: auto; }
+  .popup [role="option"], .popup [role="menuitem"] { padding: 3px 6px; cursor: pointer; }
   #modal { position: fixed; left: 300px; top: 100px; width: 260px; height: 120px; background: #fff; border: 2px solid #c00; z-index: 50; }
   #cover { position: fixed; left: 280px; right: 0; bottom: 0; height: 90px; z-index: 40; background: rgba(0, 0, 0, 0.05); }
 </style>
@@ -45,6 +50,8 @@ let newComposer = null // { repo } | null
 let sent = []         // 真正「发出去」的消息：{ conv, repo, text }
 let timers = []
 let counter = 0
+let popup = null      // 新会话工具栏里当前展开的弹层：'env' | 'dir' | null（只在 cfg.picker 打开时有意义）
+let pickerStats = { attach: 0, add: 0, option: 0, share: 0, folder: '' } // 工具栏里被点了什么（只读勘察脚本的断言用）
 let inputs = 0        // 收到的带内容的输入事件个数
 let switched = false  // switchAfterType 只触发一次
 const sidebarEl = document.getElementById('glass-sidebar')
@@ -72,7 +79,15 @@ const norm = s => String(s || '').replace(/\s+/g, ' ').trim()
 //   newDraft: '…'（点 New Agent 之后新输入框里已经有这段内容）、
 //   sidebars: N（侧栏容器 #glass-sidebar 的个数，默认 1：0 = 页面里没有这个容器，2 = 多出一个空的同名容器）、
 //   stopButton: [id…]（这些会话的提交按钮显示「停止」，行状态仍按 state 来）、
-//   switchAfterType: id（有文字输入进来之后页面立刻改选这个会话——模拟用户或客户端在中途切走）
+//   switchAfterType: id（有文字输入进来之后页面立刻改选这个会话——模拟用户或客户端在中途切走）、
+//   ghosts: [kind…]（#331：页面里多出几个「看不见的」role=dialog 元素：offscreen / transparentParent / ariaHiddenParent / tiny / clippedParent / behind / pointerNone；
+//   旧的可见口径会把它们数成对话框，人眼可见口径不该数）、fadingBlocker（一个半透明父层里的真对话框：淡入淡出中，仍要数）
+// cfg.picker（只读勘察脚本的测试用，默认没有）：点 New Agent 之后，新输入框上方多一条工具栏——「Environment」菜单按钮（aria-haspopup=menu）、
+//   「Folder」列表按钮（aria-haspopup=listbox，弹层里有搜索框、cfg.picker.folders 个可滚动的选项与一个「Add folder…」入口）与一个「Attach file」按钮
+//   （直接动作，不是弹层）。cfg.picker.addOpens: 'window' 时点「Add folder…」会 window.open 一个新页面（模拟系统对话框这类新的调试目标）；
+//   cfg.picker.neverClose: 弹层怎么都关不掉（只有切走才消失）；cfg.picker.coverTrigger: 弹层展开时有一层盖住所有触发按钮（模拟模态弹层：再点触发按钮点不到，只有切走会话才收起）；
+//   cfg.picker.folderLabel: 目录按钮上的文字；cfg.picker.shareMenu: 工具栏末尾再多一个 aria-label=Share 的菜单按钮（名字在勘察的排除词里：默认不展开，--also-expand 匹配了才展开）。
+//   window.__state().picker 报告当前弹层与被点的次数（attach / add / option / share——share 是 Share 菜单被展开的次数）。
 // window.__state().inputs：页面收到的「带内容的输入事件」个数（我们输入文字走 Input.insertText，会触发一次；
 //   清理草稿时内容为空，不计）。用来断言「根本没开始输入」：任何点发送之前的拒绝，只要不是输入阶段本身出的问题，都应是 0。
 window.__reset = function (c) {
@@ -81,7 +96,9 @@ window.__reset = function (c) {
   counter = 0
   inputs = 0
   switched = false
+  popup = null
   cfg = Object.assign({ repos: ['repo:github.com/teacat99/relaymesh-private'], newAgentButtons: 1, newMode: 'editor', newRows: 1, newRowMs: 40, mountMs: 30 }, c || {})
+  pickerStats = { attach: 0, add: 0, option: 0, share: 0, folder: (cfg.picker && cfg.picker.folderLabel) || 'Pick a folder' }
   convs = (cfg.convs || []).map(x => ({ id: x.id, repo: x.repo || cfg.repos[0], state: x.state || 'done', bubbles: (x.bubbles || [{ role: 'user', text: 'hi' }, { role: 'assistant', text: 'ok' }]).map(b => ({ ...b })) }))
   selected = cfg.selected === undefined ? null : cfg.selected
   mounted = new Set(cfg.mounted || convs.map(x => x.id))
@@ -112,6 +129,7 @@ window.__state = function () {
     sent: sent.map(s => ({ ...s })),
     selected,
     newComposer: newComposer ? { ...newComposer } : null,
+    picker: { popup, ...pickerStats },
     drafts: Object.fromEntries(Object.entries(drafts).map(([k, v]) => [k, v])),
     convs: convs.map(c => ({ id: c.id, repo: c.repo, state: c.state, bubbles: c.bubbles.length })),
   }
@@ -205,20 +223,109 @@ function render() {
   panels.textContent = ''
   for (const c of convs) if (mounted.has(c.id)) panels.append(renderShell(c))
   if (newComposer) {
-    const shell = el('div', { 'data-agent-panel-conversation-shell': '' }, [el('div', { class: 'bubbles' }), renderComposer('__new', '')])
-    panels.append(shell)
+    const kids = [el('div', { class: 'bubbles' })]
+    if (cfg.picker) kids.push(renderToolbar())
+    kids.push(renderComposer('__new', ''))
+    panels.append(el('div', { 'data-agent-panel-conversation-shell': '' }, kids))
   }
   const ov = document.getElementById('overlay')
   ov.textContent = ''
   if (cfg.blocker || window.__blocker) ov.append(el('div', { id: 'modal', role: 'dialog' }, ['Are you sure?']))
+  if (cfg.fadingBlocker) ov.append(el('div', { style: 'opacity:.5' }, [el('div', { id: 'modal-fade', role: 'dialog', style: 'position:fixed;left:300px;top:260px;width:200px;height:80px;background:#fff;border:2px solid #c00;z-index:50' }, ['Fading dialog'])]))
+  for (const [i, g] of (cfg.ghosts || []).entries()) ov.append(ghostDialog(g, i))
   if (cfg.coverSubmit) ov.append(el('div', { id: 'cover' }))
+}
+
+// 看不见的 role=dialog 元素（#331）。每个都带 class=ghost-<kind>、aria-label=ghost（5 个字符）与文字 GHOST-<kind>（测试断言报告里不能出现这段文字）。
+// 可见的几何位置是 160×44，第 i 个放在 left:320px、top:40+52*i 处（互不重叠），z-index:60 压在页面上——这样每个元素只被它自己那一条信号排除。
+function ghostDialog(kind, i) {
+  const top = 40 + 52 * i
+  const geo = 'left:320px;top:' + top + 'px;'
+  const box = 'width:160px;height:44px;background:#fff;border:1px solid #888;'
+  const dlg = extra => el('div', { role: 'dialog', 'aria-label': 'ghost', class: 'ghost-' + kind, style: box + extra }, ['GHOST-' + kind])
+  switch (kind) {
+    case 'offscreen': return dlg('position:fixed;left:-9999px;top:' + top + 'px;')
+    case 'transparentParent': return el('div', { style: 'opacity:0' }, [dlg('position:fixed;' + geo + 'z-index:60;')])
+    case 'ariaHiddenParent': return el('div', { 'aria-hidden': 'true' }, [dlg('position:fixed;' + geo + 'z-index:60;')])
+    case 'tiny': return el('div', { role: 'dialog', 'aria-label': 'ghost', class: 'ghost-tiny', style: 'position:fixed;' + geo + 'width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);' }, ['GHOST-tiny'])
+    case 'clippedParent': return el('div', { style: 'position:fixed;' + geo + 'width:0;height:0;overflow:hidden;' }, [dlg('')])
+    case 'behind': return dlg('position:fixed;' + geo + 'z-index:-1;')
+    case 'pointerNone': return dlg('position:fixed;' + geo + 'z-index:60;pointer-events:none;')
+  }
+  return el('span')
 }
 
 window.__showBlocker = function () { window.__blocker = true; render() }
 
+// ---- 新会话工具栏（cfg.picker，只读勘察脚本的测试用）----
+function togglePopup(name) {
+  if (cfg.picker && cfg.picker.neverClose && popup === name) return
+  popup = popup === name ? null : name
+  render()
+}
+
+function renderToolbar() {
+  const envBtn = el('button', { class: 'pk', 'aria-haspopup': 'menu', 'aria-expanded': popup === 'env' ? 'true' : 'false', 'aria-label': 'Environment' }, ['Local'])
+  envBtn.addEventListener('click', () => togglePopup('env'))
+  const dirBtn = el('button', { class: 'pk', 'aria-haspopup': 'listbox', 'aria-expanded': popup === 'dir' ? 'true' : 'false', 'aria-label': 'Folder' }, [pickerStats.folder])
+  dirBtn.addEventListener('click', () => togglePopup('dir'))
+  const attach = el('button', { class: 'pk', 'aria-label': 'Attach file' }, ['+'])
+  attach.addEventListener('click', () => { pickerStats.attach++ })
+  const kids = [envBtn, dirBtn, attach]
+  if (cfg.picker.shareMenu) {
+    const shareBtn = el('button', { class: 'pk', 'aria-haspopup': 'menu', 'aria-expanded': popup === 'share' ? 'true' : 'false', 'aria-label': 'Share' }, ['Share'])
+    shareBtn.addEventListener('click', () => { if (popup !== 'share') pickerStats.share++; togglePopup('share') })
+    kids.push(shareBtn)
+  }
+  if (popup && cfg.picker.coverTrigger) kids.push(el('div', { class: 'trigger-cover' }))
+  if (popup === 'env') kids.push(popupEnv())
+  if (popup === 'dir') kids.push(popupDir())
+  if (popup === 'share') kids.push(popupShare())
+  return el('div', { class: 'new-toolbar', 'data-testid': 'new-agent-toolbar' }, kids)
+}
+
+function popupEnv() {
+  const items = ['Local', 'Cloud'].map(t => {
+    const i = el('div', { role: 'menuitem' }, [t])
+    i.addEventListener('click', () => { pickerStats.option++ })
+    return i
+  })
+  return el('div', { role: 'menu', class: 'popup', 'aria-label': 'Environment' }, items)
+}
+
+function popupShare() {
+  const items = ['Copy link', 'Export'].map(t => {
+    const i = el('div', { role: 'menuitem' }, [t])
+    i.addEventListener('click', () => { pickerStats.option++ })
+    return i
+  })
+  return el('div', { role: 'menu', class: 'popup', 'aria-label': 'Share' }, items)
+}
+
+function popupDir() {
+  const n = cfg.picker.folders === undefined ? 8 : cfg.picker.folders
+  const search = el('input', { type: 'search', placeholder: 'Search folders' })
+  const list = el('div', { class: 'popup-scroll' }, Array.from({ length: n }, (_, i) => {
+    const o = el('div', { role: 'option' }, ['/home/user/projects/p' + (i + 1)])
+    o.addEventListener('click', () => { pickerStats.option++ })
+    return o
+  }))
+  const add = el('div', { role: 'option', 'data-add-folder': '' }, ['Add folder…'])
+  add.addEventListener('click', () => {
+    pickerStats.add++
+    if (cfg.picker.addOpens === 'window') window.open('about:blank#fake-native-dialog', '_blank')
+  })
+  return el('div', { role: 'listbox', class: 'popup', 'aria-label': 'Folders' }, [search, list, add])
+}
+
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && popup && !(cfg.picker && (cfg.picker.coverTrigger || cfg.picker.neverClose))) { popup = null; render() }
+})
+
 // ---- 行为 ----
 function onSelect(id) {
   newComposer = null
+  popup = null
   selected = id
   if (cfg.blockerAfterSelect) window.__blocker = true
   if (!mounted.has(id) && !(cfg.neverMount || []).includes(id)) {

@@ -5,6 +5,9 @@ import { useNormsStore } from '@/stores/norms'
 import type { UserNorm } from '@/api/client'
 import OnlineFlowDiagram from '../OnlineFlowDiagram.vue'
 import FlowPromptsSettings from '../FlowPromptsSettings.vue'
+import ModeSection from './ModeSection.vue'
+import AsyncContractPreview from './AsyncContractPreview.vue'
+import ServerInstructionsCard from './ServerInstructionsCard.vue'
 import {
   Brain,
   BookOpen,
@@ -87,6 +90,8 @@ async function handleNormToggle(norm: UserNorm) {
 
 <template>
   <div class="space-y-4">
+    <!-- 共用：两种对话模式都会读到的内容（#374） -->
+    <ModeSection scope="prompts" mode="shared">
     <!-- 用户记忆 -->
     <div class="space-y-2 p-4 rounded-xs border border-border/80 bg-card/40 font-mono text-xs">
       <div class="flex items-center gap-2 border-b border-border/70 pb-2">
@@ -107,11 +112,8 @@ async function handleNormToggle(norm: UserNorm) {
       ></textarea>
     </div>
 
-    <!-- 流程流转状态图（自管折叠） -->
-    <OnlineFlowDiagram />
-
-    <!-- 提示词系统模板配置 -->
-    <FlowPromptsSettings />
+    <!-- MCP 服务指引（原「状态流转系统提示词配置」里的 00 节，两种模式共用） -->
+    <ServerInstructionsCard />
 
     <!-- 规范库 (Skills) -->
     <div class="rounded-xs border border-border/80 bg-card/40 font-mono text-xs">
@@ -219,5 +221,24 @@ async function handleNormToggle(norm: UserNorm) {
         </div>
       </div>
     </div>
+    </ModeSection>
+
+    <!-- 异步对话：智能体实际收到的回执（只读，服务端同一段逻辑现算，#374） -->
+    <ModeSection
+      scope="prompts"
+      mode="async"
+      summary="异步对话里智能体的行为说明由服务端内置、随每次回执下发，不在这里编辑，也不在页面里另存一份；下面只读展示它实际收到的内容。授权档位在「会话规范」分类的「授权档位」页签里管理。"
+    >
+      <AsyncContractPreview />
+    </ModeSection>
+
+    <!-- 同步 1:1（兼容）：阻塞等你回复时才用到的流转图与两段回执提示词，默认折叠 -->
+    <ModeSection scope="prompts" mode="sync">
+      <!-- 流程流转状态图（自管折叠） -->
+      <OnlineFlowDiagram />
+
+      <!-- 同步等待 / 超时两段回执提示词 -->
+      <FlowPromptsSettings />
+    </ModeSection>
   </div>
 </template>

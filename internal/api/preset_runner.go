@@ -22,7 +22,7 @@ func (p presetRunner) List(ctx context.Context, a mcp.PresetRunActor) (any, any,
 	if err != nil {
 		return nil, nil, err
 	}
-	return views, p.hub.AgentRunLimitsView(), nil
+	return views, p.hub.AgentRunLimitsView(ctx), nil
 }
 
 func (p presetRunner) Status(ctx context.Context, a mcp.PresetRunActor, preset string) (any, error) {

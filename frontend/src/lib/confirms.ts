@@ -1,7 +1,7 @@
 // 确认项（Q12）的纯逻辑：作答校验、推荐采用、分组、时间线落点、文档决策卡汇总、答复文案。
 // 与 internal/confirm 里的规则保持一致（推荐选项的取法、L2 不进批量），界面只负责呈现。
 
-import type { ConfirmItem, ConfirmKind, ConfirmOption, ConfirmRisk, ConfirmStatus } from '../api/confirms'
+import type { ConfirmItem, ConfirmKind, ConfirmListQuery, ConfirmOption, ConfirmRisk, ConfirmStatus } from '../api/confirms'
 
 export const CONFIRM_NOTE_MAX = 2000
 /** 自定义答复（#183）的字数上限，与服务端 model.ConfirmCustomMax 一致。 */
@@ -221,6 +221,35 @@ export function recallOptions(item: Pick<ConfirmItem, 'options' | 'status' | 'an
   return out
 }
 
+/**
+ * 确认项列表的请求参数（api 的 list 用它，单独成纯函数好测）。
+ * slim（#365 S4）：已处理的确认项不带正文与选项说明（服务端给 slim:true 标记），时间线上折叠行只要标题与结局；
+ * 展开回看时才按需取这一张的详情（recallDetail / store.ensureDetail）。待处理的确认项不受影响，永远带全文。
+ */
+export function confirmListParams(q: ConfirmListQuery): Record<string, string | number> {
+  const params: Record<string, string | number> = {}
+  if (q.status?.length) params.status = q.status.join(',')
+  if (q.kind?.length) params.kind = q.kind.join(',')
+  if (q.task_seq) params.task_seq = q.task_seq
+  if (q.doc_id) params.doc_id = q.doc_id
+  if (q.limit) params.limit = q.limit
+  if (q.offset) params.offset = q.offset
+  if (q.order === 'asc') params.order = 'asc'
+  if (q.slim) params.slim = 1
+  return params
+}
+
+/**
+ * 回看一张处理过的卡时该用哪一份内容（#365 S4）：列表给的不是瘦身版就用它自己；
+ * 是瘦身版（slim = 正文 / 选项说明被省略了）就要用按需取回的详情——详情的更新时间必须与列表这条一致才算新鲜
+ * （不一致说明期间被改过，宁可重取也不展示旧内容）。还没有可用的详情时返回 null，由调用方去取并显示「正在加载」。
+ */
+export function recallDetail(item: ConfirmItem, detail: ConfirmItem | undefined): ConfirmItem | null {
+  if (!item.slim) return item
+  if (detail && detail.updated_at === item.updated_at) return detail
+  return null
+}
+
 const pad2 = (n: number) => String(n).padStart(2, '0')
 
 /** 「10-15 17:32」（浏览器本地时间）；时间无法解析时为空串。 */
@@ -335,6 +364,8 @@ export interface DocDecisionView {
   status: DecisionStatus | string
   status_note?: string
   confirm_ref?: string
+  /** 对应确认项上实际存着的「允许备注」（服务端校验备注就看它）；还没有对应确认项时没有这个字段。 */
+  allow_note?: boolean
   answer?: { options: string[]; note?: string; custom?: string; by?: string }
   answered_at?: string
 }
@@ -362,6 +393,16 @@ export function matchDecisionViews(
     used.set(id, n + 1)
     return byId.get(id)?.[n]
   })
+}
+
+/**
+ * 这张文档决策卡的备注框要不要显示（#342：备注默认允许）。有对应确认项时以服务端报告的 allow_note 为准——校验备注就看它，
+ * 升级前建好、还在等答复的老卡库里是 false，直到下一次保存文档才同步，这期间界面不能显示一个提交会被拒的备注框；
+ * 还没有（编辑预览、尚未同步）时按围栏自己写的 note：不写 = 允许，显式写 false 才关。与 Go 的 DecisionCard.AllowsNote 对齐。
+ */
+export function decisionNoteAllowed(view: Pick<DocDecisionView, 'allow_note'> | undefined, card: { note?: boolean }): boolean {
+  if (typeof view?.allow_note === 'boolean') return view.allow_note
+  return card.note !== false
 }
 
 /** 这张决策卡现在能不能作答：围栏合法、已有对应的确认项、且还在待处理。 */

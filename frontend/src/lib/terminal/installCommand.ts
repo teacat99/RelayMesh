@@ -47,7 +47,7 @@ export interface SshGatewayOption {
  *   - notify：Agent 定期问 Hub 有没有更新的版本，只在日志与主机卡片上提示，不下载、不安装；
  *   - silent：在允许的时间段内自己下载、验证发布签名、升级；window 是允许「开始」的时间段（HH:MM-HH:MM，主机本地时间，可跨午夜），空 = 不限。
  * 同意由安装命令写在主机本地（Hub 改不了），随时可以在主机上 `auto-upgrade disable` 收回；Hub 管理员另有一个总闸，没打开时 Hub 不批准静默升级。
- * 省略整个选项（null / undefined）等同于默认：不碰自动升级。
+ * 省略整个选项（null / undefined）等同于默认：不碰自动升级（升级命令里就是「保持这台主机现有的设置」）。
  */
 export interface AutoUpgradeOption {
   mode: 'notify' | 'silent'
@@ -108,9 +108,10 @@ export interface InstallInput {
   /** SSH 网关选项；省略即默认（开启）。临时运行不提供网关，选项被忽略（但不能给允许名单）。 */
   sshGateway?: SshGatewayOption | null
   /**
-   * 装好后同时开启自动升级；省略即默认（不碰）。只有「Linux + 常驻服务 + 服务端自带的安装源」可用：
+   * 装好（或升级成功）后同时开启自动升级；省略即默认（不碰）。只有「Linux + 常驻服务 + 服务端自带的安装源」可用：
    * 只有 Linux 的 systemd 常驻服务有「自己升级」的能力；而选项要求 Agent 认识 --auto-upgrade，只有和这个 Web 同一次发布的、
-   * 服务端自带的 Agent 才一定认识（GitHub 上的版本可能更旧）。升级命令不改服务配置，选项不参与。
+   * 服务端自带的 Agent 才一定认识（GitHub 上的版本可能更旧）。
+   * 升级命令（action: 'upgrade'）同样可带：同意在升级成功之后才写，已经开启过的按这次的选择更新，没选就保持现状（#349）。
    */
   autoUpgrade?: AutoUpgradeOption | null
   /**
@@ -168,7 +169,7 @@ export function githubInstallerUrl(os: TargetOS, release?: string | null): strin
 
 const HOST_RE = /^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$/
 const IPV6_RE = /^[0-9A-Fa-f:.]+(%[A-Za-z0-9._~-]+)?$/
-const PIN_RE = /^sha256:[0-9a-f]{64}$/
+export const PIN_RE = /^sha256:[0-9a-f]{64}$/
 const TICKET_RE = /^[0-9a-f]{32}$/
 const SPKI_RE = /^sha256\/\/[A-Za-z0-9+/]{43}=$/
 
@@ -252,12 +253,17 @@ export function buildInstallCommand(input: InstallInput): InstallOutput {
       }
     }
   }
-  const auto = upgrade ? null : (input.autoUpgrade ?? null)
+  // 升级命令也可以带自动升级（#349）：Agent 在升级成功之后才写同意；规则（平台、来源、时间段）与安装时一致。
+  const auto = input.autoUpgrade ?? null
   if (auto) {
     if (auto.mode !== 'notify' && auto.mode !== 'silent') {
       errors.push('自动升级的模式应为「提示」或「静默」')
     } else if (input.os !== 'linux' || temporary) {
-      errors.push('自动升级目前只有 Linux 上由 systemd 管理的常驻服务支持：请选择 Linux +「常驻服务」，或取消自动升级（之后用升级命令手动升级）')
+      errors.push(
+        upgrade
+          ? '自动升级目前只有 Linux 上由 systemd 管理的常驻服务支持：这台主机不是 Linux，请取消自动升级'
+          : '自动升级目前只有 Linux 上由 systemd 管理的常驻服务支持：请选择 Linux +「常驻服务」，或取消自动升级（之后用升级命令手动升级）',
+      )
     } else if (!hub) {
       errors.push('自动升级选项只在从服务端自带的安装源安装时可用（GitHub 上的 Agent 版本可能还不认识它）：请先开启发现窗口')
     } else if (auto.mode === 'notify' && (auto.window ?? '') !== '') {
@@ -401,6 +407,12 @@ export function buildInstallCommand(input: InstallInput): InstallOutput {
     warnings.push(
       `自动升级（静默）：发现新版本后，在${auto.window ? `允许的时间段（${auto.window}，主机本地时间）内` : '任何时间'}自己下载、验证发布签名并升级——没有签名或签名不对的版本一律不安装，新版本连不上 Hub 会自动还原；会话由守护进程持有，不受 Agent 重启影响。` +
         '同意写在这台主机本地，Hub 改不了，随时可以在这台主机上执行 relaymesh-agent auto-upgrade disable 收回。Hub 管理员需要先在设置里打开「Agent 自动升级」总闸，否则 Hub 不批准。',
+    )
+  }
+  if (auto && upgrade) {
+    warnings.push(
+      '自动升级的同意只会在升级成功之后才写在这台主机上（升级失败不会写）；这台主机已经开启过的，按这次的选择更新模式与时间段。' +
+        '同意没能写成时升级不会回退，命令会说明原因并给出补开的办法。',
     )
   }
   if (gwOn && (!gw.enabled || gw.allow.length > 0)) {

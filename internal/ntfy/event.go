@@ -3,9 +3,10 @@ package ntfy
 import (
 	"fmt"
 	"log"
-	"net/url"
 	"strings"
 	"time"
+
+	"github.com/teacat99/RelayMesh/v2/internal/deeplink"
 )
 
 // 「新消息类」通知（agent_text / ask_card / mention / approval_waiting）的推送，由统一通知闸（internal/notify）放行后交来。
@@ -195,7 +196,7 @@ func BuildEventMessage(cfg Config, in EventInfo, count, merged int) Message {
 		Body:     strings.Join(lines, "\n"),
 		Priority: priority,
 		Tags:     []string{eventTag(in.Kind)},
-		Click:    eventClick(cfg.ClickURL, in.DeepLink),
+		Click:    deeplink.Join(cfg.ClickURL, in.DeepLink),
 	}
 }
 
@@ -237,6 +238,8 @@ func eventBody(in EventInfo, count int) string {
 		return "终端在等你批准"
 	case "board_stale":
 		return "有指派很久没人接"
+	case "capsule_due":
+		return "恢复胶囊该更新了"
 	}
 	return "有新消息"
 }
@@ -251,37 +254,10 @@ func eventTag(kind string) string {
 		return "warning"
 	case "board_stale":
 		return "hourglass_flowing_sand"
+	case "capsule_due":
+		return "pill"
 	}
 	return "speech_balloon"
-}
-
-// eventClick 把深链拼到「点击打开的地址」后面；没有配置地址时点击没有动作。
-func eventClick(base, link string) string {
-	base = strings.TrimSpace(base)
-	if base == "" {
-		return ""
-	}
-	if link == "" || link[0] != '/' {
-		return base
-	}
-	u, err := url.Parse(base)
-	if err != nil {
-		return base
-	}
-	path, query := link, ""
-	if i := strings.IndexByte(link, '?'); i >= 0 {
-		path, query = link[:i], link[i+1:]
-	}
-	u.Path = strings.TrimRight(u.Path, "/") + path
-	u.RawPath = ""
-	switch {
-	case query == "":
-	case u.RawQuery == "":
-		u.RawQuery = query
-	default:
-		u.RawQuery += "&" + query
-	}
-	return u.String()
 }
 
 // clipTotal 按字符数截断，省略号计入上限（总长不超过 max）。设计稿要求预览 ≤ 120 字，是含省略号的总长。

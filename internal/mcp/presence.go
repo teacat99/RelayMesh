@@ -79,7 +79,7 @@ func (s *Server) holdRemaining(sessionID string, ch chan *model.FeedbackSession)
 			continue
 		}
 		now := time.Now()
-		left := w.startedAt.Add(time.Duration(w.timeoutSec)*time.Second + w.extra).Sub(now)
+		left := w.startedAt.Add(time.Duration(w.timeoutSec)*s.waitSecond() + w.extra).Sub(now)
 		if !w.lastTick.IsZero() && now.Sub(w.lastTick) <= typingFreshness {
 			if wait := typingFreshness - now.Sub(w.lastTick) + time.Second; wait > left {
 				left = wait

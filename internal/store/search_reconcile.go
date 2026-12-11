@@ -134,7 +134,13 @@ func (e *searchEngine) allocRowID(tx *gorm.DB, touched time.Time) (int64, error)
 
 // reconcileKind 对账一类内容：先撤掉已无源行的条目，再补缺的、再重写版本戳变了的。
 // 三步都是库内的集合查询加小批量事务，批次之间让出（pace）；markReady 为 true 时对账完成后记下「该类已回填」。
-func (e *searchEngine) reconcileKind(ctx context.Context, src *searchSource, pace time.Duration, markReady bool) error {
+//
+// changed 决定要不要做第三步（比对版本戳）。版本戳里带 length(正文) 一类的项，SQLite 为了数字符得把整段文本（含溢出页）读出来，
+// 所以这一步等于把所有带正文的表再读一遍。生产库 11-30 备份副本上按进程读字节数实测：前两步（轻对账）约 92 MB，
+// 加上第三步（完整对账）约 189 MB——表行带几 KB 正文，连「只看主键与有没有条目」也要把表的叶子页走一遍。
+// 后台的启动 / 30 分钟周期对账只做前两步（changed=false），完整对账 6 小时一次（searchDeepRepairEvery）；
+// 刚整体重建完的索引（条目全是新写的）、与启动后第一次对账也不需要比版本戳。
+func (e *searchEngine) reconcileKind(ctx context.Context, src *searchSource, pace time.Duration, markReady, changed bool) error {
 	db := e.s.db
 	var prev string
 	for {
@@ -157,7 +163,11 @@ func (e *searchEngine) reconcileKind(ctx context.Context, src *searchSource, pac
 			return err
 		}
 	}
-	for _, list := range []func(context.Context, *gorm.DB, string, int) ([]string, error){src.listMissing, src.listChanged} {
+	lists := []func(context.Context, *gorm.DB, string, int) ([]string, error){src.listMissing}
+	if changed {
+		lists = append(lists, src.listChanged)
+	}
+	for _, list := range lists {
 		after := ""
 		for {
 			refs, err := list(ctx, db, after, searchBatchRows)
@@ -213,7 +223,8 @@ func (e *searchEngine) rebuild(ctx context.Context, pace time.Duration) error {
 		return err
 	}
 	for _, src := range searchSources() {
-		if err := e.reconcileKind(ctx, src, pace, true); err != nil {
+		// 刚清空后回填：条目全是这一刻按源行新写的，比版本戳没有意义（只会白读一遍所有正文）。
+		if err := e.reconcileKind(ctx, src, pace, true, false); err != nil {
 			return err
 		}
 	}

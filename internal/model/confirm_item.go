@@ -182,6 +182,38 @@ type ConfirmItemView struct {
 	Addressee   string             `json:"addressee,omitempty"`
 	EscalatedAt *time.Time         `json:"escalated_at,omitempty"`
 	Escalation  *ConfirmEscalation `json:"escalation,omitempty"`
+
+	// Slimmed 只在「瘦身」列表里才为 true（#365 S4，见 Slim）：正文 / 选项说明在这一项里被省略了，完整内容按编号取详情。
+	// 完整形态的响应里不出现，与以前逐字节一致。
+	Slimmed bool `json:"slim,omitempty"`
+}
+
+// Slim 把确认项压成「列表用的瘦身形态」（#365 S4，GET /workflows/:id/confirms?slim=1）：正文清空，选项只留 id / 标签 / 推荐标记
+// （选项说明 detail 清空）；确实省略了东西时 Slimmed 置位，客户端据此知道展开时要去取详情（GET /workflows/:id/confirms/:ref）。
+// 会话页每切一次工作流都取最近 60 张已处理的确认卡，其中正文占八成以上，而折叠的行只显示标题与结局。
+//
+// 只用于已处理的确认项：待处理的卡片要就地作答，永远带全文（调用方负责只对非待处理项调用）。瘦身只发生在响应副本上，不能写回库。
+// 幂等：再调一次不会改变内容，Slimmed 也不会被清掉。
+func (v *ConfirmItemView) Slim() {
+	omitted := v.Body != ""
+	v.Body = ""
+	// 选项是视图自己解码出来的一份，但仍按「不改共享数据」写：有说明的选项才换一份新切片
+	for i := range v.Options {
+		if v.Options[i].Detail == "" {
+			continue
+		}
+		slimmed := make([]ConfirmOption, len(v.Options))
+		copy(slimmed, v.Options)
+		for j := range slimmed {
+			slimmed[j].Detail = ""
+		}
+		v.Options = slimmed
+		omitted = true
+		break
+	}
+	if omitted {
+		v.Slimmed = true
+	}
 }
 
 // NewConfirmItemView 把库里的行转成对外视图（选项 JSON 损坏时返回空选项，不让一行脏数据拖垮整个列表）。

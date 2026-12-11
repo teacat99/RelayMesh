@@ -18,10 +18,16 @@ import {
   WORK_LIMITS,
   WORK_STAGES,
   WORK_STAGE_META,
+  WORK_STATE_META,
   WORK_STATES,
   assigneeOptions,
   assigneeView,
   batchProgress,
+  canFinishParent,
+  checkPark,
+  hasResumePath,
+  parentAllAbandoned,
+  parkPatch,
   boardChipText,
   boardMemberList,
   buildModuleTree,
@@ -111,31 +117,34 @@ function item(over: Partial<WorkItem> = {}): WorkItem {
 }
 
 describe('状态与类型元数据', () => {
-  test('五个状态都有名称；筛选条先放需要关注的，默认不显示已搁置', () => {
-    assert.deepEqual(WORK_STATES, ['todo', 'doing', 'review', 'done', 'shelved'])
-    assert.deepEqual(WORK_FILTER_ORDER, ['doing', 'review', 'todo', 'done', 'shelved'])
-    assert.deepEqual(DEFAULT_VISIBLE_STATES, ['doing', 'review', 'todo', 'done'])
+  test('七个状态都有名称；评审排在进行中前面，筛选条先放需要关注的，默认不显示已搁置与已废弃（评审是活跃任务，默认显示）', () => {
+    assert.deepEqual(WORK_STATES, ['todo', 'user_review', 'doing', 'review', 'done', 'shelved', 'abandoned'])
+    assert.deepEqual(WORK_FILTER_ORDER, ['user_review', 'doing', 'review', 'todo', 'done', 'shelved', 'abandoned'])
+    assert.deepEqual(DEFAULT_VISIBLE_STATES, ['user_review', 'doing', 'review', 'todo', 'done'])
     assert.deepEqual([...WORK_FILTER_ORDER].sort(), [...WORK_STATES].sort())
-    assert.deepEqual(WORK_STATES.map(stateLabel), ['待办', '进行中', '验证中', '已完成', '已搁置'])
+    assert.deepEqual(WORK_STATES.map(stateLabel), ['待办', '评审', '进行中', '验证中', '已完成', '已搁置', '已废弃'])
+    // 评审既表示「等你评审 / 拍板」，也表示「评估中」：提示语把「活跃、不是搁置」讲清楚
+    assert.match(WORK_STATE_META.user_review.hint, /评估/)
+    assert.match(WORK_STATE_META.user_review.hint, /不是搁置/)
     assert.equal(stateLabel('mystery'), 'mystery')
     assert.equal(stateLabel(''), '未知')
     assert.equal(kindLabel('research'), '调研与方案')
     assert.equal(kindLabel(''), '未分类')
   })
 
-  test('已完成与已搁置都算离开主线', () => {
-    assert.deepEqual(WORK_STATES.filter(isClosedState), ['done', 'shelved'])
+  test('已完成、已搁置与已废弃都算离开主线', () => {
+    assert.deepEqual(WORK_STATES.filter(isClosedState), ['done', 'shelved', 'abandoned'])
     assert.equal(workRef({ seq: 12 }), '#12')
   })
 
   test('字数上限与后端常量一致', () => {
-    assert.deepEqual(WORK_LIMITS, { title: 200, description: 1000, progress: 500, conclusion: 400, note: 500, label: 24, labels: 8, ref: 200, refs: 10, updates: 20, compactAfterDays: 90, improve: 450 })
+    assert.deepEqual(WORK_LIMITS, { title: 200, description: 1000, progress: 500, conclusion: 400, resumeWhen: 300, note: 500, label: 24, labels: 8, ref: 200, refs: 10, updates: 20, compactAfterDays: 90, improve: 450 })
   })
 })
 
 describe('快捷操作', () => {
   test('每个状态恰好有一个主操作，且沿主线向前', () => {
-    const forward: Record<WorkState, WorkState> = { todo: 'doing', doing: 'review', review: 'done', done: 'doing', shelved: 'todo' }
+    const forward: Record<WorkState, WorkState> = { todo: 'doing', user_review: 'doing', doing: 'review', review: 'done', done: 'doing', shelved: 'todo', abandoned: 'todo' }
     for (const s of WORK_STATES) {
       const actions = quickActions(s)
       assert.ok(actions.length >= 1, s)
@@ -154,7 +163,7 @@ describe('快捷操作', () => {
 
   test('「已完成」绑定在开发流程上：验证通过就直接标记，没有二次确认；主操作的文案跟着流程走', () => {
     const primaries = Object.fromEntries(WORK_STATES.map(s => [s, quickActions(s).find(a => a.primary)?.label ?? '']))
-    assert.deepEqual(primaries, { todo: '开始', doing: '进入验证', review: '标记完成', done: '', shelved: '恢复为待办' })
+    assert.deepEqual(primaries, { todo: '开始', user_review: '通过，继续做', doing: '进入验证', review: '标记完成', done: '', shelved: '恢复为待办', abandoned: '重新打开' })
     assert.ok(WORK_STATES.every(s => quickActions(s).every(a => !('confirm' in a))), '不再有需要二次确认的操作')
   })
 
@@ -302,6 +311,18 @@ describe('分组与排序', () => {
     assert.deepEqual([...items].sort(compareRecent).map(i => i.id), [6, 1, 3, 5, 4, 2])
   })
 
+  test('评审排在模块最前（球在你手里、最容易被忽略），比进行中还靠前；搁置仍在待办之后（#325）', () => {
+    const items = [
+      item({ id: 1, state: 'doing', updated_at: '2026-10-09T00:00:00Z' }),
+      item({ id: 2, state: 'user_review', updated_at: '2026-10-01T00:00:00Z' }),
+      item({ id: 3, state: 'shelved', updated_at: '2026-10-09T00:00:00Z' }),
+      item({ id: 4, state: 'todo', updated_at: '2026-10-09T00:00:00Z' }),
+      item({ id: 5, state: 'user_review', updated_at: '2026-10-05T00:00:00Z' }),
+    ]
+    // 评审里同状态按最近进展：#5 比 #2 新
+    assert.deepEqual([...items].sort(compareInModule).map(i => i.id), [5, 2, 1, 4, 3])
+  })
+
   test('排序比较器遇到未知状态不崩溃，排到最后', () => {
     const weird = item({ id: 9, state: 'weird' as WorkState })
     const ok = item({ id: 10, state: 'done' })
@@ -392,8 +413,8 @@ describe('分组与排序', () => {
   })
 
   test('各状态计数（状态筛选条上的数字）；未知状态不计入', () => {
-    const items = [item({ state: 'todo' }), item({ state: 'todo' }), item({ state: 'review' }), item({ state: 'weird' as WorkState })]
-    assert.deepEqual(countByState(items), { todo: 2, doing: 0, review: 1, done: 0, shelved: 0 })
+    const items = [item({ state: 'todo' }), item({ state: 'todo' }), item({ state: 'review' }), item({ state: 'user_review' }), item({ state: 'weird' as WorkState })]
+    assert.deepEqual(countByState(items), { todo: 2, user_review: 1, doing: 0, review: 1, done: 0, shelved: 0, abandoned: 0 })
   })
 
   test('验证中的数量对得上账：批次里的子任务也算（列表里要看得见、点得到）', () => {
@@ -443,8 +464,50 @@ describe('批次进度与概览', () => {
   test('批次进度', () => {
     assert.equal(batchProgress({}), null)
     assert.equal(batchProgress({ child_total: 0, child_done: 0 }), null)
-    assert.deepEqual(batchProgress({ child_total: 5, child_done: 2 }), { done: 2, total: 5, percent: 40 })
-    assert.deepEqual(batchProgress({ child_total: 3, child_done: 9 }), { done: 3, total: 3, percent: 100 })
+    assert.deepEqual(batchProgress({ child_total: 5, child_done: 2 }), { done: 2, total: 5, percent: 40, abandoned: 0 })
+    assert.deepEqual(batchProgress({ child_total: 3, child_done: 9 }), { done: 3, total: 3, percent: 100, abandoned: 0 })
+    // 已废弃的子任务不进分母（服务端已排除），只单独给个数；全被废弃时没有「进度」可说
+    assert.deepEqual(batchProgress({ child_total: 4, child_done: 2, child_abandoned: 3 }), { done: 2, total: 4, percent: 50, abandoned: 3 })
+    assert.equal(batchProgress({ child_total: 0, child_done: 0, child_abandoned: 2 }), null)
+  })
+
+  test('父任务收口提示：子任务都完成了可以完成父任务；全被废弃了该一并废弃或补子任务；父任务自己已关闭就都不提示', () => {
+    assert.equal(canFinishParent({ child_total: 3, child_done: 3, state: 'doing' }), true)
+    assert.equal(canFinishParent({ child_total: 3, child_done: 2, state: 'doing' }), false)
+    assert.equal(canFinishParent({ child_total: 0, child_done: 0, state: 'doing' }), false)
+    assert.equal(canFinishParent({ child_total: 3, child_done: 3, state: 'done' }), false)
+    assert.equal(canFinishParent({ child_total: 3, child_done: 3, state: 'abandoned' }), false)
+    assert.equal(parentAllAbandoned({ child_total: 0, child_abandoned: 2, state: 'todo' }), true)
+    assert.equal(parentAllAbandoned({ child_total: 1, child_abandoned: 2, state: 'todo' }), false)
+    assert.equal(parentAllAbandoned({ child_total: 0, child_abandoned: 0, state: 'todo' }), false)
+    assert.equal(parentAllAbandoned({ child_total: 0, child_abandoned: 2, state: 'shelved' }), false)
+  })
+
+  test('放下任务（#424）：搁置要写明怎么回来，废弃要有结论；已有的前置 / 不早于 / 结论算数，补丁不重复提交已有内容', () => {
+    const none = { resume_when: '', blocked_by: [], not_before: undefined, conclusion: '' }
+    assert.equal(hasResumePath(none), false)
+    assert.equal(hasResumePath({ ...none, resume_when: '  等 #12 完成 ' }), true)
+    assert.equal(hasResumePath({ ...none, blocked_by: ['#3'] }), true)
+    assert.equal(hasResumePath({ ...none, not_before: '2026-12-20T00:00:00Z' }), true)
+    assert.equal(hasResumePath({ ...none, resume_when: '   ' }), false)
+
+    const shelve = (resumeWhen: string) => ({ state: 'shelved' as const, resumeWhen, conclusion: '' })
+    assert.match(checkPark(none, shelve('')), /怎么回来/)
+    assert.match(checkPark(none, shelve('   ')), /怎么回来/)
+    assert.equal(checkPark(none, shelve('等 #12 完成')), '')
+    assert.equal(checkPark({ ...none, blocked_by: ['#3'] }, shelve('')), '')
+    assert.match(checkPark(none, shelve('长'.repeat(WORK_LIMITS.resumeWhen + 1))), /最多 300 个字/)
+    assert.deepEqual(parkPatch(none, shelve(' 等 #12 完成 ')), { state: 'shelved', resume_when: '等 #12 完成' })
+    assert.deepEqual(parkPatch({ ...none, resume_when: '等 #12 完成' }, shelve('等 #12 完成')), { state: 'shelved' })
+    assert.deepEqual(parkPatch(none, shelve('  ')), { state: 'shelved' }) // 没写就不带 resume_when（任务上已有前置 / 不早于时服务端放行）
+
+    const abandon = (conclusion: string) => ({ state: 'abandoned' as const, resumeWhen: '', conclusion })
+    assert.match(checkPark(none, abandon('')), /为什么不做了/)
+    assert.equal(checkPark(none, abandon('需求取消')), '')
+    assert.equal(checkPark({ ...none, conclusion: '早先写过的结论' }, abandon('')), '')
+    assert.match(checkPark(none, abandon('长'.repeat(WORK_LIMITS.conclusion + 1))), /最多 400 个字/)
+    assert.deepEqual(parkPatch(none, abandon(' 需求取消 ')), { state: 'abandoned', conclusion: '需求取消' })
+    assert.deepEqual(parkPatch({ ...none, conclusion: '需求取消' }, abandon('需求取消')), { state: 'abandoned' })
   })
 
   test('侧栏概览：进行中在前、验证中其次，都没有时才显示待办（只是进度概览，不催你确认）', () => {
@@ -634,9 +697,9 @@ describe('阶段与双进度条', () => {
     assert.equal(stageView(item({ stage: '' })).derived, true)
   })
 
-  test('状态条：待办 → 进行中 → 验证中 → 已完成 四格，已搁置不在主线上', () => {
-    assert.deepEqual(STATE_TRACK, ['todo', 'doing', 'review', 'done'])
-    assert.deepEqual(STATE_TRACK.map(s => stateTrack({ state: s }).index), [0, 1, 2, 3])
+  test('状态条：待办 → 评审 → 进行中 → 验证中 → 已完成 五格，已搁置不在主线上', () => {
+    assert.deepEqual(STATE_TRACK, ['todo', 'user_review', 'doing', 'review', 'done'])
+    assert.deepEqual(STATE_TRACK.map(s => stateTrack({ state: s }).index), [0, 1, 2, 3, 4])
     const shelved = stateTrack({ state: 'shelved' })
     assert.deepEqual([shelved.index, shelved.shelved, shelved.label], [-1, true, '已搁置'])
     // 未知状态按待办处理，不崩
@@ -644,6 +707,10 @@ describe('阶段与双进度条', () => {
     assert.ok(stateTrack({ state: 'todo' }).hint.includes('等待决策'))
     assert.ok(stateTrack({ state: 'review' }).hint.includes('回归'))
     assert.ok(stateTrack({ state: 'done' }).hint.includes('验证通过'))
+    // 评审：琥珀色；悬浮说明讲清它是评估 / 评审中的活跃任务、不是搁置
+    const ur = stateTrack({ state: 'user_review' })
+    assert.deepEqual([ur.state, ur.index, ur.shelved, ur.label, ur.tone], ['user_review', 1, false, '评审', 'amber'])
+    assert.ok(ur.hint.includes('评估') && ur.hint.includes('不是搁置'), ur.hint)
   })
 
   test('格子填充：走过的与当前的填满，搁置（-1）全空', () => {
@@ -651,6 +718,8 @@ describe('阶段与双进度条', () => {
     assert.deepEqual(trackFill(4, 2), [true, true, true, false])
     assert.deepEqual(trackFill(4, 3), [true, true, true, true])
     assert.deepEqual(trackFill(4, -1), [false, false, false, false])
+    // 五格的状态条：评审在第二格，走到评审时前两格填满
+    assert.deepEqual(trackFill(STATE_TRACK.length, 1), [true, true, false, false, false])
   })
 
   test('进度条旁边的数字：只有手动填写或子任务比例才写，由状态推导的不写', () => {
@@ -660,13 +729,14 @@ describe('阶段与双进度条', () => {
     assert.equal(trackPercentLabel({ state: 'doing', progress_pct: 33, progress_from: 'children' }), '33%')
   })
 
-  test('分布统计：四个阶段与五个状态固定顺序，没有任务的也列出；推导的阶段计数并标出数量', () => {
+  test('分布统计：四个阶段与七个状态固定顺序，没有任务的也列出；推导的阶段计数并标出数量；已废弃的不计入任何统计', () => {
     const items = [
       item({ id: 1, kind: 'research' }), // 推导 → 评估
       item({ id: 2, stage: 'plan', state: 'doing', progress_pct: 40, progress_from: 'explicit' }),
       item({ id: 3, stage: 'dev', state: 'review' }),
       item({ id: 4, stage: 'dev', state: 'done' }),
       item({ id: 5, stage: 'improve', state: 'shelved' }),
+      item({ id: 6, stage: 'dev', state: 'abandoned' }), // 不做了：不进总数、阶段、状态与完成度
     ]
     const sum = summarizeTracks(items)
     assert.equal(sum.total, 5)
@@ -676,11 +746,24 @@ describe('阶段与双进度条', () => {
       { stage: 'dev', count: 2 },
       { stage: 'improve', count: 1 },
     ])
-    assert.deepEqual(sum.states.map(s => [s.state, s.count]), [['todo', 1], ['doing', 1], ['review', 1], ['done', 1], ['shelved', 1]])
+    assert.deepEqual(sum.states.map(s => [s.state, s.count]), [['todo', 1], ['user_review', 0], ['doing', 1], ['review', 1], ['done', 1], ['shelved', 1], ['abandoned', 0]])
     assert.equal(sum.derivedStages, 1)
     assert.equal(sum.done, 1)
     // 整体完成度：已搁置的不计入；#1 待办 0、#2 显式 40、#3 验证中 90、#4 已完成 100 → 平均 57.5 → 58
     assert.equal(sum.percent, 58)
+  })
+
+  test('评审是活跃任务：按自己的状态计数，整体完成度里照常计入（不像已搁置那样被排除）', () => {
+    const items = [
+      item({ id: 1, state: 'user_review' }),
+      item({ id: 2, state: 'user_review', progress_pct: 80, progress_from: 'explicit' }),
+      item({ id: 3, state: 'done' }),
+    ]
+    const sum = summarizeTracks(items)
+    assert.deepEqual(sum.states.map(s => [s.state, s.count]), [['todo', 0], ['user_review', 2], ['doing', 0], ['review', 0], ['done', 1], ['shelved', 0], ['abandoned', 0]])
+    // 评审默认 0、显式 80、已完成 100 → 平均 60
+    assert.equal(sum.percent, 60)
+    assert.equal(sum.done, 1)
   })
 
   test('整体完成度只数叶子任务：批次本身不重复计入，批次的父任务不在结果里时按自己算', () => {

@@ -27,6 +27,9 @@ func TestLinuxSelfUpgraderNeedsEverySignOfBeingAService(t *testing.T) {
 		{"没有 systemd-run", func(f *fakeSelfOps) { f.missing["systemd-run"] = true }, false},
 		{"普通用户：看的是用户级单元，系统级单元存在不算", func(f *fakeSelfOps) { f.euid = 1000 }, false},
 		{"普通用户且用户级单元存在", func(f *fakeSelfOps) { f.euid = 1000; f.units = map[bool]bool{true: true} }, true},
+		// #413：root 用 install --user 装在自己的用户级 systemd 里，系统级没有单元——改动前这里是 false
+		{"root 但服务装在自己的用户级 systemd 里（install --user）", func(f *fakeSelfOps) { f.units = map[bool]bool{true: true} }, true},
+		{"root 两级都没装", func(f *fakeSelfOps) { f.units = map[bool]bool{} }, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -37,6 +40,36 @@ func TestLinuxSelfUpgraderNeedsEverySignOfBeingAService(t *testing.T) {
 				t.Fatalf("能力 = %v，期望 %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// 自动升级目前只有 Linux + systemd 的常驻服务真正可用（#362）：只有这条路径提供「Hub 远程设置模式」的通道，
+// macOS / OpenWrt / Windows 共用的基础部分不提供——它们的 Agent 不声明 Meta.AutoUpgradeRemote，Hub 一律不发 auto_upgrade_set。
+func TestOnlyTheSystemdUpgraderOffersTheRemoteAutoUpgradeChannel(t *testing.T) {
+	f := newFakeSelfOps()
+	dataDir := t.TempDir()
+	su := linuxSelfUpgrader(f.ops(), testEnv(t), resolved{dataDir: dataDir})
+	if su == nil || su.AutoRemote == nil || su.AutoMode == nil {
+		t.Fatalf("systemd 管理的常驻服务应同时提供自动升级与远程设置通道: %+v", su)
+	}
+	res, err := su.AutoRemote(termproto.AutoUpgradeNotify)
+	if err != nil || res.From != termproto.AutoUpgradeOff || res.To != termproto.AutoUpgradeNotify {
+		t.Fatalf("远程设置应写进这台主机的数据目录: %+v %v", res, err)
+	}
+	if got := su.AutoMode(); got != termproto.AutoUpgradeNotify {
+		t.Fatalf("握手声明的模式应随之变为 notify: %q", got)
+	}
+	cfg, ok := agent.ReadAutoUpgrade(dataDir)
+	if !ok || cfg.Source != agent.AutoSourceHub || cfg.At != f.startedAt.Unix() {
+		t.Fatalf("同意文件应记下来源与时刻（取 ops 的时钟）: %+v %v", cfg, ok)
+	}
+	if _, err := su.AutoRemote("loud"); err == nil {
+		t.Fatal("不认识的模式必须被拒绝")
+	}
+
+	base := selfUpgradeBase(dataDir, f.ops().now, agent.DefaultHostProbe())
+	if base.AutoRemote != nil {
+		t.Fatal("共用的基础部分（launchd / procd / Windows 的升级器由它构造）不应提供远程设置通道")
 	}
 }
 

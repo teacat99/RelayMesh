@@ -3,12 +3,15 @@ import { computed, ref, watch } from 'vue'
 import { ArrowRight, ChevronRight, Layers } from 'lucide-vue-next'
 import WorkTrack from './WorkTrack.vue'
 import WorkHighlight from './WorkHighlight.vue'
+import WorkScheduleBadges from './WorkScheduleBadges.vue'
+import { hasSchedule, scheduleBadges, type ScheduleBadge } from '../../lib/workSchedule'
 import { snippetFieldLabel, type WorkRowSearch } from '../../lib/workSearch'
 import {
   WORK_KIND_META,
   WORK_STATE_META,
   assigneeView,
   batchProgress,
+  canFinishParent,
   displayModulePath,
   isClosedState,
   isWorkKind,
@@ -16,6 +19,7 @@ import {
   quickActions,
   relativeTime,
   showCreator,
+  showQueueRank,
   stateLabel,
   workRef,
   workflowLabel,
@@ -32,6 +36,8 @@ const props = defineProps<{
   row: TaskRow
   /** 显示所属模块路径：最近进展平铺时，或任务和它所在分组的模块不一致时。 */
   showModule?: boolean
+  /** 队列视图（#378）：行上多出名次（下一步 / 排队）、理由一句话与「久无更新」标记；别处（会话页、检索结果）不传。 */
+  queueView?: boolean
   selected?: boolean
   /** 正在提交的操作（避免连点）。 */
   busy?: boolean
@@ -54,6 +60,10 @@ const emit = defineEmits<{
 }>()
 
 const item = computed(() => props.row.item)
+// 队列视图（#378）：位置由服务端算好随任务一起来；名次只有「下一步 / 排队」才显示（其余分段的名次只是列表顺序）
+const queue = computed(() => (props.queueView ? (item.value.queue ?? null) : null))
+const queueRank = computed(() => (queue.value && showQueueRank(queue.value.seg) ? queue.value.rank : 0))
+const queueWhy = computed(() => queue.value?.why || '')
 // 「N 分钟前」由这一行自己读 30 秒一跳的共享慢时钟，而不是由任务页把 now 当 prop 灌给每一行（#219）：
 // prop 一变整列几百行会在同一次刷新里全部重画（200 行实测 28~66 ms）；现在标签没变的行（绝大多数）不会被唤醒。
 const clock = useCoarseNow()
@@ -61,6 +71,8 @@ const updatedLabel = computed(() => relativeTime(item.value.updated_at, clock.va
 const tone = computed(() => TONE_CLASSES[WORK_STATE_META[item.value.state]?.tone || 'slate'])
 const kind = computed(() => (isWorkKind(item.value.kind) && item.value.kind !== 'feature' ? WORK_KIND_META[item.value.kind] : null))
 const batch = computed(() => batchProgress(item.value))
+/** 子任务都完成了、父任务还开着：子任务计数标绿，提示可以完成父任务（#424）。 */
+const canFinish = computed(() => canFinishParent(item.value))
 // 已结束的任务读「结论」，其余读「当前进度」
 const subtext = computed(() => (isClosedState(item.value.state) && item.value.conclusion ? item.value.conclusion : item.value.progress))
 // 检索结果里（#279）：第二行换成命中片段（带上它来自哪一栏），片段里命中的词高亮；没有片段（只有标题 / 编号命中）时仍显示进度 / 结论
@@ -78,6 +90,10 @@ const offerWait = computed(() =>
 const staleHint = computed(
   () => `指派超过 ${boardStaleLabel(notifyPrefs.boardStaleAfterMinutes)}还没人接，可以催一下承接者，或者改派 / 撤销`
 )
+// 计划字段（#330 R2）的徽标：已逾期 / 临近、被阻塞、待到点、可开工。同样读共享慢时钟；没设计划字段的行（绝大多数）一律返回同一个空数组，
+// 计算结果不变，标签不会因为时钟一跳就被唤醒。
+const NO_BADGES: ScheduleBadge[] = []
+const scheduleTags = computed(() => (hasSchedule(item.value) ? scheduleBadges(item.value, clock.value) : NO_BADGES))
 const creator = computed(() =>
   showCreator(item.value, props.viewer || '', !!props.sharedBoard) ? workflowLabel(item.value.workflow_id, props.known || []) : ''
 )
@@ -145,6 +161,12 @@ watch(
       <div class="min-w-0 flex-1">
         <div class="flex min-w-0 items-center gap-1.5">
           <span
+            v-if="queueRank"
+            class="inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-primary/10 px-1 font-mono text-[10px] font-semibold tabular-nums text-primary"
+            :title="`队列第 ${queueRank} 位`"
+            data-testid="work-row-queue-rank"
+          >{{ queueRank }}</span>
+          <span
             class="shrink-0 font-mono text-[10px] font-semibold text-foreground/70"
             :class="search?.seqMatch ? 'rounded-xs bg-primary/20 px-0.5 text-foreground' : ''"
             :data-seq-match="search?.seqMatch ? 'true' : undefined"
@@ -157,14 +179,31 @@ watch(
           >{{ kind.label }}</span>
           <span
             v-if="batch"
-            class="inline-flex shrink-0 items-center gap-0.5 font-mono text-[10px] text-muted-foreground"
-            :title="`批次：${batch.done}/${batch.total} 个子任务已完成`"
+            class="inline-flex shrink-0 items-center gap-0.5 font-mono text-[10px]"
+            :class="canFinish ? 'text-emerald-600 dark:text-emerald-300' : 'text-muted-foreground'"
+            :title="canFinish ? `子任务 ${batch.done}/${batch.total} 都完成了，可以完成这个父任务` : `子任务：${batch.done}/${batch.total} 个已完成${batch.abandoned ? `（另有 ${batch.abandoned} 个已废弃，不计入）` : ''}`"
+            data-testid="work-row-children"
+            :data-can-finish="canFinish ? 'true' : 'false'"
           ><Layers class="size-3" />{{ batch.done }}/{{ batch.total }}</span>
+          <span
+            v-if="queue?.stale"
+            class="inline-flex shrink-0 items-center rounded-xs border px-1 py-px text-[10px] leading-none"
+            :class="TONE_CLASSES.amber.badge"
+            title="这个任务很久没有更新进展了，可以去看看是不是卡住了"
+            data-testid="work-row-queue-stale"
+          >久无更新</span>
         </div>
         <p v-if="snippet" class="mt-0.5 line-clamp-2 break-words text-xs text-muted-foreground" :title="snippet" data-testid="work-row-snippet">
           <span v-if="snippetLabel" class="mr-1 rounded-xs bg-muted px-1 py-px align-[1px] text-[10px] leading-none text-muted-foreground" data-testid="work-row-snippet-field">{{ snippetLabel }}</span><WorkHighlight :text="snippet" :terms="search?.terms" />
         </p>
         <p v-else-if="subtext" class="mt-0.5 truncate text-xs text-muted-foreground" :title="subtext">{{ subtext }}</p>
+        <p
+          v-if="queueWhy"
+          class="mt-0.5 truncate text-[11px]"
+          :class="queueRank ? 'text-primary/80' : 'text-muted-foreground'"
+          :title="queueWhy"
+          data-testid="work-row-queue-why"
+        >{{ queueRank ? '排在这里：' : '' }}{{ queueWhy }}</p>
         <p v-if="item.parent_seq && !row.depth" class="mt-0.5 truncate text-[10px] text-muted-foreground" :title="item.parent_title">属于 #{{ item.parent_seq }} {{ item.parent_title }}</p>
         <p v-if="assignee || creator" class="mt-1 flex min-w-0 flex-wrap items-center gap-1.5 text-[10px]" data-testid="work-row-collab">
           <span
@@ -194,6 +233,7 @@ watch(
             >· {{ offerWait.label }}</span>
           </span>
         </p>
+        <WorkScheduleBadges v-if="scheduleTags.length" :badges="scheduleTags" class="mt-1" data-testid="work-row-schedule" />
       </div>
     </div>
 

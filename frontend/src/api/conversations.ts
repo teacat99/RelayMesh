@@ -178,11 +178,15 @@ export const conversationsApi = {
     return data
   },
 
-  async summaries(conversationIds: string[]): Promise<ChatSummary[]> {
+  /**
+   * 一批 1:1 会话的摘要。unreadOnly 为真时服务端只算未读数（不带最后一条与预览）：侧栏徽标只要这个数字，
+   * 完整摘要要为每个会话合并六路消息流（四十多条查询），生产机上是「点哪里都慢」的一大来源（#346）。
+   */
+  async summaries(conversationIds: string[], opts: { unreadOnly?: boolean } = {}): Promise<ChatSummary[]> {
     if (conversationIds.length === 0) return []
-    const { data } = await api.get<{ summaries: ChatSummary[] }>('/conversation-summaries', {
-      params: { ids: conversationIds.join(',') },
-    })
+    const params: Record<string, string> = { ids: conversationIds.join(',') }
+    if (opts.unreadOnly) params.unread_only = '1'
+    const { data } = await api.get<{ summaries: ChatSummary[] }>('/conversation-summaries', { params })
     return data.summaries ?? []
   },
 }

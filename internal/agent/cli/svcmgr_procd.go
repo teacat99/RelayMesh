@@ -144,11 +144,18 @@ func (procdMgr) upgradeRestartCmds(sysOps, serviceScope) []svcCmd {
 	return []svcCmd{{argv: []string{procdInitScript(procdAgentName), "restart"}, tag: "agent-restart"}}
 }
 
-func (procdMgr) afterUpgradeCheck(s sysOps, _ serviceScope) (state, note string) {
+// rollbackRestartCmds：procd 没有启动频率限制要清，还原之后的重启与升级时的重启是同一条命令。
+func (m procdMgr) rollbackRestartCmds(s sysOps, scope serviceScope) []svcCmd {
+	return m.upgradeRestartCmds(s, scope)
+}
+
+func (procdMgr) logHint(serviceScope) string { return "logread -e " + procdAgentName }
+
+func (m procdMgr) afterUpgradeCheck(s sysOps, scope serviceScope) (state, note string) {
 	s.settleWait()
 	text, running := procdState(s, procdAgentName)
 	if !running && !strings.HasPrefix(text, "未知") {
-		note = "重启后服务的状态是 " + text + "，不是运行中：请查看日志：" + cmdLine("logread -e "+procdAgentName)
+		note = "重启后服务的状态是 " + text + "，不是运行中：请查看日志：" + cmdLine(m.logHint(scope))
 	}
 	return text, note
 }
@@ -175,10 +182,32 @@ func (procdMgr) installFooter(env Env, res installResult, _ serviceScope) {
 	if res.DataDir != "" {
 		env.printf("数据目录: %s（身份文件在这里，重启不会丢；刷固件 sysupgrade 会清掉它，想保留机器码就把它加进 /etc/sysupgrade.conf）\n", res.DataDir)
 	}
+	if procdSelfUpgradeStage == posixSelfUpgradeStageOn {
+		// 闸门打开：Web 一键升级可用（主机所有者先在本机允许），自动升级仍不支持（Q277 b 只批准 Web 一键升级）。
+		if res.UpgradeUnsupportedShown {
+			// 这次安装已经因为 --auto-upgrade 说过「暂不支持自动升级」（⚠ 那一行），不再重复。
+			env.printf("支持 Web 一键升级：先在这台主机上执行 %s web-upgrade on 允许；升级时由 procd 现建一个一次性服务运行升级器，结束后自行删除；也可以手动运行 %s upgrade。\n", res.BinPath, res.BinPath)
+			return
+		}
+		env.printf("支持 Web 一键升级（先在这台主机上执行 %s web-upgrade on 允许；升级时由 procd 现建一个一次性服务运行升级器，结束后自行删除），暂不支持自动升级；也可以手动运行 %s upgrade。\n", res.BinPath, res.BinPath)
+		return
+	}
+	if res.UpgradeUnsupportedShown {
+		// 同上：⚠ 已经说过暂不支持，这里只讲怎么手动升级（#358 对看护后端做过同样的去重，OpenWrt 在 #343 里补上）。
+		env.printf("升级时在主机上重新执行 Web「升级窗口」给出的命令，或运行 %s upgrade。\n", res.BinPath)
+		return
+	}
 	env.printf("暂不支持自动升级和 Web 一键升级；升级时在主机上重新执行 Web「升级窗口」给出的命令，或运行 %s upgrade。\n", res.BinPath)
 }
 
-func (procdMgr) selfUpgradeBlocker() error { return errProcdNoSelf }
+// selfUpgradeBlocker：OpenWrt 的升级器已经实现，能力闸门（procdSelfUpgradeStage）关着时不对外开放。
+// 返回 nil 只代表 Web 一键升级可用；自动升级另有平台检查（autoUpgradePlatformError），OpenWrt 上仍不支持。
+func (procdMgr) selfUpgradeBlocker() error {
+	if procdSelfUpgradeStage == posixSelfUpgradeStageOn {
+		return nil
+	}
+	return errProcdNoSelf
+}
 
 // ---------- init 脚本 ----------
 
@@ -190,6 +219,8 @@ type procdSpec struct {
 	start, stop int
 	// respawnSec 是崩溃后重新拉起前等待的秒数；重试次数不限。
 	respawnSec int
+	// oneShot 为真时生成升级器的一次性服务脚本：不设 respawn（进程退出就结束），注释也换成「现建、用后即删」。
+	oneShot bool
 }
 
 // procdQuote 按 POSIX shell 的规则引用一个参数（init 脚本由 ash 载入）；含控制字符的参数无法安全写入。
@@ -222,14 +253,20 @@ func renderProcdScript(sp procdSpec) (string, error) {
 	var b strings.Builder
 	b.WriteString("#!/bin/sh /etc/rc.common\n")
 	b.WriteString("# " + sp.description + "\n")
-	b.WriteString("# 由 relaymesh-agent install 生成：重新执行 install 会覆盖本文件，卸载请用 relaymesh-agent uninstall。\n")
+	if sp.oneShot {
+		b.WriteString("# 由 Agent 在 Web 升级时现建，运行一次，升级结束后自行删除；没有 enable，开机不会运行。\n")
+	} else {
+		b.WriteString("# 由 relaymesh-agent install 生成：重新执行 install 会覆盖本文件，卸载请用 relaymesh-agent uninstall。\n")
+	}
 	b.WriteString("# 文档: https://github.com/teacat99/RelayMesh\n\n")
 	b.WriteString("USE_PROCD=1\n")
 	fmt.Fprintf(&b, "START=%d\nSTOP=%d\n\n", sp.start, sp.stop)
 	b.WriteString("start_service() {\n")
 	b.WriteString("\tprocd_open_instance\n")
 	b.WriteString("\tprocd_set_param command " + strings.Join(words, " ") + "\n")
-	fmt.Fprintf(&b, "\tprocd_set_param respawn 3600 %d 0\n", sp.respawnSec)
+	if !sp.oneShot {
+		fmt.Fprintf(&b, "\tprocd_set_param respawn 3600 %d 0\n", sp.respawnSec)
+	}
 	b.WriteString("\tprocd_set_param stdout 1\n")
 	b.WriteString("\tprocd_set_param stderr 1\n")
 	b.WriteString("\tprocd_close_instance\n")

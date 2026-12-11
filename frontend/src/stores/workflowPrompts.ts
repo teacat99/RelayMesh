@@ -8,7 +8,10 @@ import {
   type WorkflowPromptsView,
 } from '../api/workflowPrompts'
 
-// 会话级常驻提示词（#232）：按工作流缓存服务端的设置，输入区的「常驻」小标签与弹窗共用。
+/** 规则弹窗的页签：授权规则 / 常驻规则 / 唤醒词。 */
+export type RulesDialogTab = 'auth' | 'resident' | 'wake'
+
+// 会话级常驻提示词（#232）：按工作流缓存服务端的设置，输入区的「会话规范」按钮、页头菜单与弹窗共用。
 // 服务端任何变化（你在另一个标签页改了、或智能体第一次读到新版本）都会广播 workflow_prompts_updated，
 // 这里只对「已经加载过」的工作流重取，没打开过的不为此发请求。
 
@@ -21,9 +24,13 @@ export const useWorkflowPromptsStore = defineStore('workflowPrompts', () => {
    * 手机页头的「⋯」菜单（小标签在工具条最右边、要横向滑才看得到）通过这里打开同一个弹窗。
    */
   const dialogFor = ref('')
+  /** 弹窗打开时落在哪个页签：合并后的「规则」小标签左半是授权、右半是常驻（#388）；手机页头菜单各有一条入口。 */
+  const dialogTab = ref<RulesDialogTab>('resident')
 
-  function openDialog(workflowId: string) {
-    if (workflowId) dialogFor.value = workflowId
+  function openDialog(workflowId: string, tab: RulesDialogTab = 'resident') {
+    if (!workflowId) return
+    dialogTab.value = tab
+    dialogFor.value = workflowId
   }
 
   function closeDialog() {
@@ -108,6 +115,29 @@ export const useWorkflowPromptsStore = defineStore('workflowPrompts', () => {
     })
   }
 
+  /** 保存这个会话的自定义授权（空串 = 恢复默认）。不涨常驻规则的版本；成功后直接用服务端返回的状态。 */
+  async function saveAuth(
+    workflowId: string,
+    rules: string,
+    level?: 'L0' | 'L1',
+  ): Promise<{ changed: boolean; view: WorkflowPromptsView }> {
+    return guarded(async () => {
+      const res = await workflowPromptsApi.saveAuth(workflowId, rules, level)
+      bump(workflowId)
+      apply(res.prompts)
+      return { changed: res.changed, view: res.prompts }
+    })
+  }
+
+  async function restoreAuth(workflowId: string, revisionId: number): Promise<{ changed: boolean; view: WorkflowPromptsView }> {
+    return guarded(async () => {
+      const res = await workflowPromptsApi.restoreAuth(workflowId, revisionId)
+      bump(workflowId)
+      apply(res.prompts)
+      return { changed: res.changed, view: res.prompts }
+    })
+  }
+
   async function restore(workflowId: string, revisionId: number): Promise<{ changed: boolean; view: WorkflowPromptsView }> {
     return guarded(async () => {
       const res = await workflowPromptsApi.restore(workflowId, revisionId)
@@ -129,5 +159,21 @@ export const useWorkflowPromptsStore = defineStore('workflowPrompts', () => {
   // 惰性仓库：用到了才会被创建，所以「已登记」就等于「有旧数据要校准」；没用到的页面不会为此多拉代码块（lib/connectHooks.ts）
   registerConnectHook('workflowPrompts', onConnected)
 
-  return { byWorkflow, errors, busy, dialogFor, openDialog, closeDialog, view, load, save, saveWake, restore, onEvent }
+  return {
+    byWorkflow,
+    errors,
+    busy,
+    dialogFor,
+    dialogTab,
+    openDialog,
+    closeDialog,
+    view,
+    load,
+    save,
+    saveWake,
+    saveAuth,
+    restoreAuth,
+    restore,
+    onEvent,
+  }
 })

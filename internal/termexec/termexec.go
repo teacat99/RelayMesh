@@ -50,6 +50,12 @@ type ExecRequest struct {
 	IdempotencyKey   string
 	// WaitSet 表示调用方显式给出了 wait_seconds（0 也是显式值：立即转后台）。
 	WaitSet bool
+	// KillGraceSeconds 是这次运行被取消 / 超时时，主机上 SIGTERM 之后到强制 SIGKILL 之间的宽限秒数（#408）；0 = 主机的默认（3 秒）。
+	// 只有 Hub 自己提交的运行会填（Cursor SDK 垫片需要几秒收尾）；MCP 的 terminal_exec 参数里没有它，模型不能指定。
+	KillGraceSeconds int
+	// StatsSeconds > 0 让主机在这次运行里采样资源占用（#407）：run 帧带上 stats_sec，守护进程每隔这么多秒往 stdout 的行边界写一行 system/rm_stats。
+	// 只有 Hub 自己提交的预设运行会填（开了「记录资源占用」的 CLI 预设，且这次运行会被监视）；MCP 的 terminal_exec 参数里没有它，模型不能指定。
+	StatsSeconds int
 }
 
 // RunRequest 是 terminal_run 的参数。

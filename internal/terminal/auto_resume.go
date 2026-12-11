@@ -37,8 +37,9 @@ import (
 //     Hub 重启不丢排期，错过时机太久的排期会作废。
 
 const (
-	// autoResumeMax 是 24 小时内最多自动续跑几次（窗口见 autoResumeWindow）。
-	autoResumeMax = 3
+	// autoResumeMax 是 24 小时内最多自动续跑几次（窗口见 autoResumeWindow）的内置默认；
+	// 真正生效的数字界面上可调（1~10），见 Hub.autoResumeLimit（#385，Q325 选 b）。
+	autoResumeMax = store.DefaultAutoResumeMax
 	// autoResumeWindow 是自动续跑预算的滚动窗口：这段时间内已经开跑的次数才占当前的「最多几次」（原先与会话守护的唤醒预算共用一个 24 小时窗口）。
 	autoResumeWindow = 24 * time.Hour
 	// autoResumeOKDefault 是「续跑成功」的默认判定时长：自动续跑出来的运行连续跑满这么久，就算这次续跑成功（24 小时内的次数清零）；
@@ -174,12 +175,17 @@ func (g *guardService) fireAutoResume(ev AutoResumeEvent) {
 //
 // 决定顺序：先给「出事的运行如果本身是自动续跑出来的」标上有没有进展；连续没有进展就熔断；24 小时预算用完就放弃；
 // 否则排期（退避取决于 24 小时内已经续跑了几次）。熔断与预算在排期时就判断，好让你立刻知道，而不是到点才发现。
-func planAutoResume(ps *store.GuardPresetState, rec model.TerminalRun, exit RunExit, now time.Time, backoff []time.Duration, ok time.Duration) (store.AutoResumeRecord, bool) {
+//
+// maxRuns 是此刻生效的「24 小时内最多续跑几次」（界面上可调，见 Hub.autoResumeLimit；<= 0 按内置默认 autoResumeMax 处理）。
+func planAutoResume(ps *store.GuardPresetState, rec model.TerminalRun, exit RunExit, now time.Time, backoff []time.Duration, ok time.Duration, maxRuns int) (store.AutoResumeRecord, bool) {
 	if _, dup := ps.AutoResumeFrom(rec.RunID); dup {
 		return store.AutoResumeRecord{}, false
 	}
 	if ok <= 0 {
 		ok = autoResumeOKDefault
+	}
+	if maxRuns <= 0 {
+		maxRuns = autoResumeMax
 	}
 	// 出事的运行如果本身是自动续跑出来的：连续跑满判定时长就是「续跑成功」（次数清零，下面算预算时已经看不到它与它之前的登记），
 	// 不到就是「没有进展」（连续几次就熔断）。调用方在这之前已经走过一遍认定（settleAutoResume，会写聊天行），这里再认定一次是幂等的，
@@ -204,9 +210,9 @@ func planAutoResume(ps *store.GuardPresetState, rec model.TerminalRun, exit RunE
 	case ps.AutoResumeTrailingQuick() >= autoResumeBreak:
 		r.State = store.AutoResumeGaveUp
 		r.Why = fmt.Sprintf("连续 %d 次自动续跑都在 %s 内又失败了，没有进展", autoResumeBreak, runLimitText(int(ok/time.Second)))
-	case used >= autoResumeMax:
+	case used >= maxRuns:
 		r.State = store.AutoResumeGaveUp
-		r.Why = autoResumeBudgetWhy(ok)
+		r.Why = autoResumeBudgetWhy(ok, used, maxRuns)
 	default:
 		r.State = store.AutoResumePending
 		r.Due = now.Add(autoResumeDelay(backoff, used))
@@ -236,8 +242,10 @@ func (g *guardService) autoResumeOK(p store.TerminalLauncher) time.Duration {
 }
 
 // autoResumeBudgetWhy 是「24 小时预算用完」的放弃原因：顺便说明怎样才算「成功」让计数清零，免得人以为长时间跑着的续跑也占名额。
-func autoResumeBudgetWhy(ok time.Duration) string {
-	return fmt.Sprintf("24 小时内已经自动续跑 %d 次，达到上限（续跑出来的运行连续跑满 %s，就算成功、次数会清零）", autoResumeMax, runLimitText(int(ok/time.Second)))
+//
+// used 是 24 小时内已经续跑的次数，maxRuns 是此刻生效的上限：上限在设置里可调，调小之后 used 可能比上限大，所以两个数都写明。
+func autoResumeBudgetWhy(ok time.Duration, used, maxRuns int) string {
+	return fmt.Sprintf("24 小时内已经自动续跑 %d 次，达到上限（上限 %d 次，可在设置里调；续跑出来的运行连续跑满 %s，就算成功、次数会清零）", used, maxRuns, runLimitText(int(ok/time.Second)))
 }
 
 // runLasted 是一次预设运行实际跑了多久：已经终结的取记录里的时长；还在跑的从真正开始那刻算到 now；
@@ -360,8 +368,9 @@ func (g *guardService) autoResumeOnEnded(rec model.TerminalRun) {
 		created bool
 		got     store.AutoResumeRecord
 	)
+	maxRuns := g.h.autoResumeLimit(ctx) // 界面上可调；每次现读，改完对下一次登记立刻生效
 	if _, err := g.h.store.UpdateTerminalGuardState(ctx, now, func(d *store.GuardStateDoc) {
-		got, created = planAutoResume(d.Preset(p.ID), rec, exit, now, g.autoResumeBackoff(), g.autoResumeOK(*p))
+		got, created = planAutoResume(d.Preset(p.ID), rec, exit, now, g.autoResumeBackoff(), g.autoResumeOK(*p), maxRuns)
 	}); err != nil {
 		log.Printf("[terminal] 自动续跑登记保存失败：%v", err)
 		return
@@ -373,7 +382,7 @@ func (g *guardService) autoResumeOnEnded(rec model.TerminalRun) {
 	case store.AutoResumePending:
 		g.autoResumeLine(ctx, wf, p.ID, rec.RunID, got.State, now, fmt.Sprintf(
 			"预设「%s」的运行异常退出：%s。系统计划 %s自动续跑（第 %d/%d 次）；到点之前可以在启动页取消，你手动运行一次也会取代这次计划",
-			p.Name, exit.Text, autoResumeWhen(got.Due.Sub(now)), got.Attempt, autoResumeMax))
+			p.Name, exit.Text, autoResumeWhen(got.Due.Sub(now)), got.Attempt, maxRuns))
 	case store.AutoResumeGaveUp:
 		g.autoResumeGaveUp(ctx, *p, got, now)
 	}
@@ -575,12 +584,13 @@ func (g *guardService) autoResumeOne(ctx context.Context, p *store.TerminalLaunc
 		return
 	}
 
-	// 占名额（硬上限）：占不到就放弃；占到了才提交。
+	// 占名额（硬上限）：占不到就放弃；占到了才提交。上限用此刻生效的数字：排期之后在设置里调小了，到点时按新的来（调大同理）。
 	var (
 		attempt int
 		over    bool
 		gone    bool
 	)
+	maxRuns := g.h.autoResumeLimit(ctx)
 	if _, err := g.h.store.UpdateTerminalGuardState(ctx, now, func(d *store.GuardStateDoc) {
 		ps := d.Preset(presetID)
 		used := ps.AutoResumeStartedSince(now.Add(-autoResumeWindow))
@@ -593,10 +603,10 @@ func (g *guardService) autoResumeOne(ctx context.Context, p *store.TerminalLaunc
 				gone = true // 你在这期间取消了
 				return
 			}
-			if used >= autoResumeMax {
+			if used >= maxRuns {
 				over = true
 				x.State = store.AutoResumeGaveUp
-				x.Why = autoResumeBudgetWhy(g.autoResumeOK(*p))
+				x.Why = autoResumeBudgetWhy(g.autoResumeOK(*p), used, maxRuns)
 				return
 			}
 			attempt = used + 1
@@ -618,7 +628,7 @@ func (g *guardService) autoResumeOne(ctx context.Context, p *store.TerminalLaunc
 		return
 	}
 
-	plan, _, err := g.runLauncherWith(ctx, p.ID, now, launcherRunOpts{Auto: &autoRunInfo{Attempt: attempt, Max: autoResumeMax, Reason: r.Reason, Prefer: prefer}})
+	plan, _, err := g.runLauncherWith(ctx, p.ID, now, launcherRunOpts{Auto: &autoRunInfo{Attempt: attempt, Max: maxRuns, Reason: r.Reason, Prefer: prefer}})
 	if err != nil {
 		g.autoResumeRelease(ctx, *p, presetID, r, err, now)
 		return
@@ -629,7 +639,7 @@ func (g *guardService) autoResumeOne(ctx context.Context, p *store.TerminalLaunc
 	})
 	g.h.audit.record(ctx, auditEvent{
 		Event: EvLauncherAutoRun, Actor: "system", ActorKind: ActorSystem, MachineCode: p.Host, RunID: plan.RunID,
-		Detail: fmt.Sprintf("preset=%s attempt=%d/%d", p.ID, attempt, autoResumeMax),
+		Detail: fmt.Sprintf("preset=%s attempt=%d/%d", p.ID, attempt, maxRuns),
 	})
 }
 
@@ -762,8 +772,9 @@ type AutoResumeView struct {
 }
 
 // autoResumeViewOf 整理一次预设运行的自动续跑现状；预设没开、这次运行也与自动续跑无关时返回 nil。
-func autoResumeViewOf(p store.TerminalLauncher, ps *store.GuardPresetState, rec model.TerminalRun, ok time.Duration) *AutoResumeView {
-	v := &AutoResumeView{Enabled: p.Run != nil && p.Run.AutoResume, Max: autoResumeMax, OKMinutes: max(int(ok/time.Minute), 1)}
+// maxRuns 是此刻生效的「24 小时内最多续跑几次」（界面显示它）。
+func autoResumeViewOf(p store.TerminalLauncher, ps *store.GuardPresetState, rec model.TerminalRun, ok time.Duration, maxRuns int) *AutoResumeView {
+	v := &AutoResumeView{Enabled: p.Run != nil && p.Run.AutoResume, Max: maxRuns, OKMinutes: max(int(ok/time.Minute), 1)}
 	v.Attempt, _ = parseAutoResumeSuffix(rec.Description)
 	if r, found := ps.AutoResumeStarting(rec.RunID); found {
 		v.Settled = r.Settled

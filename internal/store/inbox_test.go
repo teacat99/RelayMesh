@@ -979,7 +979,9 @@ func TestInbox_ListAckedItemsKeepImagesViaURL(t *testing.T) {
 		WorkflowID: "wf", ResponseText: "已读的带图追加", Status: "consumed", Kind: "append",
 		Images: model.SessionImages{
 			{Name: "a.png", Format: "png", Data: "data:image/png;base64,AAAA"},
-			{Name: "b.png", Format: "png", Data: "BBBB", Hash: "abc123"},
+			{Name: "b.png", Format: "png", Data: "BBBB", Hash: "abc123def4567890"},
+			// 自带的哈希是客户端自报的：形状不合格（太短）的值不能当取图凭据，链接按正文现算（#366）。
+			{Name: "d.png", Format: "png", Data: "DDDD", Hash: "abc123"},
 		},
 		DeliveredAt: &now, DeliveredVia: InboxViaHook, AckedAt: &now, CreatedAt: now, UpdatedAt: now,
 	}
@@ -999,20 +1001,25 @@ func TestInbox_ListAckedItemsKeepImagesViaURL(t *testing.T) {
 		t.Fatalf("应有两条: %+v %v", items, err)
 	}
 	a, q := items[0], items[1]
-	if a.State != model.InboxStateAcked || len(a.Images) != 2 {
-		t.Fatalf("第一条应是已确认且保留两张图: %+v", a)
+	if a.State != model.InboxStateAcked || len(a.Images) != 3 {
+		t.Fatalf("第一条应是已确认且保留三张图: %+v", a)
 	}
 	for i, img := range a.Images {
 		if img.Data != "" {
 			t.Fatalf("已确认条目不应内联图片数据: #%d %+v", i, img)
 		}
-		want := "/api/v1/sessions/" + InboxSessionID(a.ID) + "/images/" + strconv.Itoa(i) + "?hash=" + img.Hash
-		if img.Hash == "" || img.URL != want {
+		// 链接里的哈希就是图片接口核对用的取图凭据：存的哈希合格就用存的，否则按正文现算。
+		wantHash := img.Hash
+		if i == 2 {
+			wantHash = model.ImageContentHash("DDDD")
+		}
+		want := "/api/v1/sessions/" + InboxSessionID(a.ID) + "/images/" + strconv.Itoa(i) + "?hash=" + wantHash
+		if img.Hash == "" || wantHash == "" || img.URL != want {
 			t.Fatalf("已确认条目的第 %d 张图应有直链 %q: %+v", i, want, img)
 		}
 	}
-	if a.Images[1].Hash != "abc123" {
-		t.Fatalf("已有哈希应原样保留: %+v", a.Images[1])
+	if a.Images[1].Hash != "abc123def4567890" {
+		t.Fatalf("已有的合格哈希应原样保留: %+v", a.Images[1])
 	}
 	if q.State == model.InboxStateAcked || q.Images[0].Data != "CCCC" || q.Images[0].URL != "" {
 		t.Fatalf("未确认条目的图片应仍然内联: %+v", q)

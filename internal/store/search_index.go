@@ -32,11 +32,19 @@ import (
 
 const (
 	// 启动后过多久做第一次回填 / 对账：让出启动阶段的数据库争用。
-	searchStartDelay = 3 * time.Second
+	// 原先是 3 秒，正好撞上热更新后的冒烟与浏览器重连的第一批请求（原先那一轮是完整对账，生产库备份副本上要读约 189 MB）；错开到 45 秒。
+	// 新写入不受影响：脏行由 wake 通道随时处理，这里只是兜底的整库对账。
+	searchStartDelay = 45 * time.Second
 	// 一次写入后等多久再处理脏集合：合并连续的写入。
 	searchDebounce = 300 * time.Millisecond
-	// 周期性对账的间隔：兜住回调没覆盖到的写法。
-	searchRepairEvery = 10 * time.Minute
+	// 周期性对账的间隔：兜住回调没覆盖到的写法。这一档只做「轻对账」（撤孤儿 + 补缺条目）。
+	// 原先 10 分钟一次完整对账；轻对账在生产库备份副本上仍要读约 92 MB（表行带几 KB 正文，连「只看主键与有没有条目」也要把表的叶子页走一遍），
+	// 而它兜的是「绕过回调的写法」这种少见情形，拉长到 30 分钟。
+	searchRepairEvery = 30 * time.Minute
+	// 完整对账（在轻对账之外再比版本戳，会把所有带正文的表整个再读一遍，比轻对账多读约 97 MB，合计约 189 MB）的间隔。
+	// 原先每 10 分钟做一次完整对账：生产机内存紧、页缓存常被挤掉，每轮都是读盘，还和用户请求抢唯一的库连接（#346）。
+	// 索引只负责提议候选、命中回源重校验，所以「绕过回调的写法」晚几个小时才被索引到只影响召回，不影响正确性。
+	searchDeepRepairEvery = 6 * time.Hour
 	// 后台批次之间的让出时间：给前台请求让出唯一的数据库连接。
 	searchPace = 5 * time.Millisecond
 	// 一批最多处理的源行数。
@@ -95,15 +103,20 @@ type searchEngine struct {
 	done     chan struct{}
 
 	rebuilding atomic.Bool
+
+	// startDelay 是启动后第一次对账前的等待（默认 searchStartDelay）。放在引擎上而不是做成包级变量：
+	// 测试要把它缩到几百毫秒，必须在 StartSearchIndexer 之前设置、不会和别的测试里已在跑的后台协程抢同一个变量。
+	startDelay time.Duration
 }
 
 func (s *Store) initSearch(ctx context.Context) {
 	e := &searchEngine{
-		s:       s,
-		rowHint: map[int64]int64{},
-		dirty:   map[string]map[string]struct{}{},
-		unknown: map[string]bool{},
-		wake:    make(chan struct{}, 1),
+		s:          s,
+		rowHint:    map[int64]int64{},
+		dirty:      map[string]map[string]struct{}{},
+		unknown:    map[string]bool{},
+		wake:       make(chan struct{}, 1),
+		startDelay: searchStartDelay,
 	}
 	e.broken.Store("")
 	s.search = e
@@ -515,18 +528,23 @@ func (s *Store) StopSearchIndexer() {
 
 func (e *searchEngine) run(ctx context.Context, done chan struct{}) {
 	defer close(done)
-	start := time.NewTimer(searchStartDelay)
+	start := time.NewTimer(e.startDelay)
 	defer start.Stop()
 	repair := time.NewTicker(searchRepairEvery)
 	defer repair.Stop()
+	deep := time.NewTicker(searchDeepRepairEvery)
+	defer deep.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-start.C:
-			e.guard("启动对账", func() error { return e.syncAll(ctx, searchPace) })
+			// 启动后只做轻对账：回填缺的条目、撤掉孤儿；版本戳比对留给 6 小时一次的完整对账（见 searchDeepRepairEvery）。
+			e.guard("启动对账", func() error { return e.syncAll(ctx, searchPace, false) })
 		case <-repair.C:
-			e.guard("周期对账", func() error { return e.syncAll(ctx, searchPace) })
+			e.guard("周期对账", func() error { return e.syncAll(ctx, searchPace, false) })
+		case <-deep.C:
+			e.guard("完整对账", func() error { return e.syncAll(ctx, searchPace, true) })
 		case <-e.wake:
 			select {
 			case <-ctx.Done():
@@ -559,16 +577,17 @@ func (s *Store) SyncSearchIndex(ctx context.Context) error {
 	if e == nil || !s.SearchIndexEnabled() {
 		return &SearchUnavailableError{Reason: "disabled"}
 	}
-	return e.syncAll(ctx, 0)
+	return e.syncAll(ctx, 0, true)
 }
 
 // syncAll 处理脏行、对账全部类型、必要时整体重建。pace 是批次之间的让出时间（前台调用传 0）。
-func (e *searchEngine) syncAll(ctx context.Context, pace time.Duration) error {
+// deep 为真时对账里还要比版本戳（把所有带正文的表读一遍，贵）；后台的启动 / 10 分钟周期对账传 false，见 reconcileKind。
+func (e *searchEngine) syncAll(ctx context.Context, pace time.Duration, deep bool) error {
 	if err := e.drain(ctx, SearchKinds, true, pace); err != nil {
 		return err
 	}
 	for _, src := range searchSources() {
-		if err := e.reconcileKind(ctx, src, pace, true); err != nil {
+		if err := e.reconcileKind(ctx, src, pace, true, deep); err != nil {
 			return err
 		}
 	}
@@ -611,7 +630,8 @@ func (e *searchEngine) drain(ctx context.Context, kinds []string, withUnknown bo
 		if src == nil {
 			continue
 		}
-		if err := e.reconcileKind(ctx, src, pace, false); err != nil {
+		// 脏集合溢出（记不下逐条的变化）才会走到这里：这是需要比版本戳的深度修复，保持完整对账。
+		if err := e.reconcileKind(ctx, src, pace, false, true); err != nil {
 			e.markDirty(kind, nil, true)
 			keep(err)
 		}

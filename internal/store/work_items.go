@@ -76,6 +76,13 @@ type WorkItemInput struct {
 	Percent     *int // nil = 由状态 / 子任务推导；0–100 = 显式完成度
 	// Assignee 非空 = 创建时同时指派给这个工作流（管理 Agent / 人；必须是同一张项目板上的工作流）。
 	Assignee string
+	// 计划字段（#330 R2），都可空：DueAt = 截止时间，NotBefore = 不早于（到点之前不必开工），BlockedBy = 前置（任务「#12」/ 确认项「Q23」）。
+	// 时间写法见 ParseWorkTime，前置写法见 NormalizeWorkBlockers。
+	DueAt     string
+	NotBefore string
+	BlockedBy []string
+	// ResumeWhen 是暂缓任务的恢复条件（#424，≤ model.WorkResumeWhenMax 字）；新建时直接建成「已搁置」必须带上（或带前置 / 不早于）。
+	ResumeWhen string
 }
 
 // WorkItemPatch 是更新任务的参数：指针为 nil 的字段保持不变。
@@ -93,7 +100,14 @@ type WorkItemPatch struct {
 	ParentID    *uint // 指向 0 表示解除父任务
 	ModuleID    *uint // 指向 0 表示取消归类
 	Percent     *int  // -1 表示清除显式完成度（回到由状态推导）
-	Note        string
+	// 计划字段（#330 R2）：DueAt / NotBefore 指向空串 = 清除，BlockedBy 指向空列表 = 清空（BlockedBy 是整体替换，不是追加）。
+	// 只改这三项同 Description / ModuleID 一样不算进展：不动 updated_at、不写时间线；带 Note 一起写才走普通更新。
+	DueAt     *string
+	NotBefore *string
+	BlockedBy *[]string
+	// ResumeWhen 指向空串 = 清除；和计划字段同理，单独改它不算进展：不动 updated_at、不写时间线（#424）。
+	ResumeWhen *string
+	Note       string
 	// Assignee 指向工作流编号 = 指派 / 改派；指向空串 = 撤销指派；nil = 不变（#175 B2）。
 	Assignee *string
 	// Claim 是显式的协作动作：accept / decline / deliver / accept_delivery / reject_delivery；空 = 无。
@@ -134,6 +148,8 @@ type WorkItemFilter struct {
 	Assignee string
 	// AssignedBy：只要这个工作流派出的任务（空 = 不过滤）。
 	AssignedBy string
+	// Queue 为真时给每条任务套上队列视图里的位置（WorkItem.Queue，#378）；平常不套，响应与以前一致。
+	Queue bool
 }
 
 // WorkflowStat 是某个工作流下任务的概况，供界面做工作流筛选。
@@ -150,9 +166,11 @@ type WorkflowStat struct {
 	Total     int    `json:"total"`
 	Active    int    `json:"active"`
 	// Doing / Review 是会话页头「任务」入口上的计数：进行中的数量，以及验证中的数量（都是智能体手上的活，不需要用户处理）。
-	Doing     int       `json:"doing"`
-	Review    int       `json:"review"`
-	UpdatedAt time.Time `json:"updated_at"`
+	// UserReview（#325）是评审中的数量：任务在评估 / 评审环节、球在用户手里（等用户评审 / 拍板），入口据此一直提示用户。
+	Doing      int       `json:"doing"`
+	Review     int       `json:"review"`
+	UserReview int       `json:"user_review"`
+	UpdatedAt  time.Time `json:"updated_at"`
 }
 
 const workItemListDefaultLimit = 500
@@ -174,6 +192,8 @@ func WorkStateLabel(state string) string {
 	switch state {
 	case model.WorkStateTodo:
 		return "待办"
+	case model.WorkStateUserReview:
+		return "评审"
 	case model.WorkStateDoing:
 		return "进行中"
 	case model.WorkStateReview:
@@ -182,6 +202,8 @@ func WorkStateLabel(state string) string {
 		return "已完成"
 	case model.WorkStateShelved:
 		return "已搁置"
+	case model.WorkStateAbandoned:
+		return "已废弃"
 	}
 	return state
 }
@@ -448,12 +470,19 @@ func cancelStateFlip(tx *gorm.DB, itemID uint, u *model.WorkItemUpdate) (bool, e
 // 智能体置「已完成」却没写结论时的提示：结论就是「验证过了」的证据，没有它的「已完成」不收。
 const doneNeedsConclusionMsg = "置为「已完成」要同时写结论（conclusion，1-3 行：做了什么、怎么验证的，如测试 / e2e / 上线冒烟）；验证还没跑完就先置「验证中」（review）"
 
+// 智能体置「已废弃」却没写结论时的提示（#424）：废弃是终点，留下的唯一说明就是结论——为什么不做、被什么取代。
+const abandonNeedsConclusionMsg = "置为「已废弃」要同时写结论（conclusion，1-3 行：为什么不做 / 被什么取代）；只是暂时不做就置「已搁置」（shelved）并写明怎么回来（resume_when / blocked_by / not_before）"
+
+// 进入「已搁置」却没写明怎么回来时的提示（#424）：暂缓不是垃圾桶，必须有一条回来的路；写不出来，就是决定不做了。
+const shelveNeedsResumeMsg = "置为「已搁置」要写明怎么回来：resume_when（一句话的恢复条件，如「有 Mac 环境」）、blocked_by（前置任务 / 确认项）或 not_before（复评日期）至少给一项；写不出回来的路，就该选「已废弃」（abandoned，同时写结论）"
+
 // resolveWorkState 按操作者规整目标状态。
 //
 // 状态绑定智能体自己的开发流程（#110）：验证全部通过后智能体直接置「已完成」，不再被改写成「验证中」；
 // 代价是必须带结论（current 是任务现在的状态，conclusion 是这次写入之后任务的结论）。
 // 已经是「已完成」的任务再次置「已完成」是空操作，不重复要结论。人（Web 上）不受这条约束，可以置任何状态。
 // 智能体也可以重新打开「已完成」的任务：它不再是「用户盖过章的东西」，谁改的由时间线记着。
+// 「已废弃」（#424）同理：智能体置它也要带结论（为什么不做），再次置是空操作；也可以把废弃的任务置回待办重新打开。
 func resolveWorkState(actor WorkActor, current, requested, conclusion string) (string, error) {
 	state := model.NormalizeWorkState(requested)
 	if state == "" {
@@ -461,6 +490,9 @@ func resolveWorkState(actor WorkActor, current, requested, conclusion string) (s
 	}
 	if actor.isAgent() && state == model.WorkStateDone && current != model.WorkStateDone && strings.TrimSpace(conclusion) == "" {
 		return "", NewInvalidInputError(doneNeedsConclusionMsg)
+	}
+	if actor.isAgent() && state == model.WorkStateAbandoned && current != model.WorkStateAbandoned && strings.TrimSpace(conclusion) == "" {
+		return "", NewInvalidInputError(abandonNeedsConclusionMsg)
 	}
 	return state, nil
 }
@@ -525,6 +557,25 @@ func (s *Store) CreateWorkItem(ctx context.Context, in WorkItemInput, actor Work
 			percent = &p
 		}
 	}
+	dueAt, err := ParseWorkTime("截止时间", in.DueAt, true)
+	if err != nil {
+		return nil, err
+	}
+	notBefore, err := ParseWorkTime("「不早于」时间", in.NotBefore, false)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateWorkWindow(notBefore, dueAt); err != nil {
+		return nil, err
+	}
+	blockedBy, err := NormalizeWorkBlockers(in.BlockedBy)
+	if err != nil {
+		return nil, err
+	}
+	resumeWhen := strings.TrimSpace(in.ResumeWhen)
+	if err := validateWorkText("恢复条件", resumeWhen, model.WorkResumeWhenMax); err != nil {
+		return nil, err
+	}
 	assignee := strings.TrimSpace(in.Assignee)
 	state := model.WorkStateTodo
 	if strings.TrimSpace(in.State) != "" {
@@ -532,9 +583,15 @@ func (s *Store) CreateWorkItem(ctx context.Context, in WorkItemInput, actor Work
 		if actor.isAgent() && model.NormalizeWorkState(in.State) == model.WorkStateDone {
 			return nil, NewInvalidInputError("新建任务不能直接是「已完成」：先建成待办 / 进行中，验证通过后再更新状态并写结论（做了什么、怎么验证的）")
 		}
+		if actor.isAgent() && model.NormalizeWorkState(in.State) == model.WorkStateAbandoned {
+			return nil, NewInvalidInputError("新建任务不能直接是「已废弃」：决定不做的事不必建任务；已经建了的，更新状态为 abandoned 并写结论（为什么不做）")
+		}
 		if state, err = resolveWorkState(actor, "", in.State, ""); err != nil {
 			return nil, err
 		}
+	}
+	if state == model.WorkStateShelved && len(blockedBy) == 0 && notBefore == nil && resumeWhen == "" {
+		return nil, NewInvalidInputError(shelveNeedsResumeMsg)
 	}
 
 	res := &WorkItemResult{Changed: true}
@@ -549,6 +606,9 @@ func (s *Store) CreateWorkItem(ctx context.Context, in WorkItemInput, actor Work
 			return err
 		}
 		if err := checkWorkModule(tx, boardKey, in.ModuleID); err != nil {
+			return err
+		}
+		if err := checkWorkBlockers(tx, boardKey, workflowID, 0, blockedBy); err != nil {
 			return err
 		}
 		seq, err := nextBoardSeq(tx, boardKey, workflowID)
@@ -574,6 +634,10 @@ func (s *Store) CreateWorkItem(ctx context.Context, in WorkItemInput, actor Work
 			CreatedAt:       now,
 			UpdatedAt:       now,
 			Percent:         percent,
+			DueAt:           dueAt,
+			NotBefore:       notBefore,
+			BlockedBy:       model.StringArray(blockedBy),
+			ResumeWhen:      resumeWhen,
 		}
 		if in.ParentID != 0 {
 			p := in.ParentID
@@ -803,6 +867,26 @@ func (s *Store) UpdateWorkItem(ctx context.Context, id uint, patch WorkItemPatch
 				item.Percent, changed = &p, true
 			}
 		}
+		// 计划字段（截止 / 不早于 / 前置）：和归属、描述一样不算进展，不动 updated_at、不占时间线。
+		schedChanged := false
+		if patch.DueAt != nil || patch.NotBefore != nil || patch.BlockedBy != nil {
+			sc, err := applyWorkSchedulePatch(tx, &item, patch, boardOfItem)
+			if err != nil {
+				return err
+			}
+			schedChanged = sc
+		}
+		// 恢复条件（#424）：同计划字段，是「怎么回来」的说明而不是进展。
+		resumeChanged := false
+		if patch.ResumeWhen != nil {
+			r := strings.TrimSpace(*patch.ResumeWhen)
+			if err := validateWorkText("恢复条件", r, model.WorkResumeWhenMax); err != nil {
+				return err
+			}
+			if r != item.ResumeWhen {
+				item.ResumeWhen, resumeChanged = r, true
+			}
+		}
 
 		now := time.Now()
 		// 指派 / 接取 / 拒绝 / 交付 / 验收：先于状态处理，因为显式的 claim 会换算成状态变化（写进 patch.State）。
@@ -833,6 +917,11 @@ func (s *Store) UpdateWorkItem(ctx context.Context, id uint, patch WorkItemPatch
 				}
 			}
 		}
+		// 暂缓必须有一条回来的路（#424）：进入暂缓时检查；已经在暂缓里的任务，只拦「把最后一条回来的路抹掉」这一种改动
+		// （不追溯没写过条件的旧任务：它们的别的改动照常通过，只在概览警告里被点名）。
+		if item.State == model.WorkStateShelved && !item.HasResumePath() && (prevState != model.WorkStateShelved || before.HasResumePath()) {
+			return NewInvalidInputError(shelveNeedsResumeMsg)
+		}
 
 		stateChanged := item.State != prevState
 		stageChanged := item.Stage != prevStage
@@ -862,6 +951,14 @@ func (s *Store) UpdateWorkItem(ctx context.Context, id uint, patch WorkItemPatch
 			if descChanged {
 				quiet["description"] = item.Description
 			}
+			if schedChanged {
+				quiet["due_at"] = item.DueAt
+				quiet["not_before"] = item.NotBefore
+				quiet["blocked_by"] = item.BlockedBy
+			}
+			if resumeChanged {
+				quiet["resume_when"] = item.ResumeWhen
+			}
 			if len(quiet) > 0 {
 				if err := tx.Model(&model.WorkItem{}).Where("id = ?", item.ID).UpdateColumns(quiet).Error; err != nil {
 					return err
@@ -874,7 +971,7 @@ func (s *Store) UpdateWorkItem(ctx context.Context, id uint, patch WorkItemPatch
 				}
 				res.SessionLinked = linked
 			}
-			res.Changed = moduleChanged || descChanged
+			res.Changed = moduleChanged || descChanged || schedChanged || resumeChanged
 			return nil
 		}
 
@@ -1017,8 +1114,12 @@ func (s *Store) hydrateWorkItem(ctx context.Context, item *model.WorkItem) (*mod
 	if err := db.Select("id", "state").Where("parent_id = ?", item.ID).Find(&kids).Error; err != nil {
 		return nil, err
 	}
-	item.ChildTotal = len(kids)
 	for _, k := range kids {
+		if k.State == model.WorkStateAbandoned { // 已废弃的子任务不进进度分母，单独计数（#424）
+			item.ChildAbandoned++
+			continue
+		}
+		item.ChildTotal++
 		if k.State == model.WorkStateDone {
 			item.ChildDone++
 		}
@@ -1044,6 +1145,9 @@ func (s *Store) hydrateWorkItem(ctx context.Context, item *model.WorkItem) (*mod
 		item.ModulePath = paths[*item.ModuleID]
 	}
 	item.ProgressPct, item.ProgressFrom = model.EffectivePercent(item.State, item.Percent, item.ChildTotal, item.ChildDone)
+	if err := s.fillWorkSchedules(ctx, []*model.WorkItem{item}); err != nil {
+		return nil, err
+	}
 	return item, nil
 }
 
@@ -1135,7 +1239,7 @@ func (s *Store) ListWorkItems(ctx context.Context, f WorkItemFilter) ([]model.Wo
 	}
 	if f.ClosedDays > 0 {
 		cutoff := time.Now().AddDate(0, 0, -f.ClosedDays)
-		db = db.Where("(state NOT IN ('done','shelved') OR closed_at IS NULL OR closed_at >= ?)", cutoff)
+		db = db.Where("(state NOT IN ('done','shelved','abandoned') OR closed_at IS NULL OR closed_at >= ?)", cutoff)
 	}
 	limit := WorkItemListLimit(f.Limit)
 	var items []model.WorkItem
@@ -1147,6 +1251,11 @@ func (s *Store) ListWorkItems(ctx context.Context, f WorkItemFilter) ([]model.Wo
 	}
 	if err := s.annotateWorkItems(ctx, items); err != nil {
 		return nil, err
+	}
+	if f.Queue {
+		if err := s.annotateWorkQueue(ctx, items, time.Now()); err != nil {
+			return nil, err
+		}
 	}
 	if sid := strings.TrimSpace(f.SessionID); sid != "" {
 		if err := s.annotateSessionCtx(ctx, items, sid); err != nil {
@@ -1278,7 +1387,7 @@ func (s *Store) ListWorkflowSessionLinks(ctx context.Context, workflowID string)
 	return out, nil
 }
 
-// annotateWorkItems 补齐列表所需的派生字段（子任务进度、父任务、关联会话数），一次查询一类，避免逐条查库。
+// annotateWorkItems 补齐列表所需的派生字段（子任务进度、父任务、关联会话数、计划字段的逾期 / 等待 / 被阻塞状态），一次查询一类，避免逐条查库。
 func (s *Store) annotateWorkItems(ctx context.Context, items []model.WorkItem) error {
 	db := s.db.WithContext(ctx)
 	ids := make([]uint, 0, len(items))
@@ -1299,8 +1408,12 @@ func (s *Store) annotateWorkItems(ctx context.Context, items []model.WorkItem) e
 		Where("parent_id IN ?", ids).Group("parent_id, state").Scan(&kids).Error; err != nil {
 		return err
 	}
-	total, done := map[uint]int{}, map[uint]int{}
+	total, done, abandoned := map[uint]int{}, map[uint]int{}, map[uint]int{}
 	for _, k := range kids {
+		if k.State == model.WorkStateAbandoned { // 已废弃的子任务不进进度分母，单独计数（#424）
+			abandoned[k.ParentID] += k.N
+			continue
+		}
 		total[k.ParentID] += k.N
 		if k.State == model.WorkStateDone {
 			done[k.ParentID] += k.N
@@ -1353,7 +1466,7 @@ func (s *Store) annotateWorkItems(ctx context.Context, items []model.WorkItem) e
 	}
 	for i := range items {
 		it := &items[i]
-		it.ChildTotal, it.ChildDone, it.SessionNum = total[it.ID], done[it.ID], sessN[it.ID]
+		it.ChildTotal, it.ChildDone, it.ChildAbandoned, it.SessionNum = total[it.ID], done[it.ID], abandoned[it.ID], sessN[it.ID]
 		if it.ParentID != nil {
 			if p, ok := parents[*it.ParentID]; ok {
 				it.ParentSeq, it.ParentTitle = p.Seq, p.Title
@@ -1364,7 +1477,11 @@ func (s *Store) annotateWorkItems(ctx context.Context, items []model.WorkItem) e
 		}
 		it.ProgressPct, it.ProgressFrom = model.EffectivePercent(it.State, it.Percent, it.ChildTotal, it.ChildDone)
 	}
-	return nil
+	ptrs := make([]*model.WorkItem, len(items))
+	for i := range items {
+		ptrs[i] = &items[i]
+	}
+	return s.fillWorkSchedules(ctx, ptrs)
 }
 
 // CountWorkItemsByState 统计各状态的任务数（workflowID 为空 = 全部工作流）。
@@ -1445,6 +1562,8 @@ func (s *Store) ListWorkItemWorkflows(ctx context.Context) ([]WorkflowStat, erro
 			st.Doing++
 		case model.WorkStateReview:
 			st.Review++
+		case model.WorkStateUserReview:
+			st.UserReview++
 		}
 		if r.UpdatedAt.After(st.UpdatedAt) {
 			st.UpdatedAt = r.UpdatedAt
@@ -1597,7 +1716,7 @@ func (s *Store) UnlinkWorkItemSession(ctx context.Context, id uint, sessionID st
 func (s *Store) CompactWorkItems(ctx context.Context, now time.Time) (int, error) {
 	cutoff := now.AddDate(0, 0, -model.WorkCompactAfterDays)
 	var candidates []model.WorkItem
-	if err := s.db.WithContext(ctx).Where("state IN ('done','shelved') AND closed_at IS NOT NULL AND closed_at < ?", cutoff).
+	if err := s.db.WithContext(ctx).Where("state IN ('done','shelved','abandoned') AND closed_at IS NOT NULL AND closed_at < ?", cutoff).
 		Find(&candidates).Error; err != nil {
 		return 0, err
 	}

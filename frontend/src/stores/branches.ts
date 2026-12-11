@@ -2,7 +2,7 @@ import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { branchesApi, type BranchBrief, type BranchFeed, type BranchFeedItem, type BranchParamEvent, type UpdateBranchRequest, type UpdateBranchResult } from '../api/branches'
 import { registerConnectHook } from '../lib/connectHooks'
-import { attentionEventNeedsRefresh, indexBranches, reuseFeedItems } from '../lib/branch'
+import { attentionEventNeedsRefresh, branchFullKey, indexBranches, reuseFeedItems } from '../lib/branch'
 
 // 分支会话（#236）：全部分支关系（侧栏的分支树、页头的芯片与分支面板用）+ 当前查看的那个分支会话与主会话之间的消息流（时间线用）。
 //
@@ -46,6 +46,14 @@ export const useBranchStore = defineStore('branches', () => {
    * 面板靠它在主会话改了参数 / 自己撤销之后重取。
    */
   const refreshTick = ref(0)
+  /**
+   * 展开过的分支消息的全文（#365 S5）：消息流是瘦身的（正文只有前 200 字，带 truncated），点「展开全文」才按编号取，取到的放这里。
+   * 消息发出之后内容不会再变，所以不需要判断新鲜；换会话（clearFeed）时清空，只留当前会话页用到的。
+   */
+  const fullTexts = ref<Record<string, string>>({})
+  /** 取全文失败的原因（同键）；界面据此显示「重试」。 */
+  const fullTextErrors = ref<Record<string, string>>({})
+  let fullInflight = new Map<string, Promise<string | null>>()
 
   const index = computed(() => indexBranches(relations.value))
 
@@ -122,12 +130,51 @@ export const useBranchStore = defineStore('branches', () => {
     feedSeq++
     feed.value = null
     feedFor.value = ''
+    fullTexts.value = {}
+    fullTextErrors.value = {}
+    fullInflight = new Map()
+  }
+
+  /**
+   * 取一条分支消息的全文（#365 S5）：已经取到就直接给；同一条的并发调用共用一次请求；成功返回全文，失败返回 null 并记下原因
+   * （fullTextErrors，界面显示「重试」）。每次真正发请求前清掉上次的失败。取回来时已经换了会话就丢弃（不写缓存、返回 null）。
+   */
+  function ensureFullText(workflowId: string, messageId: number | undefined): Promise<string | null> {
+    if (!workflowId || !messageId) return Promise.resolve(null)
+    const key = branchFullKey(workflowId, messageId)
+    const have = fullTexts.value[key]
+    if (have !== undefined) return Promise.resolve(have)
+    const running = fullInflight.get(key)
+    if (running) return running
+    if (key in fullTextErrors.value) {
+      const next = { ...fullTextErrors.value }
+      delete next[key]
+      fullTextErrors.value = next
+    }
+    const inflight = fullInflight
+    const job = (async (): Promise<string | null> => {
+      try {
+        const msg = await branchesApi.message(workflowId, messageId)
+        if (feedFor.value !== workflowId) return null
+        fullTexts.value = { ...fullTexts.value, [key]: msg.text }
+        return msg.text
+      } catch (err) {
+        if (feedFor.value !== workflowId) return null
+        fullTextErrors.value = { ...fullTextErrors.value, [key]: branchErrorMessage(err, '无法加载这条消息的全文') }
+        return null
+      } finally {
+        inflight.delete(key)
+      }
+    })()
+    inflight.set(key, job)
+    return job
   }
 
   async function loadFeed(workflowId: string): Promise<void> {
     const mine = ++feedSeq
     try {
-      const f = await branchesApi.feed(workflowId)
+      // 消息流走 slim（#365 S5）：消息正文只带前 200 字，展开时才按编号取全文（ensureFullText）
+      const f = await branchesApi.feed(workflowId, { slim: true })
       if (mine !== feedSeq || viewedWorkflowId.value !== workflowId) return
       const prev = feedFor.value === workflowId && feed.value ? feed.value.items : EMPTY_ITEMS
       feed.value = { ...f, items: reuseFeedItems(prev, f.items) }
@@ -256,6 +303,9 @@ export const useBranchStore = defineStore('branches', () => {
     viewedWorkflowId,
     feed,
     refreshTick,
+    fullTexts,
+    fullTextErrors,
+    ensureFullText,
     ensureLoaded,
     loadRelations,
     applyRelation,

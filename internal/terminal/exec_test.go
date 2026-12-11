@@ -35,6 +35,8 @@ type hostSim struct {
 	reads   []termproto.RunRead
 	outputs map[string]map[string][]byte // 运行 ID → 流 → 完整输出
 	onRun   func(s *hostSim, m termproto.Run)
+	// readHook 非空时先于内置的 serveRead 处理 run_read；返回 true 表示已经应答（用于接真实的运行日志存储，见 runs_sealed_test.go）。
+	readHook func(m termproto.RunRead) bool
 }
 
 func attachSim(a *fakeAgent) *hostSim {
@@ -76,7 +78,11 @@ func (s *hostSim) handle(t string, data []byte) {
 		_ = json.Unmarshal(data, &m)
 		s.mu.Lock()
 		s.reads = append(s.reads, m)
+		hook := s.readHook
 		s.mu.Unlock()
+		if hook != nil && hook(m) {
+			return
+		}
 		s.serveRead(m)
 	}
 }
@@ -1074,6 +1080,29 @@ func TestExecRevokingHostAccessCancelsRuns(t *testing.T) {
 	}
 }
 
+// maintain 平时只有 Hub 的维护循环每秒调一次，但不少用例会直接调它，而循环在同时跑：「每天一次的历史清理」
+// 领名额的那一步不能与别的调用者竞争（门禁的 -race 抓到过：测试里的直接调用与循环的第一次调用同时读写 pruneAt）。
+// 这个用例让 8 个调用者同时进来：没有同步就会被 -race 报数据竞争；名额领过之后下一次清理在 24 小时之后。
+func TestExecMaintainIsSafeToCallConcurrently(t *testing.T) {
+	e := newTestEnv(t, withExec(), withFakeClock())
+	now := e.clock.Now()
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			e.hub.exec.maintain(now)
+		}()
+	}
+	wg.Wait()
+	e.hub.exec.mu.Lock()
+	next := e.hub.exec.pruneAt
+	e.hub.exec.mu.Unlock()
+	if !next.After(now) {
+		t.Fatalf("历史清理的名额应已领取（下一次在 24 小时后）：pruneAt=%v now=%v", next, now)
+	}
+}
+
 func TestExecReconcileAfterReconnect(t *testing.T) {
 	f := newExecFixture(t, withFakeClock())
 	f.sim.onRun = func(s *hostSim, m termproto.Run) { s.started(m.ID) }
@@ -1308,7 +1337,7 @@ func TestExecEventStreamAndRunList(t *testing.T) {
 		close(lines)
 	}()
 	waitLine := func(substr string) string {
-		deadline := time.After(5 * time.Second)
+		deadline := time.After(slowMachineWait)
 		for {
 			select {
 			case l, ok := <-lines:
@@ -1467,7 +1496,7 @@ func TestExecEventStreamGatesLiveOutput(t *testing.T) {
 		return lines, func() { cancel(); resp.Body.Close() }
 	}
 	waitFor := func(lines <-chan string, substr string) bool {
-		deadline := time.After(3 * time.Second)
+		deadline := time.After(slowMachineWait)
 		for {
 			select {
 			case l, ok := <-lines:
@@ -1502,7 +1531,7 @@ func TestExecEventStreamGatesLiveOutput(t *testing.T) {
 	}
 	// 未解锁者：状态事件照常，实时输出片段被丢弃（片段在 JSON 里是 base64）。
 	sawOut := false
-	deadline := time.After(2 * time.Second)
+	deadline := time.After(slowMachineWait)
 drain:
 	for {
 		select {
@@ -1539,7 +1568,7 @@ drain:
 			if strings.Contains(l, `"paused":false`) {
 				return
 			}
-		case <-time.After(3 * time.Second):
+		case <-time.After(slowMachineWait):
 			t.Fatalf("上锁后的状态事件没有到达")
 		}
 	}

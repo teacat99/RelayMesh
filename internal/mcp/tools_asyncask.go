@@ -29,7 +29,7 @@ type asyncAskArgs struct {
 	Body          string                `json:"body,omitempty"`
 	Options       []model.ConfirmOption `json:"options,omitempty"`
 	Multi         bool                  `json:"multi,omitempty"`
-	AllowNote     bool                  `json:"allow_note,omitempty"`
+	AllowNote     *bool                 `json:"allow_note,omitempty"` // 指针才分得清「没写」与「写了 false」：备注默认允许（#342，Q251 b），只有显式写 false 才关
 	DefaultOption string                `json:"default_option,omitempty"`
 	Risk          string                `json:"risk,omitempty"`
 	Kind          string                `json:"kind,omitempty"`
@@ -48,7 +48,7 @@ const asyncAskL2NoDefault = "risk=L2 的确认项不能带 default_option：不�
 // asyncAskL2Notice 是 L2 确认项创建成功后随结果返回的提醒（l2_notice）。ref 是刚建好的 Q 编号。
 func asyncAskL2Notice(ref string) string {
 	return "这是 L2（不可逆 / 高风险）确认项：用户明确批准之前绝不执行这一步，没有答复就是不批准；它没有默认值、不进批量、不会自动过期。" +
-		"先做不依赖它的事，不要为它停下来等；到收尾还没批准，就把依赖它的任务置「暂缓」并写明在等 " + ref + "。"
+		"先做不依赖它的事，不要为它停下来等；到收尾还没批准，就把依赖它的任务置「评审」并写明在等 " + ref + "（评审不挡收尾，但会一直被点名，直到有答复）。"
 }
 
 func (s *Server) handleAsyncAsk(ctx context.Context, args json.RawMessage) (any, error) {
@@ -126,16 +126,18 @@ func (s *Server) asyncAskCreate(ctx context.Context, a asyncAskArgs) (any, error
 		}
 		docID = doc.ID
 	}
+	// 备注默认允许：没写 allow_note、或写 true，都给用户备注框；只有显式写 false 才没有（此前默认不允许，
+	// 没带 allow_note:true 的卡网页上没有备注框、服务端还拒绝备注，用户看到的就是「有的提问卡有备注、有的没有」）。
+	allowNote := a.AllowNote == nil || *a.AllowNote
 	item, created, err := s.store.CreateConfirmItem(ctx, store.ConfirmCreateInput{
 		WorkflowID: a.WorkflowID, Kind: kind, Title: a.Title, Body: a.Body,
-		Options: assignOptionIDs(a.Options), Multi: a.Multi, AllowNote: a.AllowNote,
+		Options: assignOptionIDs(a.Options), Multi: a.Multi, AllowNote: allowNote,
 		DefaultOption: a.DefaultOption, Risk: risk, TaskSeq: int(a.TaskID),
 		DocID: docID, Anchor: strings.TrimSpace(a.Anchor), CreatedBy: model.ConfirmCreatedByAgent,
 	})
 	if err != nil {
 		return nil, err
 	}
-	windowLine := ""
 	if created {
 		s.notifyConfirmUpdated(item)
 		if parent := model.ConfirmAddresseeMainOf(item.Addressee); parent != "" {
@@ -144,16 +146,12 @@ func (s *Server) asyncAskCreate(ctx context.Context, a asyncAskArgs) (any, error
 		} else {
 			s.notifyAsk(item) // 通知闸：ask_card，受免打扰与会话静音约束
 		}
-		windowLine = s.extendReplyWindow(ctx, a.WorkflowID)
 	}
 	pending, _ := s.store.CountPendingConfirms(ctx, a.WorkflowID)
 	out := map[string]any{
 		"ref": model.ConfirmRef(item.Seq), "request_id": model.ConfirmRef(item.Seq),
 		"status": item.Status, "created": created, "pending_count": pending,
 		"hint": asyncAskUsageHint(),
-	}
-	if windowLine != "" {
-		out["window"] = windowLine
 	}
 	if !created {
 		out["note"] = "同一问题（标题与选项相同）仍在待处理，没有重复创建，返回的是已有的那一条。"

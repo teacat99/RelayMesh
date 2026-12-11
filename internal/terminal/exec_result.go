@@ -335,11 +335,11 @@ func (s *ExecService) outputPage(ctx context.Context, c termexec.Caller, rec mod
 		return nil, execErr(termexec.CodeNotReady, "这次运行没有产生输出（状态：%s）", rec.State)
 	}
 	// 读取输出同样要求当前仍然被授权：G3 白名单与 G2 的主机授权在读取时重新检查。
-	host, err := s.h.store.GetTerminalHost(ctx, rec.Target)
+	host, err := s.h.hostRecord(ctx, rec.Target)
 	if err != nil {
 		return nil, execErr(termexec.CodeInternal, "读取主机信息失败")
 	}
-	if host == nil || !c.Credential.AllowsTerminalHost(rec.Target) {
+	if host == nil || !s.h.effectiveCredential(c.Credential).AllowsTerminalHost(rec.Target) {
 		return nil, s.deny(c, "run", rec.Target, termexec.CodeNotAllowed, "此令牌已无权访问这台主机")
 	}
 	if !host.AllowModel {
@@ -367,6 +367,8 @@ func (s *ExecService) outputPage(ctx context.Context, c termexec.Caller, rec mod
 			return nil, execErr(termexec.CodeOutputGone, "主机上已找不到这次运行的输出（可能已过保留期被清理）")
 		case errors.Is(err, errRunReadBusy):
 			return nil, execErr(termexec.CodeBusy, "主机正忙于读取其他输出，请稍后重试")
+		case errors.Is(err, errRecordUnreadable):
+			return nil, execErr(termexec.CodeOutputGone, "%s", unreadableRunMessage(unreadableReason(err)))
 		}
 		return nil, execErr(termexec.CodeOutputGone, "读取输出失败：%v", err)
 	}

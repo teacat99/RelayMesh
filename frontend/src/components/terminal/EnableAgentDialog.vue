@@ -14,7 +14,9 @@ import { toast } from '@/components/ui/sonner'
 import { UnlockCancelled, terminalApi, toApiError, type SessionEnablePreview } from '@/api/terminal'
 import { useTerminalStore } from '@/stores/terminal'
 import { RUN_LIMIT_UNITS, charCount, collapseSpaces, dirPlaceholder, isWindowsHost, launcherLimits } from '@/lib/terminal/launcher'
+import { autoResumeCap } from '@/lib/terminal/agentRunLimits'
 import { hostTitle } from '@/lib/terminal/format'
+import { wakeLayerHint, wakeLayerLabel } from '@/lib/wakePrompts'
 import {
   blankEnableDraft,
   enableHostChoices,
@@ -162,6 +164,8 @@ const warnings = computed(() => preview.value?.warnings ?? [])
 const issues = computed(() => (hasErrors.value ? [] : (preview.value?.issues ?? [])))
 const promptCount = computed(() => charCount(collapseSpaces(draft.prompt)))
 const maxRunCap = computed(() => (limits.value.runMaxMinutes > 0 ? '平台上限 7 天' : '平台上限'))
+// 自动续跑「24 小时内最多几次」跟着设置走（运行频率限额）。
+const autoResumeMax = computed(() => autoResumeCap(terminal.prefs))
 
 // 点「启用并运行」之前要同时满足：预览已经到了、没在提交；选项有错时允许点（点了会把错误亮出来）；选项没错就要服务端说能运行
 const canSubmit = computed(() => !submitting.value && !!preview.value && !notPending.value && (hasErrors.value || preview.value.can_run))
@@ -377,7 +381,7 @@ async function submit() {
         <label class="flex cursor-pointer items-start gap-2" data-testid="enable-agent-autoresume-field">
           <input v-model="draft.autoResume" type="checkbox" class="mt-0.5 size-3.5 cursor-pointer accent-primary" :disabled="submitting" data-testid="enable-agent-autoresume" />
           <span class="text-[11px] leading-relaxed text-muted-foreground">
-            <b class="font-medium text-foreground">异常退出时自动续跑</b>（默认关闭）：只重试 Cursor CLI 标为「可重试」的错误（如限流）与崩溃，24 小时内最多 3 次；
+            <b class="font-medium text-foreground">异常退出时自动续跑</b>（默认关闭）：只重试 Cursor CLI 标为「可重试」的错误（如限流）与崩溃，24 小时内最多 {{ autoResumeMax }} 次（设置里可调）；
             续跑会接着已经建立的对话，不会再新开。
           </span>
         </label>
@@ -431,7 +435,16 @@ async function submit() {
               />
               <span v-if="shown('prompt')" class="block text-[11px] text-destructive" role="alert" data-testid="enable-agent-error-prompt">{{ shown('prompt') }}</span>
               <span v-else class="block text-[11px] leading-relaxed text-muted-foreground">
-                单行文本，可以用 <code class="font-mono">%workflow</code>（这个会话的工作流编号）等变量（发出那一刻现算，全部见「设置 › 会话提示词」）。留空 = 用下一层：这个会话的「唤醒词」模板 → 设置里的全局覆盖 → 内置默认；内置默认让新开的智能体先接入这个工作流、读第一条指示，并要求它无论如何都向 RelayMesh 发一条消息说明结果。
+                单行文本，可以用 <code class="font-mono">%workflow</code>（这个会话的工作流编号）等变量（发出那一刻现算，全部见「设置 › 会话规范 › 唤醒词」）。留空 = 用下一层：这个会话的「唤醒词」模板 → 设置里的全局覆盖 → 内置默认；内置默认让新开的智能体接手这个工作流：无人值守、结果必须发到 RelayMesh，先看检查点、收件箱和任务板再接着做；没有可做的事就用重点消息说明现状后结束。
+              </span>
+              <!-- #410（Q360）：留空时到底用的是哪一份——不让人去猜这个会话有没有写模板；层由 Hub 算（旧版 Hub 没有就不显示） -->
+              <span
+                v-if="!draft.prompt.trim() && preview?.default_prompt_layer"
+                class="block text-[11px] leading-relaxed text-foreground/80"
+                data-testid="enable-agent-wake-layer"
+                :data-layer="preview.default_prompt_layer"
+              >
+                这个会话留空时发出的是「{{ wakeLayerLabel(preview.default_prompt_layer) }}」：{{ wakeLayerHint(preview.default_prompt_layer) }}。
               </span>
             </div>
           </div>
@@ -471,8 +484,10 @@ async function submit() {
         <p v-if="submitError" class="text-[11px] leading-relaxed text-destructive" role="alert" data-testid="enable-agent-error">{{ submitError }}</p>
       </template>
 
-      <!-- 表单较长时在弹窗内滚动；底栏钉在底部，「启用并运行」始终点得到 -->
-      <div class="sticky bottom-0 z-10 -mx-5 -mb-5 flex items-center justify-end gap-2 border-t border-border/70 bg-card px-5 py-3" data-testid="enable-agent-footer">
+      <!-- 表单较长时在弹窗内滚动；底栏钉在底部，「启用并运行」始终点得到。
+           #383 G8：sticky 的 bottom 是按弹窗「内容区」算的（p-5 的 20px 内边距不在里面），写成 bottom-0 会让底栏悬在底边上方 20px、
+           底下露出被它盖住的内容（在 Chrome 里实测，滚动到任何位置都是 20px）；所以用 -bottom-5 抵掉内边距，-mx-5 / -mb-5 也是同一个 20px -->
+      <div class="sticky -bottom-5 z-10 -mx-5 -mb-5 flex items-center justify-end gap-2 border-t border-border/70 bg-card px-5 py-3" data-testid="enable-agent-footer">
         <Button type="button" variant="ghost" size="sm" class="h-8 text-xs" data-testid="enable-agent-cancel" @click="open = false">{{ notPending || unsupported ? '关闭' : '取消' }}</Button>
         <Button
           v-if="!notPending && !unsupported"

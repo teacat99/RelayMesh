@@ -381,8 +381,20 @@ func TestRunCommandEndToEnd(t *testing.T) {
 	}
 }
 
+// isolateTempDir 把系统临时目录指到一个干净的目录，返回它：临时身份的模型执行输出目录建在系统临时目录里，
+// 测试要能看清它出现与消失，也不能往真正的 /tmp 里留东西。
+func isolateTempDir(t *testing.T) string {
+	t.Helper()
+	tmp := t.TempDir() // 先取，再改环境变量：t.TempDir 的根目录不跟着变
+	t.Setenv("TMPDIR", tmp)
+	t.Setenv("TMP", tmp)
+	t.Setenv("TEMP", tmp)
+	return tmp
+}
+
 func TestRunWithTemporaryIdentityWritesNothing(t *testing.T) {
 	dir := t.TempDir()
+	tmp := isolateTempDir(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Error(w, "no", http.StatusForbidden) }))
 	defer srv.Close()
 	env := testEnv(t)
@@ -399,4 +411,75 @@ func TestRunWithTemporaryIdentityWritesNothing(t *testing.T) {
 	if len(entries) != 0 {
 		t.Fatalf("临时身份不应写任何文件: %v", entries)
 	}
+	// 模型执行的输出目录建在系统临时目录里：正常退出后已整个删除，--data-dir 里也不留任何东西。
+	if left, _ := os.ReadDir(tmp); len(left) != 0 {
+		t.Fatalf("临时身份退出后不应在系统临时目录留下运行输出目录: %v", left)
+	}
+	if !strings.Contains(out(env), "模型执行") {
+		t.Errorf("横幅应说明临时身份的模型执行输出放在临时目录: %q", out(env))
+	}
+}
+
+// 临时身份运行期间有私有的运行输出目录（Q281 选 a），退出（含收到取消）后整个消失；本机否决时从头到尾不建。
+func TestRunWithTemporaryIdentityHasRunsDirOnlyWhileRunning(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Error(w, "no", http.StatusForbidden) }))
+	defer srv.Close()
+
+	run := func(t *testing.T, extra ...string) (tmp string, ents func() []os.DirEntry, stop func() int) {
+		t.Helper()
+		tmp = isolateTempDir(t)
+		env := testEnv(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		done := make(chan int, 1)
+		args := append([]string{"run", "--temp", "--server", srv.URL, "--insecure", "--data-dir", t.TempDir()}, extra...)
+		go func() { done <- Run(ctx, args, env) }()
+		ents = func() []os.DirEntry { e, _ := os.ReadDir(tmp); return e }
+		stop = func() int {
+			cancel()
+			select {
+			case code := <-done:
+				return code
+			case <-time.After(10 * time.Second):
+				t.Fatal("run 未在取消后退出")
+				return -1
+			}
+		}
+		return tmp, ents, stop
+	}
+
+	t.Run("允许模型执行：运行期间有目录，退出后消失", func(t *testing.T) {
+		tmp, ents, stop := run(t)
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) && len(ents()) == 0 {
+			time.Sleep(20 * time.Millisecond)
+		}
+		got := ents()
+		if len(got) != 1 || !strings.HasPrefix(got[0].Name(), "relaymesh-temp-runs-") || !got[0].IsDir() {
+			t.Fatalf("运行期间系统临时目录里应恰好有一个运行输出目录: %v", got)
+		}
+		root := filepath.Join(tmp, got[0].Name())
+		for _, rel := range []string{"owner.pid", "runs"} {
+			if _, err := os.Stat(filepath.Join(root, rel)); err != nil {
+				t.Errorf("目录里应有 %s: %v", rel, err)
+			}
+		}
+		if code := stop(); code != 0 {
+			t.Fatalf("取消后应以 0 退出，得到 %d", code)
+		}
+		if left := ents(); len(left) != 0 {
+			t.Fatalf("退出后目录应整个消失: %v", left)
+		}
+	})
+
+	t.Run("本机否决：从头到尾不建目录", func(t *testing.T) {
+		_, ents, stop := run(t, "--deny-model-exec")
+		time.Sleep(300 * time.Millisecond) // 给它足够的时间走完启动流程；本机否决时没有任何东西会被创建
+		if got := ents(); len(got) != 0 {
+			t.Fatalf("本机否决时不应建运行输出目录: %v", got)
+		}
+		if code := stop(); code != 0 {
+			t.Fatalf("取消后应以 0 退出，得到 %d", code)
+		}
+	})
 }

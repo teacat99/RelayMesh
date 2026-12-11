@@ -11,9 +11,10 @@ import (
 // 自动升级（Hub 侧）。方案见文档库 design/agent-auto-upgrade.md。
 //
 // 信任边界：
-//   - 是否自动升级由主机所有者在主机本地决定（relaymesh-agent auto-upgrade enable），Hub 无法替他选，也无法远程打开；
-//   - Hub 从不主动推送：它只回答 Agent 主动发来的检查（auto_upgrade_check）；
-//   - Hub 一侧只有一个「总闸」（终端偏好里的 agent_auto_upgrade，默认关）：关着时一律回答 disabled；
+//   - 同意放在主机本地（relaymesh-agent auto-upgrade enable）；Hub 的管理员也可以在 Web 上远程把「模式」设为 off / notify / silent
+//     （auto_upgrade_remote.go，#362）——只改模式，时间段、空闲参数与钉住的公钥只有所有者能改，Hub 也读不到；
+//   - 检查与升级请求由 Agent 主动发起，Hub 只回答（唯一的主动帧是上面那个只带模式的设置帧，只发给声明了能力的 Agent）；
+//   - Hub 一侧还有一个「总闸」（终端偏好里的 agent_auto_upgrade，默认关）：关着时一律回答 disabled；
 //   - 回答只依据 Agent 握手时声明的版本 / 代码指纹 / 平台 / 模式，不取检查帧里的任何内容（帧里只有标识）。
 //
 // 检查这一层只有「提示」能力：回答里最多带上最新版本号，不带票据、下载地址或校验值，所以 Agent 拿不到任何可下载的东西。

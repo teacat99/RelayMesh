@@ -3,12 +3,11 @@ import assert from 'node:assert/strict'
 import type { AsyncModeView, AuthProfile } from '../api/types'
 import {
   TASK_CARD_MAX,
+  asyncSwitchOn,
   buildTaskUpdateCards,
   isNotice,
   levelLabel,
   onlyRounds,
-  profileChipText,
-  profileChipTitle,
   profileOptionLabel,
   showPhaseSlider,
   summarizeAsyncMode,
@@ -84,6 +83,19 @@ describe('summarizeAsyncMode', () => {
     assert.equal(stale.label, '已开启，暂未生效')
   })
 
+  test('hook 相关的降级带排查提示（#411：项目里没装 / 主机换成了 Grok）；生效、关闭、旧服务端没有提示', () => {
+    const hint = '排查：① 项目里装了 hook 吗；② 主机的 agent 是 Grok 时运行 relaymesh-hook install --grok'
+    for (const reason of ['no_hook', 'hook_stale'] as const) {
+      const s = summarizeAsyncMode(view({ enabled: true, ever_enabled: true, reason, can_enable: true, reason_hint: hint }))
+      assert.equal(s.state, 'degraded')
+      assert.equal(s.hint, hint)
+    }
+    assert.equal(summarizeAsyncMode(view({ enabled: true, ever_enabled: true, reason: 'hook_stale', can_enable: true })).hint, undefined, '旧服务端没有这个字段')
+    assert.equal(summarizeAsyncMode(view({ enabled: true, ever_enabled: true, effective: true, mode: 'async', can_enable: true, reason_hint: hint })).hint, undefined)
+    assert.equal(summarizeAsyncMode(view({ ever_enabled: true, reason: 'disabled', can_enable: true, reason_hint: hint })).hint, undefined)
+    assert.equal(summarizeAsyncMode(view()).hint, undefined)
+  })
+
   test('关过：已关闭，不论 hook 在不在都能再开', () => {
     for (const can_enable of [true, false]) {
       const s = summarizeAsyncMode(view({ ever_enabled: true, reason: 'disabled', can_enable }))
@@ -94,21 +106,25 @@ describe('summarizeAsyncMode', () => {
 })
 
 describe('阶段滑块与档位标签', () => {
-  test('只有异步真正生效时才隐藏阶段滑块', () => {
+  test('界面形态只看开关：开着就隐藏阶段滑块，hook 在不在线都一样（#421）', () => {
     assert.equal(showPhaseSlider(null), true)
-    assert.equal(showPhaseSlider(view()), true)
-    assert.equal(showPhaseSlider(view({ enabled: true, effective: false })), true)
-    assert.equal(showPhaseSlider(view({ enabled: true, effective: true })), false)
+    assert.equal(showPhaseSlider(undefined), true)
+    assert.equal(showPhaseSlider(view()), true, '没开过：同步形态')
+    assert.equal(showPhaseSlider(view({ ever_enabled: true, reason: 'disabled' })), true, '开过又关了：回到同步形态')
+    // 离线（hook 太久没出现 / 从没见过 hook）时开关仍开着：形态不能掉回同步——这是 #421 修的那条缝
+    assert.equal(showPhaseSlider(view({ enabled: true, ever_enabled: true, effective: false, reason: 'hook_stale' })), false)
+    assert.equal(showPhaseSlider(view({ enabled: true, ever_enabled: true, effective: false, reason: 'no_hook' })), false)
+    assert.equal(showPhaseSlider(view({ enabled: true, ever_enabled: true, effective: true, mode: 'async' })), false)
   })
 
-  test('档位标签与悬停说明', () => {
-    assert.equal(profileChipText(view()), '授权：标准授权')
-    assert.equal(profileChipText(null), '授权档位')
-    const title = profileChipTitle(view())
-    assert.match(title, /标准授权/)
-    assert.match(title, /L1 可回滚的改动直接做/)
-    assert.match(title, /可回滚的直接做/)
-    assert.equal(profileChipTitle(null), '')
+  test('asyncSwitchOn 与 effective 无关，只认开关', () => {
+    assert.equal(asyncSwitchOn(null), false)
+    assert.equal(asyncSwitchOn(undefined), false)
+    assert.equal(asyncSwitchOn(view()), false)
+    assert.equal(asyncSwitchOn(view({ enabled: true, effective: false })), true)
+    assert.equal(asyncSwitchOn(view({ enabled: true, effective: true })), true)
+    // 反方向：开关关着，哪怕服务端给出 effective（不会发生，但判定不该读它）也不算开
+    assert.equal(asyncSwitchOn(view({ enabled: false, effective: true })), false)
   })
 
   test('档位下拉项与等级文案', () => {

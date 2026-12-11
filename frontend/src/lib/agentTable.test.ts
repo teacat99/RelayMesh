@@ -258,3 +258,110 @@ describe('createAgentTable：按键失效——一个事件只唤醒读这个工
     c.stop()
   })
 })
+
+describe('createAgentTable：晚到的旧快照不能盖掉比它新的写入（#412）', () => {
+  const stateOf = (t: AgentTable, wf: string, id = 1) => t.groups.get(wf)?.find(s => s.id === id)?.state
+  const working = (id: number, wf: string) => sess(id, wf, { state: 'working', base_state: 'working' })
+
+  it('beginFetch 的编号严格递增', () => {
+    const t = createAgentTable()
+    const a = t.beginFetch()
+    const b = t.beginFetch()
+    const c = t.beginFetch()
+    assert.ok(a < b && b < c, `${a} < ${b} < ${c}`)
+  })
+
+  it('取数发出之后来了事件：这份旧快照对这个工作流不生效（replaceWorkflow 与 mergeOverview 都一样）', () => {
+    const t = createAgentTable()
+    t.mergeOverview([sess(1, 'wf-a')])
+    const fetchOne = t.beginFetch()
+    const fetchAll = t.beginFetch()
+    assert.equal(t.patchEvent(ev('wf-a', 1, 'working'), iso(100)), true)
+    assert.equal(stateOf(t, 'wf-a'), 'working')
+
+    t.replaceWorkflow('wf-a', [sess(1, 'wf-a')], fetchOne)
+    assert.equal(stateOf(t, 'wf-a'), 'working', '旧的单工作流结果盖回了事件改好的状态')
+    t.mergeOverview([sess(1, 'wf-a')], fetchAll)
+    assert.equal(stateOf(t, 'wf-a'), 'working', '旧的整表快照盖回了事件改好的状态')
+  })
+
+  it('同一份旧整表快照里，没被事件碰过的工作流照常生效；被碰过的只跳过它自己', () => {
+    const t = createAgentTable()
+    t.mergeOverview([sess(1, 'wf-a'), sess(2, 'wf-b')])
+    const fetchAll = t.beginFetch()
+    t.patchEvent(ev('wf-a', 1, 'working'), iso(100))
+    t.mergeOverview([sess(1, 'wf-a'), sess(2, 'wf-b', { state: 'waiting_approval', base_state: 'waiting_approval' }), sess(3, 'wf-c')], fetchAll)
+    assert.equal(stateOf(t, 'wf-a'), 'working')
+    assert.equal(stateOf(t, 'wf-b', 2), 'waiting_approval')
+    assert.deepEqual(idsOf(t)['wf-c'], [3], '快照里的新工作流照常入表')
+  })
+
+  it('事件之后才发出的取数是新数据：照常生效，连带卡住标志一起带来', () => {
+    const t = createAgentTable()
+    t.mergeOverview([sess(1, 'wf-a')])
+    t.patchEvent(ev('wf-a', 1, 'working'), iso(100))
+    const fetchId = t.beginFetch()
+    t.replaceWorkflow('wf-a', [sess(1, 'wf-a', { state: 'working', base_state: 'working', stalled_soft: true })], fetchId)
+    assert.equal(t.groups.get('wf-a')?.[0].stalled_soft, true)
+  })
+
+  it('没带编号的写入（旧调用方式）当作「现在才取到」：永远生效', () => {
+    const t = createAgentTable()
+    t.mergeOverview([sess(1, 'wf-a')])
+    t.patchEvent(ev('wf-a', 1, 'working'), iso(100))
+    t.replaceWorkflow('wf-a', [sess(1, 'wf-a', { state: 'waiting_approval', base_state: 'waiting_approval' })])
+    assert.equal(stateOf(t, 'wf-a'), 'waiting_approval')
+    t.mergeOverview([sess(1, 'wf-a')])
+    assert.equal(stateOf(t, 'wf-a'), 'idle')
+  })
+
+  it('两份快照乱序回来（后发出的先到）：先到的生效，晚到的旧快照被丢掉，不需要有事件参与', () => {
+    const t = createAgentTable()
+    t.mergeOverview([sess(1, 'wf-a')])
+    const older = t.beginFetch()
+    const newer = t.beginFetch()
+    t.replaceWorkflow('wf-a', [working(1, 'wf-a')], newer)
+    assert.equal(stateOf(t, 'wf-a'), 'working')
+    t.mergeOverview([sess(1, 'wf-a')], older)
+    assert.equal(stateOf(t, 'wf-a'), 'working', '更早发出的整表快照盖回了后发出的结果')
+  })
+
+  it('事件对不上任何会话（patchEvent 返回 false）：不记「写入」，之前发出的快照照常带来这个会话', () => {
+    const t = createAgentTable()
+    t.mergeOverview([sess(1, 'wf-a')])
+    const fetchId = t.beginFetch()
+    assert.equal(t.patchEvent(ev('wf-a', 9, 'working'), iso(100)), false)
+    t.replaceWorkflow('wf-a', [sess(1, 'wf-a'), working(9, 'wf-a')], fetchId)
+    assert.deepEqual(idsOf(t)['wf-a'].sort(), [1, 9])
+  })
+
+  it('旧的「没有会话」快照不能把事件刚改过的工作流清空', () => {
+    const t = createAgentTable()
+    t.mergeOverview([sess(1, 'wf-a')])
+    const fetchId = t.beginFetch()
+    t.patchEvent(ev('wf-a', 1, 'working'), iso(100))
+    t.replaceWorkflow('wf-a', [], fetchId)
+    assert.equal(stateOf(t, 'wf-a'), 'working', '旧的空快照把工作流清空了')
+  })
+
+  it('被跳过的旧快照不留痕迹：不通知读这个工作流的人', async () => {
+    const t = createAgentTable()
+    t.mergeOverview([sess(1, 'wf-a')])
+    const fetchId = t.beginFetch()
+    t.patchEvent(ev('wf-a', 1, 'working'), iso(100))
+    let renders = 0
+    const scope = effectScope()
+    scope.run(() =>
+      watchEffect(() => {
+        void t.groups.get('wf-a')
+        renders++
+      }),
+    )
+    await nextTick()
+    const before = renders
+    t.replaceWorkflow('wf-a', [sess(1, 'wf-a')], fetchId)
+    await nextTick()
+    assert.equal(renders, before, '被丢掉的快照不应该唤醒任何人')
+    scope.stop()
+  })
+})

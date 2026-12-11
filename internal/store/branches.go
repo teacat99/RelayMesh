@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"gorm.io/gorm"
 
@@ -20,9 +21,13 @@ import (
 
 const (
 	// MaxActiveBranches 是一个主会话最多同时有多少个活动分支。
-	MaxActiveBranches = 8
+	// 8 → 32（#339，用户在确认项 Q244 选定）。不能超过 branchStateEvalMax：BranchBriefs 一次最多给那么多个活动分支算智能体状态，
+	// 超出的分支就没有状态可看（TestBranchLimitsFitStateEvalCap 守着这一条）。
+	MaxActiveBranches = 32
 	// BranchCreatePerHour 是一个主会话每小时最多新建多少个分支（迁移命令不受限）。
-	BranchCreatePerHour = 5
+	// 5 → 32（#339，Q244）：与 MaxActiveBranches 相同，所以一口气能开满；同时活动数封不住「开了又关、关了又开」的失控循环，
+	// 这一条拦的正是它（新建后立刻结束的也照样计入）。
+	BranchCreatePerHour = 32
 	// BranchSayMaxRunes 是一条分支消息的字数上限。
 	BranchSayMaxRunes = 4000
 	// BranchSayPerHour 是同一个发送方每小时最多发多少条分支消息（防两个 Agent 互相回复形成环路）。
@@ -49,6 +54,10 @@ const (
 	AuditBranchClose    = "branch.close"
 	AuditBranchSettings = "branch.settings"
 	AuditBranchSay      = "branch.say"
+	// 任务板模式（#379）：切换、把独立板并入主会话的板、删除独立板上的内容。只记数量与序号范围，不记任务标题与正文。
+	AuditBranchBoardMode   = "branch.board_mode"
+	AuditBranchBoardMerge  = "branch.board_merge"
+	AuditBranchBoardDelete = "branch.board_delete"
 )
 
 // 会话页的角色。
@@ -317,9 +326,14 @@ type CloseBranchResult struct {
 // 退回的任务状态不变（进展与结论都留在任务上），只是不再有承接者：它们回到创建者（主会话）名下，不再卡着这个分支自己的收尾闸。
 // by 与 CloseBranch 的同名参数一致：human / agent:<工作流编号>，决定时间线上的操作者。
 func returnBranchTasksTx(tx *gorm.DB, parent, branch, by string, now time.Time) ([]int, error) {
+	return returnBranchTasksWhyTx(tx, parent, branch, by, now, "分支结束，任务退回主会话")
+}
+
+// returnBranchTasksWhyTx 是 returnBranchTasksTx 的核心：why 是时间线上那一句的前半（「……，任务退回主会话」），后面接「（原承接者 X）」。
+// 结束分支用默认说法；切到独立任务板（#379）时分支不再和主会话共板、接不了主会话板上的指派，同样按这条规则退回，只是原因不同。
+func returnBranchTasksWhyTx(tx *gorm.DB, parent, branch, by string, now time.Time, why string) ([]int, error) {
 	var items []model.WorkItem
-	if err := tx.Where("assignee_workflow_id = ? AND assigned_by_workflow_id = ? AND state IN ?",
-		branch, parent, []string{model.WorkStateTodo, model.WorkStateDoing}).Order("id ASC").Find(&items).Error; err != nil {
+	if err := tx.Where(returnableAssignWhere, branch, parent, returnableAssignStates).Order("id ASC").Find(&items).Error; err != nil {
 		return nil, err
 	}
 	if len(items) == 0 {
@@ -341,7 +355,7 @@ func returnBranchTasksTx(tx *gorm.DB, parent, branch, by string, now time.Time) 
 		}
 		u := &model.WorkItemUpdate{
 			WorkItemID: it.ID, ActorKind: kind, ActorWorkflowID: wfRef, CreatedAt: now,
-			Event: model.WorkEventUnassign, Text: "分支结束，任务退回主会话（原承接者 " + prev + "）",
+			Event: model.WorkEventUnassign, Text: why + "（原承接者 " + prev + "）",
 		}
 		if err := appendWorkUpdate(tx, u); err != nil {
 			return nil, err
@@ -829,14 +843,17 @@ type BranchFeedItem struct {
 	Actor      model.MsgActor `json:"actor"`
 	ActorTitle string         `json:"actor_title,omitempty"` // 发言者所在会话的标题
 	Text       string         `json:"text,omitempty"`
-	State      string         `json:"state,omitempty"`    // message：queued | delivered | acked | expired
-	Event      string         `json:"event,omitempty"`    // event：created | closed | ask_routed（请示先送主会话定夺）| escalated（请示转交 / 升级给用户）| main_answered（主会话代答）| params_changed（主会话改了分支的参数）| params_reverted（用户撤销了主会话的修改）
-	Branch     string         `json:"branch,omitempty"`   // 关联的分支工作流编号
-	By         string         `json:"by,omitempty"`       // event：谁做的（human / agent:<wf> / migrate）
-	Outgoing   bool           `json:"outgoing,omitempty"` // message：是本会话的智能体发出去的（收件人是 To）；否则是别人发给本会话的
-	To         string         `json:"to,omitempty"`       // message：收件人的工作流编号（只有 Outgoing 时有）
-	Ref        string         `json:"ref,omitempty"`      // event（ask_routed / escalated / main_answered）：请示编号 Q12
-	RefTitle   string         `json:"ref_title,omitempty"`
+	// Truncated / TextRunes 只在「瘦身」的消息流里出现（#365 S5，见 Slim）：这条消息的正文被截短了，TextRunes 是全文的字数；全文按编号取。
+	Truncated bool   `json:"truncated,omitempty"`
+	TextRunes int    `json:"text_runes,omitempty"`
+	State     string `json:"state,omitempty"`    // message：queued | delivered | acked | expired
+	Event     string `json:"event,omitempty"`    // event：created | closed | ask_routed（请示先送主会话定夺）| escalated（请示转交 / 升级给用户）| main_answered（主会话代答）| params_changed（主会话改了分支的参数）| params_reverted（用户撤销了主会话的修改）
+	Branch    string `json:"branch,omitempty"`   // 关联的分支工作流编号
+	By        string `json:"by,omitempty"`       // event：谁做的（human / agent:<wf> / migrate）
+	Outgoing  bool   `json:"outgoing,omitempty"` // message：是本会话的智能体发出去的（收件人是 To）；否则是别人发给本会话的
+	To        string `json:"to,omitempty"`       // message：收件人的工作流编号（只有 Outgoing 时有）
+	Ref       string `json:"ref,omitempty"`      // event（ask_routed / escalated / main_answered）：请示编号 Q12
+	RefTitle  string `json:"ref_title,omitempty"`
 	// event（params_changed / params_reverted）：ID 是参数事件的编号，Text 是一句人话摘要（不含常驻规则全文）。
 	Field      string `json:"field,omitempty"`      // 哪个参数：resident | phase | wake_resume | wake_new | title | async
 	Reverted   bool   `json:"reverted,omitempty"`   // params_changed：已被用户撤销
@@ -916,7 +933,7 @@ func (s *Store) BranchFeed(ctx context.Context, workflowID string, limit int) (*
 		Order("created_at DESC, id DESC").Limit(limit).Find(&rows).Error; err != nil {
 		return nil, err
 	}
-	fillInboxStates(rows)
+	s.fillInboxStates(rows)
 	for _, q := range rows {
 		actor, _ := model.ParseMsgActor(q.Actor)
 		title := titles[actor.Workflow]
@@ -949,7 +966,7 @@ func (s *Store) BranchFeed(ctx context.Context, workflowID string, limit int) (*
 		Order("created_at DESC, id DESC").Limit(limit).Find(&sent).Error; err != nil {
 		return nil, err
 	}
-	fillInboxStates(sent)
+	s.fillInboxStates(sent)
 	for _, q := range sent {
 		actor, _ := model.ParseMsgActor(q.Actor)
 		branch := wf // 分支 → 主会话：归属本分支
@@ -970,6 +987,56 @@ func (s *Store) BranchFeed(ctx context.Context, workflowID string, limit int) (*
 		feed.Items = feed.Items[len(feed.Items)-limit:]
 	}
 	return feed, nil
+}
+
+// BranchFeedTextSlimRunes 是「瘦身」分支消息流（GET …/branch-feed?slim=1）里一条消息正文保留的字数（#365 S5）。
+// 会话页每切到一个分支都要取一遍消息流（100 条，解压后约 200 KB，其中正文占 97%）；折叠着看，200 字足够认出这是句什么话，
+// 要看全文时再按编号取（BranchFeedMessage）。
+const BranchFeedTextSlimRunes = 200
+
+// Slim 把一条消息的正文截到 BranchFeedTextSlimRunes 个字（补「…」），置 Truncated 并记下全文字数 TextRunes。
+// 事件行的 Text 是一句话说明（转交原因、参数改动摘要），没超长的消息也一样，都不动；幂等（已截过的不再截，字数不会被冲掉）。
+func (it *BranchFeedItem) Slim() {
+	if it.Kind != "message" || it.Truncated {
+		return
+	}
+	total := utf8.RuneCountInString(it.Text)
+	if total <= BranchFeedTextSlimRunes {
+		return
+	}
+	it.Text = string([]rune(it.Text)[:BranchFeedTextSlimRunes]) + "…"
+	it.Truncated, it.TextRunes = true, total
+}
+
+// BranchFeedMessageView 是 GET /workflows/:id/branch-feed/messages/:mid 的内容：一条分支消息的全文。
+type BranchFeedMessageView struct {
+	ID   uint   `json:"id"`
+	Text string `json:"text"`
+}
+
+// BranchFeedMessage 取分支消息流里一条消息的全文（瘦身流里正文被截短时，展开才来取）。
+// 只认这个会话的消息流本来就会列出的行（与 BranchFeed 同一套条件）：收件方是本会话的分支消息，或本会话的智能体发出去的；
+// 撤销过的、路由给主会话的请示行不是「消息」，别的会话的消息更不行，一律按「不存在」处理，不泄露别处的内容。
+func (s *Store) BranchFeedMessage(ctx context.Context, workflowID string, id uint) (*BranchFeedMessageView, error) {
+	wf := strings.TrimSpace(workflowID)
+	if wf == "" || id == 0 {
+		return nil, NewNotFoundError("没有这条分支消息")
+	}
+	var q model.QueuedFeedback
+	err := s.db.WithContext(ctx).Model(&model.QueuedFeedback{}).Omit("images").
+		Where("id = ? AND kind = ? AND status <> 'revoked'"+notRoutedAskRow+" AND (workflow_id = ? OR actor IN ?)",
+			id, model.InboxKindBranch, wf, []string{
+				model.MsgActor{Kind: model.ActorKindMain, Workflow: wf}.String(),
+				model.MsgActor{Kind: model.ActorKindBranch, Workflow: wf}.String(),
+			}).
+		Take(&q).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, NewNotFoundError("没有这条分支消息")
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &BranchFeedMessageView{ID: q.ID, Text: q.ResponseText}, nil
 }
 
 // branchOfActor 给消息标出它属于哪个分支：发言者是分支 / 用户在分支里说的 → 那个分支；发言者是主会话 → 收件人自己（本会话就是分支）。

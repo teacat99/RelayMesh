@@ -28,6 +28,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/teacat99/RelayMesh/v2/internal/recordcrypt"
 	"github.com/teacat99/RelayMesh/v2/internal/termproto"
 )
 
@@ -101,6 +102,17 @@ type Meta struct {
 	InlineErr []byte `json:"inline_err,omitempty"`
 	PrevHead  []byte `json:"prev_head,omitempty"`
 	PrevTail  []byte `json:"prev_tail,omitempty"`
+
+	// Enc 是加密的敏感字段块（#329 第 2 期）：这次运行是加密写盘的，Cmd / Cwd / Inline* / Prev* 不再以明文落在 meta.json 里，
+	// 而是封成这一块（密钥头 | 密文体，内容见 termproto.RunSecrets）。非空同时意味着「这次运行的输出文件是加密的」。
+	// 主机解不开它，补报结束事件时原样带给 Hub（RunEnd.Sealed）。
+	Enc []byte `json:"enc,omitempty"`
+}
+
+// stripSecrets 去掉会泄露终端内容的明文字段（它们已被封进 Enc，或不该落盘）。
+func (m *Meta) stripSecrets() {
+	m.Cmd, m.Cwd = "", ""
+	m.InlineOut, m.InlineErr, m.PrevHead, m.PrevTail = nil, nil, nil, nil
 }
 
 func (m *Meta) stream(s byte) *StreamMeta {
@@ -123,6 +135,33 @@ type Store struct {
 	// acked 记着「Hub 已确认收到结束事件，但这个标记没能写进磁盘」的运行（磁盘写满时 MarkReported 会失败）：
 	// 本进程内不再补报它，空间紧张时也允许回收它。
 	acked map[string]struct{}
+	// enc 是服务端要求的加密接收方（#329 第 2 期）；encErr 非空表示要求加密但接收方不可用。
+	// 每次运行在 Begin 时取一份快照，之后不再变：开始时是明文的运行一直是明文，开始时加密的一直加密。
+	enc    *recordcrypt.Recipient
+	encErr string
+}
+
+// SetEnc 设置（nil 表示关闭）运行输出的加密接收方，只影响之后开始的运行。
+// encErr 非空表示服务端要求加密、但下发的公钥不可用：这时新运行绝不写明文，退到只在内存里保留。
+func (s *Store) SetEnc(r *recordcrypt.Recipient, encErr string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if r != nil {
+		cp := *r
+		r = &cp
+	}
+	s.enc, s.encErr = r, encErr
+}
+
+// encState 返回当前要求的加密接收方（副本）与「接收方不可用」的原因。
+func (s *Store) encState() (*recordcrypt.Recipient, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.enc == nil {
+		return nil, s.encErr
+	}
+	r := *s.enc
+	return &r, s.encErr
 }
 
 // maxMemDone 是内存里最多保留多少个已结束的「只在内存里」的运行。
@@ -173,12 +212,18 @@ func (s *Store) Begin(meta Meta) (*Writer, error) {
 	if s.memWriter(meta.ID) != nil {
 		return nil, ErrExists
 	}
-	w, err := s.begin(meta)
+	enc, encErr := s.encState()
+	if encErr != "" {
+		// 服务端要求加密，但接收方公钥不可用：不能退回明文落盘，命令照跑，输出只在内存里保留。
+		s.o.Logf("运行输出的加密接收方不可用（%s），这次运行（%s）只在内存里保留最近的输出", encErr, meta.ID[:8])
+		return s.beginMemory(meta), nil
+	}
+	w, err := s.begin(meta, enc)
 	if err == nil || errors.Is(err, ErrExists) {
 		return w, err
 	}
 	if s.reclaim() > 0 {
-		if w, err = s.begin(meta); err == nil || errors.Is(err, ErrExists) {
+		if w, err = s.begin(meta, enc); err == nil || errors.Is(err, ErrExists) {
 			return w, err
 		}
 	}
@@ -187,7 +232,7 @@ func (s *Store) Begin(meta Meta) (*Writer, error) {
 }
 
 // begin 是 Begin 在磁盘上的那一半：失败时不留半成品。
-func (s *Store) begin(meta Meta) (*Writer, error) {
+func (s *Store) begin(meta Meta, enc *recordcrypt.Recipient) (*Writer, error) {
 	dir := s.dir(meta.ID)
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		if errors.Is(err, os.ErrExist) {
@@ -199,11 +244,11 @@ func (s *Store) begin(meta Meta) (*Writer, error) {
 		_ = s.o.Harden(dir)
 	}
 	meta.State = StateRunning
-	if err := writeMeta(dir, &meta); err != nil {
+	if err := writeMeta(dir, &meta, enc); err != nil {
 		_ = os.RemoveAll(dir)
 		return nil, err
 	}
-	w := &Writer{s: s, dir: dir, meta: meta}
+	w := &Writer{s: s, dir: dir, meta: meta, enc: enc}
 	headCap, tailCap := termproto.RunPreviewHead, termproto.RunPreviewTail
 	if s.o.PreviewCap[0] > 0 {
 		headCap = s.o.PreviewCap[0]
@@ -214,7 +259,14 @@ func (s *Store) begin(meta Meta) (*Writer, error) {
 	w.prevCap = headCap
 	w.prevTail = newRing(tailCap)
 	for i, name := range [2]string{"stdout", "stderr"} {
-		f, err := os.OpenFile(filepath.Join(dir, name+".log"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		path := filepath.Join(dir, name+".log")
+		var f *os.File
+		var err error
+		if enc != nil {
+			f, w.st[i].hs, err = createSealedHead(path, *enc, meta.ID, streamBytes[i])
+		} else {
+			f, err = os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		}
 		if err != nil {
 			w.abort()
 			return nil, err
@@ -338,6 +390,9 @@ type Page struct {
 	Gap     bool   // 请求的起点被丢弃，已从下一段可用内容开始
 	EOF     bool   // 已读到末尾且运行已结束
 	Running bool
+	// Sealed 非空表示 Data 是加密的帧（落盘的输出在加密写盘时只能整帧原样交出，由 Hub 解开）；
+	// 此时 Off / Next 是整帧的边界，Off 可能比请求的偏移更靠前，两者之差是明文字节数。内存里的部分仍是明文页。
+	Sealed *SealedPage
 }
 
 // Read 从某一路输出的 off 起读取至多 max 字节。
@@ -366,7 +421,7 @@ func (s *Store) Read(id string, stream byte, off uint64, max int) (Page, error) 
 		return Page{}, err
 	}
 	sm := *meta.stream(stream)
-	src := &fileSource{dir: dir, name: streamFile(stream)}
+	src := &fileSource{dir: dir, name: streamFile(stream), sealed: meta.Enc != nil, head: sm.Head, tail: sm.Tail}
 	return readRegions(src, sm.Total, sm.Head, sm.Tail, off, max, meta.State == StateRunning)
 }
 
@@ -422,7 +477,7 @@ func (s *Store) MarkReported(id string) error {
 		return nil
 	}
 	m.Reported = true
-	if err := writeMeta(dir, &m); err != nil {
+	if err := writeMeta(dir, &m, nil); err != nil {
 		s.mu.Lock()
 		s.acked[id] = struct{}{}
 		s.mu.Unlock()
@@ -469,25 +524,23 @@ func (s *Store) RecoverOrphans(reason string) []Meta {
 		if err != nil || m.State != StateRunning {
 			continue
 		}
+		sealed := m.Enc != nil
 		for _, st := range []byte{termproto.StreamStdout, termproto.StreamStderr} {
 			sm := m.stream(st)
 			name := streamFile(st)
-			var head, tail int64
-			if fi, err := os.Stat(filepath.Join(dir, name+".log")); err == nil {
-				head = fi.Size()
-			}
-			if fi, err := os.Stat(filepath.Join(dir, name+".tail")); err == nil {
-				tail = fi.Size()
-			}
+			// 加密文件按帧折算明文字节数；开头文件末尾可能是写了一半的帧，不计入（见 sealedPlainSize）。
+			head := fileLogicalSize(filepath.Join(dir, name+".log"), sealed, true)
+			tail := fileLogicalSize(filepath.Join(dir, name+".tail"), sealed, false)
 			// 守护进程崩溃时尾部文件可能比实际产生的少；总量只能按已落盘的估计。
 			sm.Head, sm.Tail = head, tail
 			sm.Total = max(sm.Total, head+tail)
 		}
 		// 输出很小、完整落在开头文件里时，补上内联全文：补报的结束事件才能与正常结束时一样直接带回结果。
-		if m.Out.Total > 0 && m.Out.Total <= int64(termproto.RunInlineMax) && m.Out.Head >= m.Out.Total {
+		// 加密写盘的运行主机读不了自己的文件：不补内联，Hub 需要全文时再走 run_read。
+		if !sealed && m.Out.Total > 0 && m.Out.Total <= int64(termproto.RunInlineMax) && m.Out.Head >= m.Out.Total {
 			m.InlineOut, _ = readFileAt(filepath.Join(dir, streamFile(termproto.StreamStdout)+".log"), 0, int(m.Out.Total))
 		}
-		if m.Err.Total > 0 && m.Err.Total <= int64(termproto.RunInlineMax) && m.Err.Head >= m.Err.Total {
+		if !sealed && m.Err.Total > 0 && m.Err.Total <= int64(termproto.RunInlineMax) && m.Err.Head >= m.Err.Total {
 			m.InlineErr, _ = readFileAt(filepath.Join(dir, streamFile(termproto.StreamStderr)+".log"), 0, int(m.Err.Total))
 		}
 		m.State = termproto.RunLost
@@ -497,7 +550,7 @@ func (s *Store) RecoverOrphans(reason string) []Meta {
 			m.DurMS = m.Ended - m.Started
 		}
 		m.Reported = false
-		if err := writeMeta(dir, &m); err != nil {
+		if err := writeMeta(dir, &m, nil); err != nil {
 			s.o.Logf("标记遗留运行失败（%s）: %v", e[:8], err)
 			continue
 		}
@@ -607,8 +660,24 @@ func streamIdx(stream byte) int {
 	return 0
 }
 
-func writeMeta(dir string, m *Meta) error {
-	data, err := json.Marshal(m)
+// writeMeta 原子地写元信息。enc 非空表示这次运行加密写盘：敏感字段封进 Enc 块，明文字段不落盘。
+// enc 为空时若 m 已带着 Enc 块（遗留运行被标记 lost、Hub 确认补报……），原样保留那一块，同样绝不写明文。
+func writeMeta(dir string, m *Meta, enc *recordcrypt.Recipient) error {
+	cp := *m
+	switch {
+	case enc != nil:
+		blob, err := sealMeta(*enc, m.ID, termproto.RunSecrets{
+			Cmd: m.Cmd, Cwd: m.Cwd, InlineOut: m.InlineOut, InlineErr: m.InlineErr, PrevHead: m.PrevHead, PrevTail: m.PrevTail,
+		})
+		if err != nil {
+			return err
+		}
+		cp.stripSecrets()
+		cp.Enc = blob
+	case cp.Enc != nil:
+		cp.stripSecrets()
+	}
+	data, err := json.Marshal(&cp)
 	if err != nil {
 		return err
 	}
@@ -646,20 +715,24 @@ func atomicWrite(path string, data []byte) error {
 
 // regionSource 给出开头与结尾两个区域的读取方式。
 type regionSource interface {
-	readHead(off int64, n int) ([]byte, error)
-	readTail(off int64, n int) ([]byte, error) // off 相对结尾区域的起点
+	readHead(off int64, n int) (regionRead, error)
+	readTail(off int64, n int) (regionRead, error) // off 相对结尾区域的起点
 }
 
+// fileSource 读已结束运行的两个文件。sealed 表示文件是加密的（元信息里有 Enc 块）；
+// head / tail 是两个区域各自的明文字节数（元信息里的统计），加密读取要靠它们确定末尾短帧的长度。
 type fileSource struct {
-	dir, name string
+	dir, name  string
+	sealed     bool
+	head, tail int64
 }
 
-func (f *fileSource) readHead(off int64, n int) ([]byte, error) {
-	return readFileAt(filepath.Join(f.dir, f.name+".log"), off, n)
+func (f *fileSource) readHead(off int64, n int) (regionRead, error) {
+	return readRegionFile(filepath.Join(f.dir, f.name+".log"), termproto.RunKindHead, f.sealed, f.head, off, n)
 }
 
-func (f *fileSource) readTail(off int64, n int) ([]byte, error) {
-	return readFileAt(filepath.Join(f.dir, f.name+".tail"), off, n)
+func (f *fileSource) readTail(off int64, n int) (regionRead, error) {
+	return readRegionFile(filepath.Join(f.dir, f.name+".tail"), termproto.RunKindTail, f.sealed, f.tail, off, n)
 }
 
 func readFileAt(path string, off int64, n int) ([]byte, error) {
@@ -679,6 +752,19 @@ func readFileAt(path string, off int64, n int) ([]byte, error) {
 	return buf[:got], nil
 }
 
+// fillPage 把一次区域读取的结果放进页。base 是该区域在整路输出里的起点。
+// 加密的结果（整帧密文）Off 取帧的起点、Next 取最后一帧之后；明文结果 start 就是请求的偏移。
+func fillPage(pg *Page, base int64, rr regionRead) {
+	pg.Data = rr.data
+	pg.Off = uint64(base + rr.start)
+	plain := len(rr.data)
+	if rr.sealed != nil {
+		pg.Sealed = rr.sealed
+		plain = termproto.SealedRunPlainLen(rr.data)
+	}
+	pg.Next = pg.Off + uint64(plain)
+}
+
 // readRegions 在 [0,head) 开头区域、[total-tail,total) 结尾区域里定位并读取。
 func readRegions(src regionSource, total, head, tail int64, off uint64, max int, running bool) (Page, error) {
 	pg := Page{Total: uint64(total), Running: running, Off: off}
@@ -695,26 +781,27 @@ func readRegions(src regionSource, total, head, tail int64, off uint64, max int,
 		pg.Off, pg.Next = uint64(total), uint64(total)
 	case o < head:
 		n := int(min(int64(max), head-o))
-		data, err := src.readHead(o, n)
+		rr, err := src.readHead(o, n)
 		if err != nil {
 			return pg, err
 		}
-		pg.Off, pg.Data, pg.Next = uint64(o), data, uint64(o)+uint64(len(data))
+		fillPage(&pg, 0, rr)
 	case tail > 0 && o >= tailStart:
 		n := int(min(int64(max), total-o))
-		data, err := src.readTail(o-tailStart, n)
+		rr, err := src.readTail(o-tailStart, n)
 		if err != nil {
 			return pg, err
 		}
-		pg.Off, pg.Data, pg.Next = uint64(o), data, uint64(o)+uint64(len(data))
+		fillPage(&pg, tailStart, rr)
 	case tail > 0:
 		// 起点落在被丢弃的中间部分：跳到结尾区域的开头。
 		n := int(min(int64(max), tail))
-		data, err := src.readTail(0, n)
+		rr, err := src.readTail(0, n)
 		if err != nil {
 			return pg, err
 		}
-		pg.Off, pg.Data, pg.Next, pg.Gap = uint64(tailStart), data, uint64(tailStart)+uint64(len(data)), true
+		fillPage(&pg, tailStart, rr)
+		pg.Gap = true
 	default:
 		// 没有结尾区域（崩溃遗留）：只能报告已到末尾。
 		pg.Off, pg.Next, pg.Gap = uint64(total), uint64(total), true

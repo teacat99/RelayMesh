@@ -97,9 +97,10 @@ const filteredArchivedGroups = computed(() => {
     const title = (s.title || '').toLowerCase()
     const summary = (s.summary || '').toLowerCase()
     const wf = (s.workflow_id || '').toLowerCase()
+    const original = (s.original_workflow_id || '').toLowerCase()
     const dir = (s.project_directory || '').toLowerCase()
     const id = s.session_id.toLowerCase()
-    return title.includes(q) || summary.includes(q) || wf.includes(q) || dir.includes(q) || id.includes(q) || g.key.toLowerCase().includes(q)
+    return title.includes(q) || summary.includes(q) || wf.includes(q) || original.includes(q) || dir.includes(q) || id.includes(q) || g.key.toLowerCase().includes(q)
   })
 })
 
@@ -225,6 +226,7 @@ function onTrashed(entry: TrashItem) {
               variant="ghost"
               size="sm"
               class="h-6.5 px-2.5 text-xs font-mono rounded-xs text-muted-foreground hover:text-foreground hover:bg-muted cursor-pointer"
+              data-testid="archive-restore"
               @click="handleUnarchive(g)"
               title="将该 Workflow 恢复至主活动会话流"
             >
@@ -262,7 +264,8 @@ function onTrashed(entry: TrashItem) {
 
         <!-- Metadata Row -->
         <div class="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-border/40 text-[10px] text-muted-foreground font-mono">
-          <div class="flex items-center gap-3">
+          <!-- 手机上目录、编号、原编号（#322）放不下一行：允许换行，不横向溢出 -->
+          <div class="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
             <span v-if="g.latest.project_directory" class="flex items-center gap-1 truncate max-w-[240px]">
               <FolderGit2 class="w-3 h-3 text-muted-foreground" />
               {{ g.latest.project_directory }}
@@ -270,6 +273,15 @@ function onTrashed(entry: TrashItem) {
             <span v-if="g.latest.workflow_id" class="flex items-center gap-1 truncate max-w-[140px]">
               <Workflow class="w-3 h-3 text-muted-foreground" />
               {{ g.latest.workflow_id }}
+            </span>
+            <!-- 编号懒释放（#322）：这条会话的编号被新会话用掉时被改过名；原编号写在这里，取消归档时空闲就会改回去 -->
+            <span
+              v-if="g.latest.original_workflow_id && g.latest.original_workflow_id !== g.latest.workflow_id"
+              class="flex items-center gap-1 truncate max-w-[200px]"
+              data-testid="archive-original-id"
+              :title="`原编号 ${g.latest.original_workflow_id}：编号被新会话用掉时这条会话被改了名；取消归档时原编号空闲就会改回去`"
+            >
+              原编号 {{ g.latest.original_workflow_id }}
             </span>
             <span v-if="g.latest.no_feedback_checks" class="flex items-center gap-1">
               <RotateCcw class="w-3 h-3 text-muted-foreground" />

@@ -159,6 +159,7 @@ func TestInstallRejectsHighestOutsideWindows(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("在 Windows 上这是合法组合，并且会真实安装")
 	}
+	useReadOnlyRealSys(t)
 	code, env := runCLI(t, []string{"install", "--user", "--highest", "--server", "https://x.example.com", "--data-dir", t.TempDir()}, nil)
 	if code != 2 || !strings.Contains(errOut(env), "--highest") || !strings.Contains(errOut(env), "Windows") {
 		t.Fatalf("非 Windows 上应在任何副作用之前拒绝: code=%d err=%q", code, errOut(env))

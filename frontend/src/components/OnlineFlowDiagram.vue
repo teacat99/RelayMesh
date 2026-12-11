@@ -34,16 +34,16 @@ const totalHours = computed(() => {
       <component :is="isOpen ? ChevronDown : ChevronRight" class="w-3.5 h-3.5 text-muted-foreground shrink-0 transition-transform" />
       <CircleDot class="w-3.5 h-3.5 text-foreground shrink-0" />
       <div class="flex-1 min-w-0">
-        <span class="font-bold text-xs sm:text-sm text-foreground tracking-tight">状态流转与生命周期矩阵</span>
+        <span class="font-bold text-xs sm:text-sm text-foreground tracking-tight">同步 1:1 的状态流转与生命周期矩阵</span>
         <span class="text-[10px] text-muted-foreground font-normal ml-1.5">/ Lifecycle Matrix</span>
         <p class="text-[10px] text-muted-foreground font-sans mt-0.5">
-          SSE 实时事件 + MCP v1.0 · 在线值守的等待与超时流转
+          智能体阻塞等你回复时的等待与超时流转（SSE 实时事件 + MCP 长轮询）；异步对话默认不阻塞，不按这张图走
         </p>
       </div>
     </button>
 
     <div v-show="isOpen" class="space-y-4 px-4 pb-4 border-t border-border/70 pt-3">
-    <!-- ==================== 在线值守的等待与超时流转 纯线框矩阵 ==================== -->
+    <!-- ==================== 同步 1:1 的等待与超时流转 纯线框矩阵 ==================== -->
     <div class="space-y-3.5 pt-0.5">
       <!-- 极简四列参数指示微格 (去色纯正线框) -->
       <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] font-mono">

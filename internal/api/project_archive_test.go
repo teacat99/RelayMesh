@@ -327,6 +327,9 @@ func (b *blockAfterWriter) Write(p []byte) (int, error) {
 // 库只有一个连接：导出在把一块数据写给慢客户端的时候，绝不能占着这个连接，否则整个 Hub 的其它请求都会排在它后面
 // （一个收得慢的下载就能让全站卡住）。读库是按页读完即放、写出在两页之间进行，这条不变量靠这个测试守住。
 func TestProjectArchiveRoute_SlowClientDoesNotStarveOtherRequests(t *testing.T) {
+	if store.FileDBHarness {
+		t.Skip("rmfiledb 模式下纯读请求走只读连接组，不会再被占住的写连接挡住，这个对照实验的前提不成立；默认模式的运行覆盖它")
+	}
 	e := newArchiveEnv(t)
 	db := e.srv.store.DB()
 

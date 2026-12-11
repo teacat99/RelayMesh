@@ -86,9 +86,14 @@ describe('searchContextFromRoute / scopeParams / availableScopes', () => {
     assert.deepEqual(searchContextFromRoute({ params: { projectId: '3', workflowId: 'wf-c' } }), { projectId: 3, workflowId: 'wf-c' })
   })
 
-  test('会话页（首页）以侧栏选中的会话为准；地址里还带着 ?wf= 时以地址为准；别的页面不借用选中的会话', () => {
+  test('会话页（首页）以侧栏选中的会话为准；只有深链刚到、目标还没选中（pending）时以地址为准；什么都没选中才退回地址；别的页面不借用选中的会话', () => {
     assert.deepEqual(searchContextFromRoute({ name: 'home', params: {}, query: {} }, 'wf-sel'), { projectId: 0, workflowId: 'wf-sel' })
-    assert.deepEqual(searchContextFromRoute({ name: 'home', params: {}, query: { wf: 'wf-url' } }, 'wf-sel'), { projectId: 0, workflowId: 'wf-url' })
+    // 会话有了自己的地址（#353 C1）：刚点了另一张会话卡片、地址还没来得及改的那一瞬间，地址是旧的，选中的才是用户正在看的
+    assert.deepEqual(searchContextFromRoute({ name: 'home', params: {}, query: { wf: 'wf-url' } }, 'wf-sel'), { projectId: 0, workflowId: 'wf-sel' })
+    // 深链刚到（冷打开 /?wf=X）：选中的只是占位的默认会话，目标以地址为准
+    assert.deepEqual(searchContextFromRoute({ name: 'home', params: {}, query: { wf: 'wf-url' } }, 'wf-sel', 'wf-url'), { projectId: 0, workflowId: 'wf-url' })
+    // 还什么都没选中：退回地址里的 wf
+    assert.deepEqual(searchContextFromRoute({ name: 'home', params: {}, query: { wf: 'wf-url' } }, ''), { projectId: 0, workflowId: 'wf-url' })
     assert.deepEqual(searchContextFromRoute({ name: 'home' }, '  wf-sel  '), { projectId: 0, workflowId: 'wf-sel' })
     assert.deepEqual(searchContextFromRoute({ name: 'home' }), { projectId: 0, workflowId: '' })
     // 项目页、群聊页、任务清单页（没带会话）上，选中的会话与页面无关

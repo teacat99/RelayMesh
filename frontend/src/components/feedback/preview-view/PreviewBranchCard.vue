@@ -9,9 +9,11 @@
 // 分支的建立 / 结束、请示的流转、主会话改参数与你的撤销（#236 P3）是一行事件行（没有正文）。
 // 只有分支自己的页面才有这些卡（#285）：主会话页不再重复显示，页头芯片用「待答 N」提醒你有分支在等回答。
 // 全部文案由 lib/branch.ts 的 branchCardView / branchEventText / branchEventChip 给出（纯函数，有单测）。
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
+import { toast } from '@/components/ui/sonner'
 import type { TimelineEntry } from '../../../lib/timeline'
-import { branchCardView, branchEventChip, branchEventText } from '../../../lib/branch'
+import { branchCardView, branchEventChip, branchEventText, branchExpandLabel, branchFullKey, branchShownText, branchTextIsClipped } from '../../../lib/branch'
+import { useBranchStore } from '../../../stores/branches'
 import { memberAvatar, memberHue } from '../../../lib/groupCard'
 import { CARD_CHIP_CLASS, CARD_TONE_CLASS, cardTimeText, type CardMenuItem } from '../../../lib/messageCard'
 import { EVENT_BOX } from '../../../lib/eventRow'
@@ -37,9 +39,39 @@ const hue = computed(() => (view.value.speaker === 'human' ? null : memberHue(vi
 const eventText = computed(() => branchEventText(item.value, props.titles))
 const eventChip = computed(() => branchEventChip(item.value))
 
-const menuItems = computed<CardMenuItem[]>(() => [
-  { key: 'copy-body', label: '复制正文', onSelect: () => void copyWithToast(item.value.text || '', '正文') },
-])
+// 瘦身的消息流（#365 S5）：消息正文只带前 200 字（truncated），点「展开全文」才按编号取，取到的放 store.fullTexts（换会话时清空）。
+// 复制正文时若还没取到全文，先取全文再复制——不能把截短的内容当正文复制出去。
+const store = useBranchStore()
+const fullKey = computed(() => branchFullKey(props.workflowId, item.value.id))
+const full = computed(() => store.fullTexts[fullKey.value])
+const fullError = computed(() => store.fullTextErrors[fullKey.value] ?? '')
+const clipped = computed(() => branchTextIsClipped(item.value, full.value))
+const shownText = computed(() => branchShownText(item.value, full.value))
+const expanding = ref(false)
+
+async function expand(): Promise<string | null> {
+  expanding.value = true
+  try {
+    return await store.ensureFullText(props.workflowId, item.value.id)
+  } finally {
+    expanding.value = false
+  }
+}
+
+async function copyBody(): Promise<void> {
+  let text = shownText.value
+  if (clipped.value) {
+    const got = await expand()
+    if (got === null) {
+      toast.error('无法加载全文，没有复制')
+      return
+    }
+    text = got
+  }
+  await copyWithToast(text, '正文')
+}
+
+const menuItems = computed<CardMenuItem[]>(() => [{ key: 'copy-body', label: '复制正文', onSelect: () => void copyBody() }])
 </script>
 
 <template>
@@ -74,11 +106,23 @@ const menuItems = computed<CardMenuItem[]>(() => [
     :data-branch-outgoing="view.outgoing ? 'true' : 'false'"
     :data-branch-state="item.state || undefined"
     :data-branch-id="item.id"
+    :data-branch-clipped="clipped ? 'true' : undefined"
   >
     <template #menu>
       <PreviewCardMenu :items="menuItems" />
     </template>
-    <PreviewMarkdown :content="item.text || ''" :workflow-id="workflowId" />
+    <PreviewMarkdown :content="shownText" :workflow-id="workflowId" />
+    <!-- 瘦身的消息流里正文被截短了：展开才取全文（#365 S5）；取失败了留着按钮，点一下重试 -->
+    <div v-if="clipped" class="mt-1 flex flex-wrap items-center gap-x-2 text-[11px]" data-testid="branch-clipped">
+      <button
+        type="button"
+        class="cursor-pointer text-primary underline underline-offset-2 disabled:cursor-wait disabled:opacity-60"
+        :disabled="expanding"
+        data-testid="branch-expand"
+        @click="expand"
+      >{{ expanding ? '正在加载全文…' : branchExpandLabel(item) }}</button>
+      <span v-if="fullError && !expanding" class="text-destructive" data-testid="branch-expand-error">{{ fullError }}（点一下重试）</span>
+    </div>
     <template v-if="view.footnote" #footer>
       <span class="text-[10px] leading-4 text-muted-foreground" data-testid="branch-footnote">{{ view.footnote }}</span>
     </template>

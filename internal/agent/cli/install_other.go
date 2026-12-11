@@ -27,6 +27,6 @@ func statusWindows(_ context.Context, env Env) int {
 }
 
 // kickHolderTask 只有 Windows 需要（守护进程由计划任务拉起）；其他系统的服务管理器自己会立刻拉起它。
-func kickHolderTask(Env) (string, error) {
-	return "", errNoHolderTask
+func kickHolderTask(Env, bool) (holderKick, error) {
+	return holderKick{}, errNoHolderTask
 }

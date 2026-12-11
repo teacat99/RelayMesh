@@ -1,14 +1,15 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { toast } from 'vue-sonner'
-import { Pencil, Plus, ShieldCheck, Star, Trash2 } from 'lucide-vue-next'
+import { Pencil, Plus, RotateCcw, ShieldCheck, Star, Trash2 } from 'lucide-vue-next'
 import { asyncModeErrorMessage } from '@/api/asyncMode'
 import type { AuthProfile } from '@/api/types'
 import { levelLabel, validateProfileDraft } from '@/lib/asyncMode'
 import { useAsyncModeStore } from '@/stores/asyncMode'
 
-// 授权档位：异步对话模式下，智能体不必先问就能直接做什么。
-// 默认只有一档「标准授权」，其余由你自己加；每个工作流在工具栏的小标签里各自选档。
+// 授权档位：异步对话模式下，智能体不必先问就能直接做什么。设置 → 会话规范 的第一个页签（#422 改进：与会话提示词合并，原来单列的「授权档位」页）。
+// 默认只有一档「标准授权」，其余由你自己加；每个工作流在会话页「会话规范」弹窗的「授权」页签里选用哪一档作为它的默认版本，
+// 还可以在默认版本的文字上改成这个会话自己的自定义规则（#388 / #422）；这里的档位就是「默认版本」。异步气泡里不再有授权内容（用户 #21951）。
 // 不可逆操作（部署、推送远端、删数据、改凭据、不可逆迁移）在任何档位下都要你批准才会执行（智能体发 L2 确认卡，
 // 批准前不执行，也不会因此停下其他工作），所以这里没有「放飞」一档。
 
@@ -31,7 +32,16 @@ const editing = ref<Draft | null>(null)
 const formError = ref('')
 /** 点过一次「删除」、等待二次确认的档位。 */
 const confirmingDelete = ref(0)
+/** 点过一次「恢复出厂文案」、等待二次确认的档位（#388）：会覆盖你改过的规则与等级。 */
+const confirmingFactory = ref(0)
 let confirmTimer: ReturnType<typeof setTimeout> | null = null
+
+/** 服务端告诉了出厂文案、并且这一档与它不一样时，才有「恢复出厂文案」可点（老服务端没有这项，按钮就不出现）。 */
+function canRestoreFactory(p: AuthProfile): boolean {
+  const fr = store.limits.factory_rules
+  if (!fr) return false
+  return p.rules !== fr || p.level !== (store.limits.factory_level || 'L1')
+}
 
 const atLimit = computed(() => store.profiles.length >= store.limits.max)
 const nameLen = computed(() => [...(editing.value?.name ?? '')].length)
@@ -91,13 +101,33 @@ async function makeDefault(p: AuthProfile) {
   }
 }
 
+function armConfirm(kind: 'delete' | 'factory', id: number) {
+  confirmingDelete.value = kind === 'delete' ? id : 0
+  confirmingFactory.value = kind === 'factory' ? id : 0
+  if (confirmTimer) clearTimeout(confirmTimer)
+  confirmTimer = setTimeout(() => {
+    confirmingDelete.value = 0
+    confirmingFactory.value = 0
+  }, 4000)
+}
+
+async function restoreFactory(p: AuthProfile) {
+  if (confirmingFactory.value !== p.id) {
+    armConfirm('factory', p.id)
+    return
+  }
+  confirmingFactory.value = 0
+  try {
+    await store.resetProfileRules(p.id)
+    toast.success(`「${p.name}」已恢复出厂文案`, { description: '规则与等级回到出厂值（L1）；名称与是否默认没变。选用它的会话下一次回执就会带新的规则。', duration: 2600 })
+  } catch (err) {
+    toast.error(asyncModeErrorMessage(err, '恢复失败'))
+  }
+}
+
 async function remove(p: AuthProfile) {
   if (confirmingDelete.value !== p.id) {
-    confirmingDelete.value = p.id
-    if (confirmTimer) clearTimeout(confirmTimer)
-    confirmTimer = setTimeout(() => {
-      confirmingDelete.value = 0
-    }, 4000)
+    armConfirm('delete', p.id)
     return
   }
   confirmingDelete.value = 0
@@ -117,9 +147,9 @@ async function remove(p: AuthProfile) {
       <span>授权档位 · 异步对话时智能体不必先问就能做的事</span>
     </div>
     <p class="text-[10px] text-muted-foreground leading-relaxed">
-      在会话页工具栏的 hook 芯片里为某个工作流开启「异步对话」后，智能体发完进度就继续工作，不再停下来等你回复；
-      它能直接处理到哪一步，由这里的授权档位决定（取代原来的「讨论 / 方案 / 开发」阶段提示词）。
-      每个工作流在工具栏的授权小标签里各自选档，没选的跟随默认档位。
+      为某个工作流开启「异步对话」后，智能体发完进度就继续工作，不再停下来等你回复；
+      它能直接处理到哪一步，由授权规则决定（取代原来的「讨论 / 方案 / 开发」阶段提示词）。
+      这里管<b class="text-foreground">默认版本</b>：建几档、设哪一档为默认；每个会话在输入区「会话规范」弹窗的「授权」页签里，可以改选另一档作为它的默认版本，或在默认版本的文字上改成自己的自定义规则（没改就一直用默认版本）。
       <b class="text-foreground">不可逆操作（部署、推送远端、删数据、改凭据、不可逆迁移）在任何档位下都要你批准才会执行</b>：智能体会发一张 L2 确认卡，批准前不执行，也不会因此停下其他工作，所以没有「放飞」一档。
     </p>
 
@@ -150,6 +180,16 @@ async function remove(p: AuthProfile) {
               class="text-[11px] flex items-center gap-1 text-muted-foreground hover:text-foreground cursor-pointer disabled:opacity-50"
               @click="makeDefault(p)"
             ><Star class="w-3 h-3" />设为默认</button>
+            <button
+              v-if="canRestoreFactory(p)"
+              type="button"
+              :data-testid="`auth-profile-factory-${p.id}`"
+              :disabled="store.busy"
+              :title="'把规则与等级恢复成出厂文案（L1）；名称与是否默认不动'"
+              class="text-[11px] flex items-center gap-1 cursor-pointer disabled:opacity-50"
+              :class="confirmingFactory === p.id ? 'text-destructive font-semibold' : 'text-muted-foreground hover:text-foreground'"
+              @click="restoreFactory(p)"
+            ><RotateCcw class="w-3 h-3" />{{ confirmingFactory === p.id ? '确认恢复（覆盖现有规则）' : '恢复出厂文案' }}</button>
             <button
               type="button"
               :data-testid="`auth-profile-edit-${p.id}`"

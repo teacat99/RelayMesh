@@ -41,6 +41,9 @@ type chatArgs struct {
 	Targets          []string `json:"targets,omitempty"`
 	// ArtifactRef 是 send 时附带的文档 / Artifact（path 或 id）：消息里放一枚引用，聊天界面右侧可直接预览。
 	ArtifactRef string `json:"artifact_ref,omitempty"`
+	// Level 是 send 的强调级别（#369 / E1）：与 interactive_feedback 的 level 同一套解析与同一套限速 / 降级 / 网页确认语义，
+	// 因为 send 本来就走同一个 createNotice。原始 JSON 接收、宽松解析：写错了按普通处理并在回执里说明。
+	Level json.RawMessage `json:"level,omitempty"`
 }
 
 const chatReadDefault, chatReadMax = 30, 100
@@ -208,6 +211,8 @@ func (s *Server) chatRead(ctx context.Context, svc *chat.Service, a chatArgs) (a
 	if more {
 		out["note"] = "还有更多没读的消息，再调用一次 chat(action:\"read\") 继续。"
 	}
+	// 重点消息的确认回执（#377）：异步会话里用户确认过的重点消息，在这里与回执头 / 收件箱共用同一次认领，只出现一次。
+	s.addKeyAckFields(ctx, wf, now, out)
 	return out, nil
 }
 
@@ -249,19 +254,30 @@ func (s *Server) chatSend(ctx context.Context, svc *chat.Service, a chatArgs) (a
 	if text == "" {
 		return nil, store.NewInvalidInputError("text 必填：要发的消息内容")
 	}
+	// level（#369 / E1）：与 interactive_feedback(wait:false) 逐字一致——重点通知的限速、降级与网页确认语义都在 createNotice 里。
+	wantKey, levelUnknown := parseNoticeLevel(a.Level)
 	sess, err := s.createNotice(ctx, interactiveFeedbackArgs{
 		WorkflowID: a.WorkflowID, ProjectDirectory: a.ProjectDirectory, Title: a.Title, Summary: text, Phase: a.Phase,
+		keyLevel: wantKey,
 	}, "", "")
 	if err != nil {
 		return nil, err
 	}
 	s.notifyConversation(a.WorkflowID)
-	return map[string]any{
+	out := map[string]any{
 		"ok":              true,
 		"conversation_id": chat.DirectID(a.WorkflowID),
 		"message_id":      chat.PrefixReport + ":" + sess.ID,
-		"note":            "已发送（不阻塞）。用户的回复用 chat(action:\"read\") 取；需要用户拍板且不能继续时，改用 interactive_feedback。",
-	}, nil
+		"note":            "已发送（不阻塞）。用户的回复用 chat(action:\"read\") 取（已包含收件箱的内容）；需要用户拍板时发 async_ask 确认卡，确实要阻塞等回复才用 interactive_feedback 并显式写 wait:true。",
+	}
+	// 只在传了 level 时才多这一个字段：没传 level 的回执形状不变。文案与 interactive_feedback 回执头里的那一行同源。
+	switch {
+	case wantKey:
+		out["level_note"] = keyNoticeNote(sess)
+	case levelUnknown != "":
+		out["level_note"] = levelUnknownNote(levelUnknown)
+	}
+	return out, nil
 }
 
 func (s *Server) chatMembers(ctx context.Context, svc *chat.Service, a chatArgs) (any, error) {

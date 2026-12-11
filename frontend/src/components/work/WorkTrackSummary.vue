@@ -30,7 +30,7 @@ const stageTitle = computed(() => {
 })
 const stateTitle = computed(() => `状态分布：${stateSegs.value.map(s => `${WORK_STATE_META[s.state].label} ${s.count}`).join(' · ')}`)
 const overall = computed(() => `整体 ${sum.value.percent}% · 已完成 ${sum.value.done}/${sum.value.total}`)
-const overallTitle = computed(() => [props.scopeNote, '整体完成度 = 没有子任务的任务的平均进度（已搁置的不计入）'].filter(Boolean).join('。'))
+const overallTitle = computed(() => [props.scopeNote, '整体完成度 = 没有子任务的任务的平均进度（已搁置、已废弃的不计入）'].filter(Boolean).join('。'))
 
 const stateSegClass = (state: keyof typeof WORK_STATE_META) => [
   TONE_CLASSES[WORK_STATE_META[state].tone].dot,

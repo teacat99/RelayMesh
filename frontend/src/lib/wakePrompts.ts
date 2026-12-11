@@ -2,10 +2,10 @@
 //
 // Hub 给智能体发「唤醒词」有三个出口：续聊（非交互接着原对话）、新开对话（无人值守开新对话）、
 // 网页启动提示词（网页新建会话时给你转发的那段）。（原来的第四个出口「键入唤醒」随交互式预设下线，#245。）模板分层，谁在前谁生效：
-//   预设里自己写的正文 > 会话模板（会话页「常驻」弹窗的「唤醒词」页签）> 全局覆盖（设置 › 会话提示词）> 内置默认。
+//   预设里自己写的正文 > 会话模板（会话页「会话规范」弹窗的「唤醒词」页签）> 全局覆盖（设置 › 会话规范 › 唤醒词）> 内置默认。
 // 这里放：来源名称、变量清单的筛选、与服务端一致的校验与字数统计、在光标处插入变量的算法。
 
-import type { WakeKind, WakeVarInfo } from '../api/wakePrompts'
+import type { WakeKind, WakeSessionInfo, WakeVarInfo } from '../api/wakePrompts'
 
 /** 服务端取不到上限时的兜底（与 sessionprompt.TemplateMaxRunes 一致；正常以接口返回的 template_max 为准）。 */
 export const WAKE_TEMPLATE_MAX_DEFAULT = 1500
@@ -61,9 +61,9 @@ export function wakeLayerHint(layer: string): string {
     case 'preset':
       return '启动器预设里自己写了提示词：它优先于一切模板'
     case 'session':
-      return '这个会话自己写的模板（会话页「常驻」弹窗的「唤醒词」页签）'
+      return '这个会话自己写的模板（会话页「会话规范」弹窗的「唤醒词」页签）'
     case 'global':
-      return '设置 › 会话提示词 里写的全局模板，所有没有自己模板的会话都用它'
+      return '设置 › 会话规范 › 唤醒词 里写的全局模板，所有没有自己模板的会话都用它'
     case 'builtin':
       return 'Hub 自带的默认文字，你什么都没写时用它'
     case 'draft':
@@ -71,6 +71,51 @@ export function wakeLayerHint(layer: string): string {
     default:
       return ''
   }
+}
+
+/** 「跟随的是哪个会话」说明的三种情形：own = 会话写了这一格；none = 会话没写；unknown = Hub 里没有这个编号的会话。 */
+export type WakeSessionNoteState = 'own' | 'none' | 'unknown'
+
+export interface WakeSessionNote {
+  state: WakeSessionNoteState
+  text: string
+}
+
+/**
+ * 预设留空提示词时「跟随的是哪个会话」的一句说明（#410，Q360）。
+ *
+ * 预设是按它绑定的工作流编号找会话模板的；同一个目录常常有网页新建的、启用 Agent 建的、SDK 预设绑的好几个会话，
+ * 编号对应的会话和你在常驻页里写唤醒词的那个不是同一个时，界面上只看到「内置默认」，很难看出是绑到了另一个会话。
+ * 所以把「这个编号是哪个会话、它有没有写这一格、没写时往下用的是谁」说明白。
+ * 没带工作流编号、旧版 Hub 没给 session、不是续聊 / 新开对话时返回 null（不显示）。
+ * layer 是服务端算出的生效层（session / global / builtin）：会话没写这一格时，决定往下说的是「全局覆盖」还是「内置默认」。
+ */
+export function wakeSessionNote(kind: WakeKind, layer: string, s: WakeSessionInfo | null | undefined): WakeSessionNote | null {
+  if (!s || !s.workflow_id || (kind !== 'resume' && kind !== 'new')) return null
+  const label = wakeKindLabel(kind)
+  const id = s.workflow_id
+  const next = layer === 'global' ? '全局覆盖' : '内置默认'
+  if (!s.known) {
+    return {
+      state: 'unknown',
+      text: `Hub 里还没有编号为 ${id} 的会话（编号写错了？或者智能体还没用它报到过），所以留空时用的是${next}。`,
+    }
+  }
+  const who = s.title ? `「${s.title}」（${id}）` : id
+  const own = kind === 'new' ? s.own_new : s.own_resume
+  if (own) {
+    return { state: 'own', text: `这个预设绑定的会话是${who}：它的「唤醒词」页签里写了「${label}」这一格，留空时用的就是它。` }
+  }
+  const head = `这个预设绑定的会话是${who}：它的「唤醒词」页签里没有写「${label}」这一格，所以留空时用的是${next}。`
+  // 写在另一格里是最常见的错位：预设按「新会话 / 最近会话 / 指定会话」的对话来源决定看哪一格，会话的两格互不相通。
+  if (kind === 'new' ? s.own_resume : s.own_new) {
+    const other = wakeKindLabel(kind === 'new' ? 'resume' : 'new')
+    return {
+      state: 'none',
+      text: `${head}这个会话写的是「${other}」那一格，而这个预设按「${label}」这一格走（对话来源选「新会话」按「新开对话」，选「最近会话」「指定会话」按「续聊」），所以用不上它。`,
+    }
+  }
+  return { state: 'none', text: `${head}如果你是在别的会话里写的唤醒词，请核对上面的工作流编号是不是那个会话。` }
 }
 
 /** 渲染时「现状」类变量的说明徽标：发出那一刻由 Hub 现算。 */

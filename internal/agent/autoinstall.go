@@ -16,7 +16,8 @@ import (
 // 静默自动升级的「安装」一侧（方案见文档库 design/agent-auto-upgrade.md B 层）。
 //
 // 检查（autocheck.go）得出「Hub 上有比本机更新的版本」之后，本机选的是静默模式才会走到这里。一个周期里依次是：
-// 现读设置与可信公钥 → 这个版本是否已经试满 → 是否在允许的时间段 → 向 Hub 发请求 → 收到批准后复用 Web 一键升级的
+// 现读设置与可信公钥 → 这个版本是否已经试满 → 是否在允许的时间段 → 主机是否正在关机 / 重启 → 主机是否空闲（idle.go，
+// 默认开启，所有者可关）→ 向 Hub 发请求 → 收到批准后复用 Web 一键升级的
 // 下载、校验、交接链路（upgrader.runGuarded），区别是：先记一次尝试、下载后先验发布签名再运行新程序。
 //
 // 几条不变量：
@@ -28,7 +29,11 @@ import (
 // 静默升级记录（AutoCheckNote.Install）里的取值。
 const (
 	autoInstallWaitingWindow = "waiting_window" // 现在不在允许的时间段内，等它开始
+	autoInstallHostBusy      = "host_busy"      // 主机正在关机 / 重启、已排程关机就在眼前、或刚开机不久：顺延，不计入尝试次数
+	autoInstallWaitingIdle   = "waiting_idle"   // 主机现在不空闲（或还没连续空闲够久）：等它空闲再开始，不计入尝试次数
+	autoInstallIdleExpired   = "idle_expired"   // 为等空闲已经顺延满期限：对这个版本只提示，不再静默升级，也绝不强行
 	autoInstallPaused        = "paused"         // 这个版本已经试满次数，暂停
+	autoInstallBackoff       = "backoff"        // 这个版本上一次尝试没有成功：隔一段时间再试（只在配置了 AutoFailureBackoff 的平台），不占尝试次数
 	autoInstallNoKeys        = "no_keys"        // 没有可信的发布公钥
 	autoInstallBadSettings   = "bad_settings"   // 设置里有读不懂的内容
 	autoInstallDeferred      = "deferred"       // Hub 暂时不批准（忙、总闸关……）或没有回答，稍后再来
@@ -59,13 +64,24 @@ func (c *autoChecker) install(ctx context.Context, t autoCheckTiming, version st
 		c.concludeInstall(autoInstallFailed, "这个 Agent 无法记录升级尝试，静默升级不会进行")
 		return t.Every, false
 	}
-	if att := c.cfg.AutoAttempts(); att.Paused(version) {
+	att := c.cfg.AutoAttempts()
+	if att.Paused(version) {
 		detail := fmt.Sprintf("%s 已经尝试升级 %d 次都没有成功", version, att.Count)
 		if att.Unreadable {
 			detail = "升级尝试的记录读不清，为稳妥起见暂停"
 		}
 		c.concludeInstall(autoInstallPaused, detail+"，已暂停；出现更新的版本，或在本机重新执行 auto-upgrade enable，会再试")
 		return t.Every, false
+	}
+	// 失败退避（只在配置了 AutoFailureBackoff 的平台）：上一次尝试之后还没隔够，就顺延到隔够为止；放在时间段之前，
+	// 这样「同一个时间段里不连环重试」，下一次尝试落在隔够之后的第一个允许时间。顺延不是失败，不占尝试次数。
+	if d := c.failureBackoffLeft(att, version); d > 0 {
+		c.concludeInstall(autoInstallBackoff, fmt.Sprintf("%s 上一次升级尝试（%s）没有成功，为避免连环重试，要隔 %s 才再试，约 %s 后；不计入尝试次数",
+			version, time.Unix(att.At, 0).Format("2006-01-02 15:04:05"), roundWait(c.cfg.AutoFailureBackoff), roundWait(d)))
+		if d > t.Every {
+			return t.Every, false // 隔得太久：先回来刷新一次检查结果，再重新算
+		}
+		return d, true
 	}
 
 	if d := set.Window.UntilOpen(c.cfg.now()); d > 0 {
@@ -74,6 +90,23 @@ func (c *autoChecker) install(ctx context.Context, t autoCheckTiming, version st
 			return t.Every, false // 隔得太久：先回来刷新一次检查结果，再重新算
 		}
 		return d, true
+	}
+
+	// 主机正在关机 / 重启、已排程关机就在眼前、或刚开机不久：顺延。放在向 Hub 要批准之前（不白占一次批准），
+	// 也在记尝试之前（顺延不是失败，不占用「同一版本最多试两次」的预算）。
+	if c.cfg.HostBusy != nil {
+		if sig, busy := c.cfg.HostBusy(ctx); busy {
+			c.concludeInstall(autoInstallHostBusy, fmt.Sprintf("新版本 %s 暂缓升级：%s；等主机稳定后再试（不计入尝试次数）", version, sig.Detail))
+			return retryOr(t), false
+		}
+	}
+
+	// 空闲升级（#335）：时间段只回答「几点可以动」，这里再问「现在有没有人在用」。同样放在向 Hub 要批准之前、记尝试之前。
+	// 所有者用 --idle off 关掉它就回到只看时间段的旧行为。
+	if set.Idle {
+		if wait, ready := c.idleGate(ctx, t, set, version); !ready {
+			return wait, false
+		}
 	}
 
 	g, answered := c.requestGrant(ctx, t.Timeout, version, send)
@@ -99,6 +132,24 @@ func (c *autoChecker) install(ctx context.Context, t autoCheckTiming, version st
 		c.concludeInstall(autoInstallDeferred, describeGrantStatus(g.Status))
 		return retryOr(t), false
 	}
+}
+
+// failureBackoffLeft 返回「上一次尝试之后隔够 AutoFailureBackoff」还差多久；0 表示不必等（没有配置退避、记录不是这个版本的、
+// 或已经隔够了）。记录读不清的情形在调用之前已经按暂停处理，这里不会遇到。
+// 记录里的时间在未来（本机时钟被往回拨过）时最多按一个完整的退避算，免得一次时钟错乱把升级无限期推迟。
+func (c *autoChecker) failureBackoffLeft(att AutoAttempts, version string) time.Duration {
+	b := c.cfg.AutoFailureBackoff
+	if b <= 0 || att.Version != version || att.Count < 1 {
+		return 0
+	}
+	left := time.Unix(att.At, 0).Add(b).Sub(c.cfg.now())
+	switch {
+	case left <= 0:
+		return 0
+	case left > b:
+		return b
+	}
+	return left
 }
 
 func retryOr(t autoCheckTiming) time.Duration {
@@ -198,6 +249,7 @@ func (c *autoChecker) autoGuard(g termproto.AutoUpgradeGrant) upgradeGuard {
 		notAllowedMsg: "这台主机没有开启静默自动升级，或没有可信的发布公钥：请由主机所有者在本机执行 relaymesh-agent auto-upgrade status 查看",
 		revokedMsg:    "升级过程中，主机所有者关闭了静默自动升级，已放弃",
 		requireOlder:  true,
+		hostBusy:      c.cfg.HostBusy,
 		started:       func() error { return c.cfg.AutoAttempted(g.Version) },
 		authenticate: func(file string) error {
 			set, ok := c.cfg.autoSettings()
@@ -239,8 +291,8 @@ func (c *autoChecker) concludeInstall(install, detail string) {
 	note.At = c.cfg.now().Unix()
 	note.Install, note.Detail = install, detail
 	key := "install|" + install + "|" + detail
-	changed := key != c.lastLog
-	c.lastLog = key
+	changed := key != c.lastInstallLog
+	c.lastInstallLog = key
 	c.mu.Unlock()
 	if c.cfg.AutoChecked != nil {
 		c.cfg.AutoChecked(note)

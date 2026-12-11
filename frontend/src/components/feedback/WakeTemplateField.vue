@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // 一类唤醒词模板的编辑器（#232 D3，D-376）：文本框 + 变量按钮 + 「以内置默认为底稿」 + 实时预览最终文字。
-// 会话页「常驻」弹窗的「唤醒词」页签（续聊 / 新开对话）与设置页（三类全局覆盖）共用。
+// 会话页「会话规范」弹窗的「唤醒词」页签（续聊 / 新开对话）与设置 › 会话规范 › 唤醒词（三类全局覆盖）共用。
 // 预览由服务端渲染（与真正发出去的是同一套渲染器，见 WakePreview）：带 workflowId 时用这个会话此刻的真实现状，不带用示例值。
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { wakePromptsApi, type WakeKind } from '@/api/wakePrompts'

@@ -976,7 +976,7 @@ func (s *Store) GroupMentionStates(ctx context.Context, groupID string, messageI
 	if err != nil {
 		return nil, err
 	}
-	fillInboxStates(rows)
+	s.fillInboxStates(rows)
 	for _, q := range rows {
 		if out[q.MessageID] == nil {
 			out[q.MessageID] = map[string]string{}

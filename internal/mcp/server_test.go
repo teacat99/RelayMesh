@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/teacat99/RelayMesh/v2/internal/config"
 	"github.com/teacat99/RelayMesh/v2/internal/model"
@@ -31,7 +32,25 @@ func setupTestMCPServer(t *testing.T) *Server {
 	_ = st.SaveSettings(context.Background(), map[string]any{
 		"defaultWaitCountdownMinutes": 0,
 	})
-	return NewServer(cfg, st, nil)
+	srv := NewServer(cfg, st, nil)
+	srv.waitUnit = testWaitUnit
+	return srv
+}
+
+// testWaitUnit 是测试里「一秒等待」的真实时长（生产恒为 1 秒，见 Server.waitUnit）：把大量「阻塞到超时再看回执」的用例
+// 从真睡 1～2 秒压到几十毫秒，断言一条不改。靠真实时间交错的用例（用户在场计时、保活、排空等并发场景）用 realWaits 钉回真实的 1 秒。
+const testWaitUnit = 20 * time.Millisecond
+
+// realWaits 把 srv 的等待单位钉回真实的 1 秒（生产行为），返回 srv 方便链式使用。
+func realWaits(srv *Server) *Server {
+	srv.waitUnit = 0
+	return srv
+}
+
+// setupRealTimeMCPServer 是等待单位为真实 1 秒的测试服务：断言里量了「耗时」（阻塞 / 不阻塞按 900 ms 划线）、
+// 或者靠真实时间交错（用户在场计时、保活、排空）的用例必须用它，否则把等待压到几十毫秒后，「不该阻塞」之类的断言就失去检出力。
+func setupRealTimeMCPServer(t *testing.T) *Server {
+	return realWaits(setupTestMCPServer(t))
 }
 
 func TestMCPServer_InitializeAndToolsList(t *testing.T) {

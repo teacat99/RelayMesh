@@ -215,19 +215,19 @@ func (l *ctrl) handleText(data []byte) {
 		l.endAllChannels()
 	case TIPCShutdown:
 		var m IPCShutdown
-		if json.Unmarshal(data, &m) == nil {
+		// 条件式排空与撤销排空只属于管理端（要把结果回给对方）：控制端连接上带 IfIdle 或撤销模式的请求一律忽略，
+		// 否则 IfIdle 会被当成普通的无条件排空。
+		if json.Unmarshal(data, &m) == nil && !m.IfIdle && m.Mode != ShutdownCancelDrain {
 			l.host.RequestShutdown(m.Mode)
 		}
 	}
 }
 
 func (l *ctrl) onOpen(m termproto.Open) {
-	if m.SSH != nil {
-		// 建连要经过网络（最长十几秒），不能占着控制连接的读循环：输入、确认与其他会话的帧都要继续流动。
-		go l.openSession(m)
-		return
-	}
-	l.openSession(m)
+	// 一律放到单独的 goroutine：读循环必须始终在读，输入、确认与其他会话的帧都要继续流动。
+	// SSH 建连要经过网络（最长十几秒）；本机 shell 平时只要几毫秒，但在慢设备上（手机的存储与进程创建，#426 里
+	// 一次新建会话被拖了约 29 秒）同样可能卡住好一阵——不能让一次慢的新建把整条控制连接上的其他会话一并拖住。
+	go l.openSession(m)
 }
 
 func (l *ctrl) openSession(m termproto.Open) {
@@ -245,7 +245,12 @@ func (l *ctrl) openSession(m termproto.Open) {
 		_ = l.sendJSON(fail)
 		return
 	}
+	began := time.Now()
 	_ = l.sendJSON(termproto.Opened{T: termproto.TOpened, Req: m.Req, Session: info})
+	// 会话已经建好，应答却写不出去（对端没有及时读走）：新建会话「很慢」的另一种成因，单独留一行日志。
+	if d := time.Since(began); d >= slowOpenLogAfter {
+		l.logf("会话已建好，但应答写了 %s（对端没有及时读走）", roundMs(d))
+	}
 }
 
 // onSSHOp 执行 Hub 发来的一次性 SSH 操作（登记 / 测试 / 重新确认指纹 / 凭据同步 / exec 代理），结果总会以 ssh_result 应答。

@@ -313,7 +313,7 @@ func TestWorkItemShelvedClosesAndReopens(t *testing.T) {
 	st := setupTestStore(t)
 	ctx := context.Background()
 	it := mustCreateWork(t, st, "w", "先放放", nil)
-	r, err := st.UpdateWorkItem(ctx, it.ID, WorkItemPatch{State: ptr("搁置")}, agent)
+	r, err := st.UpdateWorkItem(ctx, it.ID, WorkItemPatch{State: ptr("搁置"), ResumeWhen: ptr("等条件")}, agent)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -331,7 +331,7 @@ func TestWorkItemShelvedClosesAndReopens(t *testing.T) {
 	}
 	// 智能体可以把搁置的任务拉回主线
 	it2 := mustCreateWork(t, st, "w", "另一件", nil)
-	if _, err := st.UpdateWorkItem(ctx, it2.ID, WorkItemPatch{State: ptr("shelved")}, human); err != nil {
+	if _, err := st.UpdateWorkItem(ctx, it2.ID, WorkItemPatch{State: ptr("shelved"), ResumeWhen: ptr("等条件")}, human); err != nil {
 		t.Fatal(err)
 	}
 	r, err = st.UpdateWorkItem(ctx, it2.ID, WorkItemPatch{State: ptr("doing")}, agent)
@@ -689,7 +689,7 @@ func TestWorkItemCompactionKeepsWhatLocatesATask(t *testing.T) {
 			t.Fatal(err)
 		}
 		if state != "" {
-			if _, err := st.UpdateWorkItem(ctx, res.Item.ID, WorkItemPatch{State: ptr(state)}, human); err != nil {
+			if _, err := st.UpdateWorkItem(ctx, res.Item.ID, WorkItemPatch{State: ptr(state), ResumeWhen: ptr("等条件")}, human); err != nil {
 				t.Fatal(err)
 			}
 			closed := now.AddDate(0, 0, -closedDaysAgo)
@@ -701,6 +701,7 @@ func TestWorkItemCompactionKeepsWhatLocatesATask(t *testing.T) {
 	}
 	oldNoConclusion := mk("旧-无结论", "done", 120, "")
 	oldWithConclusion := mk("旧-有结论", "shelved", 100, "结论：不做了，原因是 X")
+	oldAbandoned := mk("旧-已废弃", "abandoned", 100, "被 #9 取代") // 废弃（#424）也是关闭态，同样被压缩
 	recent := mk("近期关闭", "done", 30, "")
 	open := mk("进行中", "", 0, "")
 
@@ -712,8 +713,8 @@ func TestWorkItemCompactionKeepsWhatLocatesATask(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n != 2 {
-		t.Fatalf("应压缩 2 个任务，得到 %d", n)
+	if n != 3 {
+		t.Fatalf("应压缩 3 个任务（完成、搁置、废弃各一个），得到 %d", n)
 	}
 
 	a, _ := st.GetWorkItem(ctx, oldNoConclusion.ID)
@@ -733,6 +734,12 @@ func TestWorkItemCompactionKeepsWhatLocatesATask(t *testing.T) {
 	b, _ := st.GetWorkItem(ctx, oldWithConclusion.ID)
 	if b.Conclusion != "结论：不做了，原因是 X" || b.Progress != "" || len(b.Updates) != 0 {
 		t.Fatalf("已有结论必须原样保留: %+v", b)
+	}
+	if b.ResumeWhen != "等条件" {
+		t.Fatalf("恢复条件是独立的一列，压缩进度与时间线时必须保留: %q", b.ResumeWhen)
+	}
+	if e, _ := st.GetWorkItem(ctx, oldAbandoned.ID); e.State != model.WorkStateAbandoned || e.Progress != "" || len(e.Updates) != 0 || e.Conclusion != "被 #9 取代" {
+		t.Fatalf("已废弃的任务同样压缩时间线并保留结论: %+v", e)
 	}
 	c, _ := st.GetWorkItem(ctx, recent.ID)
 	if c.Progress == "" || len(c.Updates) == 0 {

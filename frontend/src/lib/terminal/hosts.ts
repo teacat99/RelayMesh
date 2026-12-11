@@ -10,6 +10,7 @@
 // 凭据永远不会从服务端回显：界面上只能看到「凭据在哪里、是否还在」。
 
 import type { HostView, SshAuthType } from '../../api/terminal'
+import { androidOfflineHint, androidProvider, isAndroidHost } from './android'
 import { privilegeLabel, relativeTime, shortCode } from './format'
 import { idleSummary } from './lifecycle'
 
@@ -219,7 +220,7 @@ export interface SummaryPart {
 type SummarySource = Partial<
   Pick<
     HostView,
-    | 'machine_code' | 'kind' | 'online' | 'temporary' | 'os' | 'arch' | 'privilege' | 'last_seen_at'
+    | 'machine_code' | 'kind' | 'online' | 'temporary' | 'os' | 'arch' | 'env' | 'prov' | 'privilege' | 'last_seen_at'
     | 'rec_off' | 'rec_server_off' | 'idle_sec' | 'allow_model' | 'exec_mode' | 'model_paused'
     | 'model_running' | 'sessions' | 'holder' | 'ssh' | 'duplicate_name'
   >
@@ -237,8 +238,7 @@ export interface HostSummaryOptions {
 const EXEC_MODE_LABEL: Record<string, string> = { '': '自动', auto: '自动', approve: '需批准', readonly: '只读' }
 
 function modelParts(h: SummarySource): SummaryPart[] {
-  // 临时启用的主机重启即消失，不支持模型访问（展开后有同样的说明）。
-  if (h.temporary) return []
+  // 临时启用的主机（#352）也能给模型用：设置与令牌授权只放 Hub 内存、随主机消失，默认不允许——摘要与持久主机同一套说法。
   // 经网关接入、登记时探测不出 POSIX 环境的主机：模型用不了，直接说明，不展示任何模型开关的状态。
   if (!supportsModel(h)) {
     return [{ text: '仅人工终端', tone: 'muted', title: '登记时探测不出 POSIX 环境（需要 sh 与 base64），只能当人工终端用，不支持模型执行。' }]
@@ -262,7 +262,14 @@ function modelParts(h: SummarySource): SummaryPart[] {
   if (running > 0) out.push({ text: `${running} 条模型命令进行中`, tone: 'ok' })
   // 只有装了 Agent 的主机才有「Agent 版本不支持模型执行」这回事。
   if (!isSshHost(h) && h.online && h.holder && !h.holder.exec) {
-    out.push({ text: 'Agent 不支持模型执行', tone: 'warn', title: '这台主机的 Agent 版本不支持模型执行，请升级。' })
+    out.push({
+      text: 'Agent 不支持模型执行',
+      tone: 'warn',
+      // 临时身份不能原地升级（退出后主机就消失了）：旧版本的临时 Agent 没有保存运行输出的位置，要用新版程序重新运行。
+      title: h.temporary
+        ? '这台临时主机的 Agent 版本太旧、没有保存运行输出的位置，不支持模型执行：请用新版程序重新运行（临时身份不能原地升级）。'
+        : '这台主机的 Agent 版本不支持模型执行，请升级。',
+    })
   }
   return out
 }
@@ -309,11 +316,21 @@ function agentParts(h: SummarySource, opts: HostSummaryOptions): SummaryPart[] {
     const running = (h.sessions ?? []).filter(s => s.state === 'running').length
     if (running > 0) out.push({ text: `${running} 个会话运行中`, tone: 'ok' })
   } else {
-    out.push({ text: h.last_seen_at ? `离线，最后在线 ${relativeTime(h.last_seen_at, opts.nowMs)}` : '离线', tone: 'muted' })
+    // 手机上的 Agent 掉线多半是系统省电策略而不是 Hub 的问题：悬停说明常见原因与做法（#355）。
+    const hint = androidOfflineHint(h)
+    out.push({
+      text: h.last_seen_at ? `离线，最后在线 ${relativeTime(h.last_seen_at, opts.nowMs)}` : '离线',
+      tone: 'muted',
+      ...(hint ? { title: hint } : {}),
+    })
   }
   const platform = [h.os, h.arch].filter(Boolean).join(' · ')
   if (platform) out.push({ text: platform, tone: 'muted' })
   if (h.privilege) out.push({ text: privilegeLabel(h.privilege).text, tone: 'muted' })
+  if (isAndroidHost(h)) {
+    const p = androidProvider(h.prov)
+    out.push({ text: p.label, tone: 'muted', title: p.title })
+  }
   out.push({ text: idleSummary(h.idle_sec ?? 0), tone: 'muted', title: '没有单独设置的会话，没人使用时怎么处理（默认生命周期）' })
   out.push({
     text: h.rec_server_off ? '终端记录被服务端关闭' : h.rec_off ? '终端记录已关闭' : '终端记录开启',

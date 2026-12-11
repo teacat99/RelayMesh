@@ -22,9 +22,14 @@ type DecisionCard struct {
 	Options []DecisionOption `json:"options"`
 	Default string           `json:"default"`
 	Multi   bool             `json:"multi,omitempty"`
-	Note    bool             `json:"note,omitempty"`
-	Risk    string           `json:"risk,omitempty"`
+	// Note 是否允许用户附备注：不写 = 允许（#342，用户 Q251 选 b：默认允许），只有显式写 false 才关。
+	// 用指针是为了分得清「没写」与「写了 false」；序列化时 nil 省略，写了 false 原样带出。
+	Note *bool  `json:"note,omitempty"`
+	Risk string `json:"risk,omitempty"`
 }
+
+// AllowsNote 报告这张决策卡是否允许备注（不写 note 就是允许）。
+func (c DecisionCard) AllowsNote() bool { return c.Note == nil || *c.Note }
 
 // ParsedDecision 带围栏位置与校验结果。
 type ParsedDecision struct {

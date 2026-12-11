@@ -39,6 +39,7 @@ type handoffCall struct {
 	version string
 	data    []byte      // 交接那一刻暂存文件的内容
 	mode    os.FileMode // 以及它的权限
+	job     []byte      // 以及升级作业单（job.json）的内容：升级进程靠它向 Hub 汇报，必须在交接之前就已写好
 }
 
 // upgradeHarness 是一台假的服务端（同时提供升级文件下载与 Agent 的 WebSocket 入口）加一个配好的 upgrader。
@@ -110,6 +111,7 @@ func newUpgradeHarness(t *testing.T, payload []byte, tweak func(*SelfUpgrade)) *
 				call.mode = st.Mode()
 			}
 			call.data, _ = os.ReadFile(bin)
+			call.job, _ = os.ReadFile(UpgradeJobPath(filepath.Dir(bin)))
 			h.mu.Lock()
 			defer h.mu.Unlock()
 			h.handoffs = append(h.handoffs, call)
@@ -242,8 +244,9 @@ func TestUpgradeHappyPathHandsOffTheVerifiedBinary(t *testing.T) {
 	if runtime.GOOS != "windows" && c.mode.Perm() != 0o700 {
 		t.Fatalf("暂存的新程序应只有所有者可执行，实际 %v", c.mode.Perm())
 	}
-	if names := h.stageFiles(); len(names) != 1 || names[0] != stagedBinaryName {
-		t.Fatalf("暂存目录里只应留下新程序本身，不应有下载临时文件: %v", names)
+	// 暂存目录里只应有新程序本身和给升级进程的作业单，不应有下载临时文件。
+	if names := h.stageFiles(); strings.Join(names, " ") != upgradeJobFile+" "+stagedBinaryName {
+		t.Fatalf("暂存目录里应只有作业单与新程序: %v", names)
 	}
 	if h.hits.Load() != 1 {
 		t.Fatalf("只应下载一次: %d", h.hits.Load())
@@ -253,6 +256,94 @@ func TestUpgradeHappyPathHandsOffTheVerifiedBinary(t *testing.T) {
 	wantStages(t, h.run(h.frame()), "refused/busy")
 	if len(h.calls()) != 1 {
 		t.Fatal("被挡掉的请求不应再交接")
+	}
+}
+
+// 下载完成、校验通过之后把暂存文件改名放到位：Windows 上杀毒软件恰好在扫描刚写完的新程序时，这一步改名会偶发被占用（#343 F2）。
+// 偶发被占用之后照常完成并交接；一直被占用就按下载失败收场，不留临时文件。
+func TestUpgradeStagingRenameSurvivesTransientBlocking(t *testing.T) {
+	payload := []byte("#!/bin/sh\necho pretend this is the new agent\n")
+
+	var calls int
+	setRename(t, NewRenameReplace(flakyTo(stagedBinaryName, 2, errBusy, &calls), func(error) bool { return true }, func(time.Duration) {}))
+	h := newUpgradeHarness(t, payload, nil)
+	wantStages(t, h.run(h.frame()), "downloading/", "handoff/")
+	if calls != 3 {
+		t.Fatalf("暂存改名应尝试 3 次（2 次暂时占用 + 1 次成功）: %d", calls)
+	}
+	if c := h.calls(); len(c) != 1 || string(c[0].data) != string(payload) {
+		t.Fatalf("应照常交接，内容与下载的一致: %+v", c)
+	}
+
+	calls = 0
+	setRename(t, NewRenameReplace(flakyTo(stagedBinaryName, 1000, errBusy, &calls), func(error) bool { return true }, func(time.Duration) {}))
+	h2 := newUpgradeHarness(t, payload, nil)
+	wantStages(t, h2.run(h2.frame()), "downloading/", "failed/download")
+	if len(h2.calls()) != 0 {
+		t.Fatal("暂存失败不该交接")
+	}
+	if names := h2.stageFiles(); len(names) != 0 {
+		t.Fatalf("失败后暂存目录里不应留下任何文件: %v", names)
+	}
+}
+
+// 作业单是升级进程（Agent 进程树之外）向 Hub 汇报进度的凭据来源：交接之前就要写好，内容只来自 Agent 自己知道的东西。
+func TestUpgradeWritesTheJobForTheUpgradeProcessBeforeHandoff(t *testing.T) {
+	h := newUpgradeHarness(t, []byte("payload"), nil)
+	h.clock.Store(time.Unix(1_800_000_000, 0).UnixNano())
+	wantStages(t, h.run(h.frame()), "downloading/", "handoff/")
+
+	calls := h.calls()
+	if len(calls) != 1 || len(calls[0].job) == 0 {
+		t.Fatalf("交接那一刻作业单就应已写好: %+v", calls)
+	}
+	var job UpgradeJob
+	if err := json.Unmarshal(calls[0].job, &job); err != nil {
+		t.Fatal(err)
+	}
+	if job.V != 1 || job.ID != upgradeTestID || job.Ticket != upgradeTestTicket || job.ToVersion != upgradeTestVersion || job.FromVersion != "1.0.0" {
+		t.Fatalf("作业单内容不对: %+v", job)
+	}
+	if job.Server != h.srv.URL || !job.Insecure {
+		t.Fatalf("Hub 地址与信任方式应取自 Agent 自己的配置: %+v", job)
+	}
+	if job.StartedAt != 1_800_000_000 || job.Deadline != 1_800_000_000+int64(UpgradeJobTTL/time.Second) {
+		t.Fatalf("起止时间不对: %+v", job)
+	}
+	if runtime.GOOS != "windows" {
+		if st, err := os.Stat(UpgradeJobPath(h.stage)); err != nil || st.Mode().Perm() != 0o600 {
+			t.Fatalf("作业单里有票据，只应有所有者可读写: %v %v", st, err)
+		}
+	}
+	// 票据不能出现在日志里（上面的 run 用 t.Logf 作日志）。这里再确认它没有被写进暂存目录里除作业单以外的任何文件。
+	if data, err := os.ReadFile(filepath.Join(h.stage, stagedBinaryName)); err != nil || strings.Contains(string(data), upgradeTestTicket) {
+		t.Fatalf("票据只应在作业单里: %v", err)
+	}
+}
+
+// 交接没成功（升级进程没起来）就不该留下作业单：它含有票据，而且没有任何进程会来用它、清它。
+func TestUpgradeHandoffFailureRemovesTheJob(t *testing.T) {
+	h := newUpgradeHarness(t, []byte("payload"), nil)
+	h.setHandoffErr(errors.New("systemd-run: command not found"))
+	wantStages(t, h.run(h.frame()), "downloading/", "handoff/", "failed/handoff")
+	if len(h.calls()) != 1 || len(h.calls()[0].job) == 0 {
+		t.Fatal("前提：交接时作业单是写好的")
+	}
+	if fileExists(UpgradeJobPath(h.stage)) {
+		t.Fatal("交接失败后作业单（含票据）应删掉")
+	}
+}
+
+// 作业单写不下（例如磁盘满）只影响汇报，不影响升级本身：Hub 仍以新版本的握手为准。
+func TestUpgradeProceedsWhenTheJobCannotBeWritten(t *testing.T) {
+	h := newUpgradeHarness(t, []byte("payload"), nil)
+	// 作业单的位置被一个目录占着：写不下。
+	if err := os.MkdirAll(filepath.Join(UpgradeJobPath(h.stage), "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	wantStages(t, h.run(h.frame()), "downloading/", "handoff/")
+	if len(h.calls()) != 1 {
+		t.Fatalf("写不下作业单也应照常交接: %+v", h.calls())
 	}
 }
 
@@ -947,6 +1038,77 @@ func TestAgentRunsAnUpgradeRequestedByTheHub(t *testing.T) {
 	}
 	if connected.Load() != 1 {
 		t.Fatalf("应只在握手成功时通知一次上线: %d", connected.Load())
+	}
+}
+
+// 升级进程没能把最后几步送出去（Hub 短暂不可达）时，Agent 下次连上 Hub 就补报：只读 + 只发，终态送达后清掉作业单。
+func TestAgentFlushesPendingUpgradeReportsAfterConnecting(t *testing.T) {
+	hubRep := newHubReports(t)
+	var connected atomic.Int32
+	h := newUpgradeHarness(t, []byte("payload"), func(c *SelfUpgrade) {
+		c.Connected = func(string) { connected.Add(1) }
+	})
+	// 升级进程（另一个进程）留下的作业单与队列：它汇报时 Hub 不可用，两步都没送达。
+	job := NewUpgradeJob(upgradeTestID, upgradeTestTicket, hubRep.srv.URL, TrustOptions{Insecure: true}, "1.0.0", upgradeTestVersion, time.Now())
+	if err := WriteUpgradeJob(h.stage, job); err != nil {
+		t.Fatal(err)
+	}
+	hubRep.status.Store(http.StatusServiceUnavailable)
+	owner := NewUpgradeReporter(h.stage, ReporterOptions{})
+	owner.Report(termproto.UpgradeStepRollingBack, "新版本没有连上")
+	owner.Report(termproto.UpgradeStepRolledBack, "已还原为旧版本")
+	owner.Close(3 * time.Second)
+	if got := hubRep.steps(); len(got) != 0 {
+		t.Fatalf("前提：Hub 不可用时不该有送达: %v", got)
+	}
+	hubRep.status.Store(0) // Hub 恢复
+
+	h.helloCapturingHub(t, func(termproto.Hello) {}, func(ctx context.Context, ws *websocket.Conn) {
+		// 握手完成后等补报到达，再断开连接。
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) && len(hubRep.steps()) < 2 {
+			time.Sleep(10 * time.Millisecond)
+		}
+		_ = ws.Close(websocket.StatusNormalClosure, "done")
+	})
+	a := newAgentFor(t, h.target, func(o *Options) {
+		o.Identity = persistentIdentity(t)
+		o.Version = "1.0.0"
+		o.SelfUpgrade = h.cfg
+	})
+	connectWith(t, a)
+
+	hubRep.wantSteps("rolling_back:1", "rolled_back:2")
+	if connected.Load() != 1 {
+		t.Fatalf("应照常通知上线: %d", connected.Load())
+	}
+	// 补报送达终态之后清掉作业单与队列（在后台协程里做，稍等一下）。
+	eventually := func() bool { return !fileExists(UpgradeJobPath(h.stage)) && !fileExists(reportQueuePath(h.stage)) }
+	deadline := time.Now().Add(3 * time.Second)
+	for !eventually() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !eventually() {
+		t.Fatal("终态已由补报送达，作业单（含票据）与队列应清掉")
+	}
+}
+
+// 没有作业单时连上 Hub 不会产生任何多余的请求。
+func TestAgentConnectingWithoutAJobSendsNoReports(t *testing.T) {
+	hubRep := newHubReports(t)
+	h := newUpgradeHarness(t, []byte("payload"), func(c *SelfUpgrade) { c.Connected = func(string) {} })
+	h.helloCapturingHub(t, func(termproto.Hello) {}, func(ctx context.Context, ws *websocket.Conn) {
+		time.Sleep(200 * time.Millisecond)
+		_ = ws.Close(websocket.StatusNormalClosure, "done")
+	})
+	a := newAgentFor(t, h.target, func(o *Options) {
+		o.Identity = persistentIdentity(t)
+		o.Version = "1.0.0"
+		o.SelfUpgrade = h.cfg
+	})
+	connectWith(t, a)
+	if hubRep.requests.Load() != 0 {
+		t.Fatalf("没有作业单就不该有汇报请求: %d", hubRep.requests.Load())
 	}
 }
 

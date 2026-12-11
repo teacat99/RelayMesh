@@ -154,6 +154,8 @@ func (a *agentConn) readRecord(ctx context.Context, sid string, seg, off uint32,
 
 	page := &RecordPage{}
 	first := true
+	raw := 0                // 线上收到的字节数（密文也算）：用来挡住发来超出请求的数据，与明文大小无关
+	var sealed *sealedState // 第一个加密帧到来时才建立
 	total := time.NewTimer(recordReadTimeout)
 	defer total.Stop()
 	idle := time.NewTimer(recordIdleTimeout)
@@ -173,10 +175,26 @@ func (a *agentConn) readRecord(ctx context.Context, sid string, seg, off uint32,
 				page.Skipped = c.Flags&termproto.RecFlagSkipped != 0
 				first = false
 			}
-			page.Data = append(page.Data, c.Data...)
-			page.NextSeg, page.NextOff = c.NextSeg, c.NextOff
-			page.EOF = c.Flags&termproto.RecFlagEOF != 0
-			if len(page.Data) > max+termproto.MaxRecordFrameData {
+			if c.Flags&termproto.RecFlagSealed != 0 {
+				// 加密帧：只有持有私钥的 Hub 解得开（#329 第 2 期）。解开后与明文页的格式完全一致。
+				if sealed == nil {
+					sealed = newSealedState(a.hub.opts.RecordKeeper, sid)
+				}
+				done, wire, err := sealed.openSealedChunk(c, page, max)
+				raw += wire
+				if err != nil {
+					return nil, err
+				}
+				if done {
+					return page, nil // 明文预算用尽：游标已指向第一条没返回的记录
+				}
+			} else {
+				raw += len(c.Data)
+				page.Data = append(page.Data, c.Data...)
+				page.NextSeg, page.NextOff = c.NextSeg, c.NextOff
+				page.EOF = c.Flags&termproto.RecFlagEOF != 0
+			}
+			if raw > max+termproto.MaxRecordFrameData {
 				return nil, errRecordProtocol
 			}
 			if c.Flags&termproto.RecFlagLast != 0 {

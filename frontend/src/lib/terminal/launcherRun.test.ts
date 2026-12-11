@@ -6,7 +6,10 @@ import {
   DEFAULT_RUN_LIMIT_SEC,
   RUN_POLL_ACTIVE_MS,
   RUN_POLL_IDLE_MS,
+  STOPPING_MAX_MS,
+  STOP_ARM_MS,
   durationText,
+  fmtMegabytes,
   otherRunCancellable,
   otherRunHint,
   otherRunSource,
@@ -20,9 +23,19 @@ import {
   runSummary,
   runsJustEnded,
   runsActive,
+  runStoppable,
+  sdkOptionParts,
+  sdkResourceHead,
+  sdkResourceInfo,
   autoResumeLine,
   runFailureLine,
+  stopButtonText,
+  stopButtonTitle,
+  stopNotice,
+  stopPhase,
   untilText,
+  withStopRequest,
+  withoutStopRequest,
 } from './launcherRun'
 
 const NOW = Date.parse('2026-10-15T08:00:00Z')
@@ -452,5 +465,242 @@ describe('异常退出的说明与自动续跑（#151）', () => {
     assert.doesNotMatch(runMeta(view({ auto: auto() }), NOW), /自动续跑/)
     assert.doesNotMatch(runMeta(view({ auto: auto({ attempt: 0 }) }), NOW), /自动续跑/)
     assert.doesNotMatch(runMeta(view(), NOW), /自动续跑/)
+  })
+})
+
+describe('Cursor SDK 引擎：清单、提示与资源（#384）', () => {
+  const l = (run: TerminalLauncher['run']): Pick<TerminalLauncher, 'run'> => ({ run })
+  const plan = (over: Partial<LauncherRunPlan> = {}): LauncherRunPlan => ({ name: '续聊', host: 'h', run_id: 'r1', run_state: 'running', posture: 'allowlist', conversation_id: '', ...over })
+
+  it('清单：SDK 预设不写权限姿态（垫片不看 --force），只写改过的 SDK 开关', () => {
+    // 没固定编号：SDK 只认自己建的对话（#396），清单里写「SDK 记着的对话」，不写「最近的对话」（那是 CLI 的说法）。
+    assert.equal(runSummary(l({ workflow_id: 'wf-1', engine: 'sdk' })), '工作流 wf-1 里 SDK 记着的对话')
+    assert.equal(runSummary(l({ workflow_id: 'wf-1', engine: 'sdk', posture: 'force' })), '工作流 wf-1 里 SDK 记着的对话')
+    assert.equal(
+      runSummary(l({
+        workflow_id: 'wf-1', engine: 'sdk', model: 'claude-sonnet-5-5', max_run_minutes: 30, auto_resume: true,
+        sdk: { mode: 'plan', mcp: 'off', settings: false, sub_agents: true, max: true, model_params: ['reasoning_effort=max', 'context=300k'], name: '甲' },
+      })),
+      '工作流 wf-1 里 SDK 记着的对话 · claude-sonnet-5-5 · 规划模式（只出方案、不改文件） · 不转 MCP · 不加载 Cursor 设置层（用户级 hook 不触发） · 允许子 Agent · Max 变体 · 模型参数 reasoning_effort=max context=300k · 智能体名「甲」 · 最长运行 30 分钟 · 异常退出自动续跑',
+    )
+    // CLI 预设照旧写姿态，哪怕误带了 sdk 字段也不显示 SDK 开关。
+    assert.equal(runSummary(l({ workflow_id: 'wf-1', posture: 'force', sdk: { mode: 'plan' } })), '工作流 wf-1 里最近的对话 · 放开全部命令（--force）')
+    assert.equal(runSummary(l({ workflow_id: 'wf-1', engine: 'cli' })), '工作流 wf-1 里最近的对话 · 只放行白名单内的操作')
+  })
+
+  it('清单：最近会话的说明按引擎说「谁认的最近对话」', () => {
+    assert.equal(runSummary(l({ workflow_id: 'wf-1', engine: 'sdk', source: 'continue' })), '最近会话（接着目录里垫片认的最近 SDK 对话）')
+    assert.equal(runSummary(l({ workflow_id: 'wf-1', source: 'continue' })), '最近会话（接着目录里 Cursor CLI 认的最近对话） · 只放行白名单内的操作')
+    assert.equal(runSummary(l({ workflow_id: 'wf-1', engine: 'sdk', conversation_id: 'agent-1234567890' })), '固定对话 agent-12')
+  })
+
+  it('sdkOptionParts：默认值一个字都不写，改过的各一句，顺序固定', () => {
+    assert.deepEqual(sdkOptionParts(undefined), [])
+    assert.deepEqual(sdkOptionParts({}), [])
+    assert.deepEqual(sdkOptionParts({ mode: 'agent', mcp: 'all', settings: true, sub_agents: false, max: false, model_params: [], name: '' }), [])
+    // 设置层开着（默认）时 MCP 由设置层决定、垫片不转发：预设里存着的 MCP 范围不写出来，免得清单说了一句不成立的话（#384 Q331 a）
+    assert.deepEqual(sdkOptionParts({ mcp: 'workflow' }), [])
+    assert.deepEqual(sdkOptionParts({ mcp: 'off', settings: true }), [])
+    // 设置层关着：垫片才转发，MCP 范围才算数
+    assert.deepEqual(sdkOptionParts({ mcp: 'workflow', settings: false }), ['MCP 只转 RelayMesh', '不加载 Cursor 设置层（用户级 hook 不触发）'])
+    assert.deepEqual(sdkOptionParts({ mcp: 'off', settings: false }), ['不转 MCP', '不加载 Cursor 设置层（用户级 hook 不触发）'])
+    assert.deepEqual(sdkOptionParts({ mcp: 'all', settings: false }), ['不加载 Cursor 设置层（用户级 hook 不触发）'])
+    assert.deepEqual(sdkOptionParts({ settings: false }), ['不加载 Cursor 设置层（用户级 hook 不触发）'])
+    assert.deepEqual(sdkOptionParts({ name: '乙', max: true, mode: 'plan' }), ['规划模式（只出方案、不改文件）', 'Max 变体', '智能体名「乙」'])
+    // 桥内存上限（#400）：只写改过的（没设 = 默认，不写）；0 = 不限；排在智能体名之后
+    assert.deepEqual(sdkOptionParts({ rss_limit_mb: 8192 }), ['桥内存上限 8192 MB'])
+    assert.deepEqual(sdkOptionParts({ rss_limit_mb: 0 }), ['桥内存不限'], '0 = 不限不能被当成没设')
+    assert.deepEqual(sdkOptionParts({ name: '乙', rss_limit_mb: 2048 }), ['智能体名「乙」', '桥内存上限 2048 MB'])
+    // Cursor API Key 的来源（#384 二期）：只有「Hub 保管」才写，排在最后；主机上的 Key（默认）与没写一个字都不加
+    assert.deepEqual(sdkOptionParts({ key_source: 'hub' }), ['Cursor API Key 由 Hub 保管'])
+    assert.deepEqual(sdkOptionParts({ key_source: 'host' }), [])
+    assert.deepEqual(sdkOptionParts({ name: '乙', rss_limit_mb: 2048, key_source: 'hub' }), ['智能体名「乙」', '桥内存上限 2048 MB', 'Cursor API Key 由 Hub 保管'])
+  })
+
+  it('点「运行」之后的提示：Key 由 Hub 保管时说明给主机的是一次性票据、不是 Key；主机上的 Key（默认）一个字都不加', () => {
+    const hub = runNotice(plan({ engine: 'sdk', key_hub: true }))
+    assert.match(hub.description, /Cursor API Key 由 Hub 保管/)
+    assert.match(hub.description, /一次性票据/)
+    assert.match(hub.description, /命令里没有 Key 本身/)
+    const host = runNotice(plan({ engine: 'sdk' }))
+    assert.doesNotMatch(host.description, /Hub 保管|票据/)
+    assert.equal(runNotice(plan({ engine: 'sdk', key_hub: false })).description, host.description)
+    // 排在时限之后、白名单提醒之前
+    const all = runNotice(plan({ engine: 'sdk', key_hub: true, max_run_seconds: 1800, warnings: ['白名单姿态：需要先放行 Mcp(...)'] })).description.split('\n')
+    assert.ok(all.findIndex(l => /最长/.test(l)) < all.findIndex(l => /Hub 保管/.test(l)))
+    assert.ok(all.findIndex(l => /Hub 保管/.test(l)) < all.findIndex(l => /白名单/.test(l)))
+  })
+
+  it('点「运行」之后的提示：SDK 预设说的是 Cursor SDK 与 SDK 垫片；CLI 与 resume 的文案不变', () => {
+    const fresh = runNotice(plan({ engine: 'sdk', new_conversation: true, after_new: 'remember' }))
+    assert.match(fresh.description, /新开了一个 Cursor SDK 对话/)
+    assert.doesNotMatch(fresh.description, /Cursor CLI/)
+    const cont = runNotice(plan({ engine: 'sdk', continue: true }))
+    assert.match(cont.description, /接着这个目录里最近的 Cursor SDK 对话/)
+    assert.match(cont.description, /接到哪个对话由 SDK 垫片 决定/)
+    assert.doesNotMatch(cont.description, /Cursor CLI|由 CLI 决定/)
+    const resume = runNotice(plan({ engine: 'sdk' }))
+    assert.match(resume.description, /接着原对话运行一次/)
+    // CLI（没有 engine，或写成 cli）一个字都不变
+    const cli = runNotice(plan({ continue: true }))
+    assert.match(cli.description, /接着这个目录里最近的 Cursor CLI 对话/)
+    assert.match(cli.description, /接到哪个对话由 CLI 决定/)
+    assert.equal(runNotice(plan({ engine: 'cli', continue: true })).description, cli.description)
+    assert.match(runNotice(plan({ new_conversation: true })).description, /新开了一个 Cursor CLI 对话/)
+  })
+
+  it('fmtMegabytes：不到 1 GB 取整写 MB，再大写 GB；不是正常数字写破折号', () => {
+    assert.equal(fmtMegabytes(0), '0 MB')
+    assert.equal(fmtMegabytes(349.6), '350 MB')
+    assert.equal(fmtMegabytes(1023), '1023 MB')
+    assert.equal(fmtMegabytes(1024), '1.0 GB')
+    assert.equal(fmtMegabytes(1536), '1.5 GB')
+    assert.equal(fmtMegabytes(-1), '—')
+    assert.equal(fmtMegabytes(Number.NaN), '—')
+    assert.equal(fmtMegabytes(Number.POSITIVE_INFINITY), '—')
+  })
+
+  it('资源一行：没有数据的非 SDK 运行不显示；SDK 运行中没读到数据时给等待说明，结束了没有数据就不显示', () => {
+    assert.equal(sdkResourceInfo(view()), null)
+    assert.equal(sdkResourceInfo(view({ engine: 'cli', active: true })), null)
+    assert.deepEqual(sdkResourceInfo(view({ engine: 'sdk', active: true, state: 'running' })), { label: '资源', text: '等待垫片的第一次采样（只有 Linux 主机采样）' })
+    assert.equal(sdkResourceInfo(view({ engine: 'sdk' })), null)
+  })
+
+  it('CLI 运行的资源一行（#407）：有数据就显示（与预设现在的开关无关）并带对话存储；没数据时只有开着采样的进行中运行才给等待说明', () => {
+    const sample = { rss_mb: 350, procs: 5, cpu_pct: 3, peak_mb: 420, store_mb: 37 }
+    const text = '内存 350 MB · 5 个进程 · CPU 3% · 峰值 420 MB · 对话存储 37 MB'
+    // 有数据：引擎标记为空（CLI）或 cli 都一样，运行中是实时、结束后是最后一次
+    assert.deepEqual(sdkResourceInfo(view({ active: true, state: 'running', sdk: { ...sample, live: true } })), { label: '实时', text })
+    assert.deepEqual(sdkResourceInfo(view({ engine: 'cli', sdk: sample })), { label: '最后一次', text })
+    assert.deepEqual(sdkResourceInfo(view({ sdk: sample }), { sampling: false }), { label: '最后一次', text }, '预设后来关了采样，已经记下的数据照样显示')
+    // 存储大小：没有 / 0 不写，大了写 GB
+    assert.equal(sdkResourceInfo(view({ sdk: { ...sample, store_mb: undefined } }))?.text, '内存 350 MB · 5 个进程 · CPU 3% · 峰值 420 MB')
+    assert.equal(sdkResourceInfo(view({ sdk: { ...sample, store_mb: 0 } }))?.text, '内存 350 MB · 5 个进程 · CPU 3% · 峰值 420 MB')
+    assert.match(sdkResourceInfo(view({ sdk: { ...sample, store_mb: 1536 } }))?.text ?? '', /对话存储 1\.5 GB$/)
+    // 没数据：开着采样的进行中运行等第一次采样；结束了、没开采样的都不显示
+    assert.deepEqual(sdkResourceInfo(view({ active: true, state: 'running' }), { sampling: true }), {
+      label: '资源',
+      text: '等待主机的第一次采样（只有 Linux 主机、且主机上的 Agent 已升级到带资源采样的版本才采样）',
+    })
+    assert.equal(sdkResourceInfo(view({}), { sampling: true }), null, '结束了又没有数据（旧 Agent / 非 Linux 主机）就不显示')
+    assert.equal(sdkResourceInfo(view({ active: true, state: 'running' }), { sampling: false }), null)
+    assert.equal(sdkResourceInfo(view({ active: true, state: 'running' })), null)
+    // SDK 运行不受 sampling 影响
+    assert.deepEqual(sdkResourceInfo(view({ engine: 'sdk', active: true, state: 'running' }), { sampling: false }), { label: '资源', text: '等待垫片的第一次采样（只有 Linux 主机采样）' })
+  })
+
+  it('资源一行：运行中是实时，结束后是最后一次；峰值只在有数据时写', () => {
+    const sample = { rss_mb: 350, procs: 5, cpu_pct: 3, peak_mb: 420 }
+    assert.deepEqual(sdkResourceInfo(view({ engine: 'sdk', active: true, state: 'running', sdk: { ...sample, live: true } })), { label: '实时', text: '内存 350 MB · 5 个进程 · CPU 3% · 峰值 420 MB' })
+    assert.deepEqual(sdkResourceInfo(view({ engine: 'sdk', sdk: sample })), { label: '最后一次', text: '内存 350 MB · 5 个进程 · CPU 3% · 峰值 420 MB' })
+    // 运行中但数据不是实时的（不该发生）：照实说「最后一次」
+    assert.equal(sdkResourceInfo(view({ engine: 'sdk', active: true, state: 'running', sdk: sample }))?.label, '最后一次')
+    // 没有峰值 / 峰值为 0：不写峰值；CPU 取整；大内存写 GB
+    assert.equal(sdkResourceInfo(view({ engine: 'sdk', sdk: { rss_mb: 2048, procs: 1, cpu_pct: 12.5 } }))?.text, '内存 2.0 GB · 1 个进程 · CPU 13%')
+    assert.equal(sdkResourceInfo(view({ engine: 'sdk', sdk: { rss_mb: 10, procs: 2, cpu_pct: 0, peak_mb: 0 } }))?.text, '内存 10 MB · 2 个进程 · CPU 0%')
+    // 只有 result 的峰值（没有采样行）：Hub 给的 rss 等是 0，照样能显示
+    assert.equal(sdkResourceInfo(view({ engine: 'sdk', sdk: { rss_mb: 0, procs: 0, cpu_pct: 0, peak_mb: 512 } }))?.text, '内存 0 MB · 0 个进程 · CPU 0% · 峰值 512 MB')
+    assert.equal(sdkResourceInfo(view({ engine: 'sdk', sdk: { rss_mb: 5, procs: 1, cpu_pct: Number.NaN } }))?.text, '内存 5 MB · 1 个进程 · CPU 0%')
+  })
+
+  it('资源行的标题：还没有采样时就叫「资源」，有采样时括号里写是实时还是最后一次', () => {
+    assert.equal(sdkResourceHead('资源'), '资源')
+    assert.equal(sdkResourceHead('实时'), '资源（实时）')
+    assert.equal(sdkResourceHead('最后一次'), '资源（最后一次）')
+    // 与 sdkResourceInfo 能给出的三种标签配套
+    const sample = { rss_mb: 1, procs: 1, cpu_pct: 0 }
+    const heads = [
+      view({ engine: 'sdk', active: true, state: 'running' }),
+      view({ engine: 'sdk', active: true, state: 'running', sdk: { ...sample, live: true } }),
+      view({ engine: 'sdk', sdk: sample }),
+    ].map(v => sdkResourceHead(sdkResourceInfo(v)?.label ?? ''))
+    assert.deepEqual(heads, ['资源', '资源（实时）', '资源（最后一次）'])
+  })
+})
+
+describe('停止一次进行中的预设运行（#408）', () => {
+  it('能不能停：进行中的（含待批准）可以；结束了的、没有运行的不行', () => {
+    assert.equal(runStoppable(view({ state: 'running', active: true })), true)
+    assert.equal(runStoppable(view({ state: 'awaiting_approval', active: true })), true)
+    for (const state of ['succeeded', 'failed', 'timeout', 'cancelled', 'rejected', 'denied', 'lost']) {
+      assert.equal(runStoppable(view({ state, active: false })), false, state)
+    }
+    assert.equal(runStoppable(null), false)
+    assert.equal(runStoppable(undefined), false)
+  })
+
+  it('按钮的三步：平常 → 点一下待确认 → 发出后停止中；待确认只属于被点的那次运行', () => {
+    const t = 1_000_000
+    assert.equal(stopPhase('r1', '', {}, t), 'idle')
+    assert.equal(stopPhase('r1', 'r1', {}, t), 'armed')
+    assert.equal(stopPhase('r1', 'r2', {}, t), 'idle')
+    assert.equal(stopPhase('r1', 'r1', { r1: t - 1000 }, t), 'stopping')
+    // 发出过停止的优先于待确认；别的运行的登记不影响这一次
+    assert.equal(stopPhase('r1', '', { r2: t - 1000 }, t), 'idle')
+  })
+
+  it('停止中最多写 30 秒：之后回到平常（主机离线时不能让按钮一直灰着），可以再点一次', () => {
+    const at = 1_000_000
+    assert.equal(stopPhase('r1', '', { r1: at }, at + STOPPING_MAX_MS - 1), 'stopping')
+    assert.equal(stopPhase('r1', '', { r1: at }, at + STOPPING_MAX_MS), 'idle')
+    assert.equal(stopPhase('r1', 'r1', { r1: at }, at + STOPPING_MAX_MS + 5000), 'armed')
+    // 时钟是 5 秒一跳的：读到的「现在」可能比点击的时刻还早一点，仍算停止中
+    assert.equal(stopPhase('r1', '', { r1: at }, at - 3000), 'stopping')
+  })
+
+  it('两步确认的时限比停止中的上限短得多', () => {
+    assert.ok(STOP_ARM_MS >= 2000 && STOP_ARM_MS <= 10_000, String(STOP_ARM_MS))
+    assert.ok(STOPPING_MAX_MS > STOP_ARM_MS * 4)
+  })
+
+  it('按钮上的字：运行中叫停止，待批准叫撤回', () => {
+    assert.deepEqual(['idle', 'armed', 'stopping'].map(p => stopButtonText(p as 'idle', 'running')), ['停止', '确认停止', '停止中…'])
+    assert.deepEqual(['idle', 'armed', 'stopping'].map(p => stopButtonText(p as 'idle', 'awaiting_approval')), ['撤回', '确认撤回', '撤回中…'])
+  })
+
+  it('悬停提示：说清会发生什么、对话本身不受影响；SDK 运行提到有序收尾', () => {
+    const idle = stopButtonTitle('idle', 'running')
+    assert.match(idle, /停止这次运行/)
+    assert.match(idle, /对话本身不受影响/)
+    assert.match(idle, /接着聊/)
+    assert.match(stopButtonTitle('armed', 'running'), /再点一次确认停止/)
+    assert.match(stopButtonTitle('stopping', 'running'), /已请求停止/)
+    assert.match(stopButtonTitle('stopping', 'running'), /主机离线时要等它重连/)
+    assert.doesNotMatch(stopButtonTitle('stopping', 'running', 'cli'), /有序收尾/)
+    assert.match(stopButtonTitle('stopping', 'running', 'sdk'), /SDK 运行会先有序收尾/)
+    assert.match(stopButtonTitle('idle', 'awaiting_approval'), /撤回这次待批准的运行/)
+    assert.match(stopButtonTitle('armed', 'awaiting_approval'), /确认撤回/)
+  })
+
+  it('发出之后的提示：运行中说主机会终止它，待批准说已撤回；都提醒对话可以接着聊', () => {
+    const n = stopNotice('running')
+    assert.equal(n.title, '已请求停止')
+    assert.match(n.description, /主机收到后会终止这次运行/)
+    assert.match(n.description, /接着聊/)
+    const w = stopNotice('awaiting_approval')
+    assert.equal(w.title, '已撤回')
+    assert.match(w.description, /不会再执行/)
+  })
+
+  it('登记停止：记下时刻、顺手清掉过了上限的旧条目；同一次运行再发出就刷新时刻', () => {
+    const t = 5_000_000
+    const a = withStopRequest({}, 'r1', t)
+    assert.deepEqual(a, { r1: t })
+    // 过了「停止中」上限的旧条目被清掉，没过的留着
+    const b = withStopRequest({ old: t - STOPPING_MAX_MS - 1, fresh: t - 1000 }, 'r2', t)
+    assert.deepEqual(b, { fresh: t - 1000, r2: t })
+    // 同一次运行再点：时刻刷新
+    assert.deepEqual(withStopRequest({ r1: t - 40_000 }, 'r1', t), { r1: t })
+    // 不改传进来的对象
+    const src = Object.freeze({ x: t - 10 })
+    assert.doesNotThrow(() => withStopRequest(src, 'y', t))
+  })
+
+  it('撤销登记（请求没发出去）：只去掉这一次运行的，别的不动', () => {
+    const src = Object.freeze({ r1: 1, r2: 2 })
+    assert.deepEqual(withoutStopRequest(src, 'r1'), { r2: 2 })
+    assert.deepEqual(withoutStopRequest(src, 'nope'), { r1: 1, r2: 2 })
+    assert.deepEqual(withoutStopRequest({}, 'r1'), {})
   })
 })

@@ -23,14 +23,16 @@ const redacted = "[REDACTED]"
 var (
 	reAuthHeader = regexp.MustCompile(`(?i)(authorization\s*[:=]\s*(?:bearer|basic|token)\s+)[^\s'"]+`)
 	reKeyValue   = regexp.MustCompile(`(?i)((?:pass(?:word|wd)?|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential)s?\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s'"&;|]+)`)
-	reCLISecret  = regexp.MustCompile(`(?i)(--(?:password|passwd|pass|token|secret|api-key|apikey|access-key|auth-token|client-secret)(?:=|\s+))("[^"]*"|'[^']*'|[^\s'"]+)`)
+	reCLISecret  = regexp.MustCompile(`(?i)(--(?:password|passwd|pass|token|secret|api-key|apikey|access-key|auth-token|client-secret|key-ticket)(?:=|\s+))("[^"]*"|'[^']*'|[^\s'"]+)`)
 	reURLCred    = regexp.MustCompile(`(?i)([a-z][a-z0-9+.\-]*://[^/\s:@]+:)[^@\s/]+(@)`)
+	// reMirrorFlag 找 `--mirror 名字=URL`（带不带引号、用空格或等号都认）：下载镜像的前缀常带路径令牌或查询参数，存档的命令只留到域名。
+	reMirrorFlag = regexp.MustCompile(`(--mirror(?:=|\s+)['"]?[A-Za-z0-9][A-Za-z0-9._-]{0,31}=[A-Za-z][A-Za-z0-9+.\-]*://[^/\s'"?#]+)[/?#][^\s'"]+`)
 	rePrivateKey = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)`)
 	reKnownToken = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_\-]{16,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9\-]{10,}|rm-[0-9a-f]{32,}|glpat-[A-Za-z0-9_\-]{16,}|eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{5,})\b`)
 )
 
 // redactSecrets 把常见形式的密钥替换为占位符：Authorization 头、key=value 形式的口令 / 令牌、命令行的 --password 类参数、
-// URL 里的口令、PEM 私钥块，以及几类有固定前缀的令牌。
+// URL 里的口令、PEM 私钥块，以及几类有固定前缀的令牌；`--mirror 名字=URL` 只保留到域名（路径与查询常带令牌）。
 func redactSecrets(s string) string {
 	if s == "" {
 		return s
@@ -38,6 +40,7 @@ func redactSecrets(s string) string {
 	s = rePrivateKey.ReplaceAllString(s, redacted)
 	s = reAuthHeader.ReplaceAllString(s, "${1}"+redacted)
 	s = reCLISecret.ReplaceAllString(s, "${1}"+redacted)
+	s = reMirrorFlag.ReplaceAllString(s, "${1}/…")
 	s = reKeyValue.ReplaceAllString(s, "${1}"+redacted)
 	s = reURLCred.ReplaceAllString(s, "${1}"+redacted+"${2}")
 	s = reKnownToken.ReplaceAllString(s, redacted)

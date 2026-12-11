@@ -118,6 +118,17 @@ jobs:
             } > release-notes.tmp
             mv release-notes.tmp release-notes.md
           fi
+          # GitHub Release 的正文最多 125,000 个字符，超出会让下一步以 422 失败（同一步里的程序也传不上去）。
+          # 发布前 scripts/release-notes.sh --check 会把上限卡在 110,000 并让发布门禁变红；这里是最后一道保险：
+          # 真超了（> 120,000）就退回「预发布提示（如有）+ 指向 CHANGELOG.md 的链接」，不让发布挡死。
+          if [ "$(LC_ALL=C.UTF-8 wc -m < release-notes.md | tr -d '[:space:]')" -gt 120000 ]; then
+            echo "::warning::CHANGELOG.md 的 [${KEY}] 小节超过 120,000 个字符，放不进 Release 正文：改为只放指向 CHANGELOG.md 的链接。"
+            {
+              if [ "${PRERELEASE}" = true ]; then head -n 2 release-notes.md; fi
+              printf '本版的更新说明太长，放不进 Release 正文；完整内容见仓库里的 [CHANGELOG.md](https://github.com/%s/blob/%s/CHANGELOG.md)。\n' "${GITHUB_REPOSITORY:-teacat99/RelayMesh}" "${GITHUB_REF_NAME}"
+            } > release-notes.tmp
+            mv release-notes.tmp release-notes.md
+          fi
           if grep -q '[^[:space:]]' release-notes.md; then
             echo "found=true" >> "$GITHUB_OUTPUT"
             echo "📝 Release notes taken from CHANGELOG.md section [${KEY}] ($(wc -l < release-notes.md) lines)"
@@ -153,3 +164,140 @@ jobs:
             dist/relaymesh-hook-windows-amd64.exe
             dist/checksums.txt
           generate_release_notes: true
+
+  build-android:
+    name: Build and Sign Android APK
+    # Release 由上一个作业创建，这里把 APK 作为资产加上去；Android 作业失败不影响已经发出去的二进制。
+    needs: build-and-release
+    # 同样只在公开库跑；没有配置签名密钥（见下面的 Secrets）时整个作业只给出提示，不构建、不失败。
+    if: ${{ github.repository == 'teacat99/RelayMesh' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    env:
+      # 作业级 env 才能在步骤的 if 里判断 Secrets 在不在（secrets 上下文不能直接写在 if 里）；这里只算出 true / false，不暴露值。
+      HAS_ANDROID_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' && secrets.ANDROID_KEY_ALIAS != '' && secrets.ANDROID_KEYSTORE_PASSWORD != '' }}
+      # 构建机是一次性的虚拟机，不需要本机那套「可用内存 / 内存压力」检查
+      RM_SKIP_MEM_CHECK: '1'
+    steps:
+      # 需要的 Secrets（仓库 Settings → Secrets and variables → Actions，由仓库所有者设置，不在代码与脚本里）：
+      #   ANDROID_KEYSTORE_BASE64     发布密钥库文件的 base64（base64 -w0 android-release.p12）
+      #   ANDROID_KEY_ALIAS           密钥别名
+      #   ANDROID_KEYSTORE_PASSWORD   密钥库口令
+      #   ANDROID_KEY_PASSWORD        密钥口令（可选；不设就等于密钥库口令）
+      # 可选的仓库变量（Variables，不是 Secrets）：ANDROID_CERT_SHA256 = 期望的签名证书 SHA-256 指纹（公开信息），
+      # 设了就在构建后核对，防止把别的密钥（例如调试密钥）误配进来。
+      - name: Check signing secrets
+        run: |
+          if [ "${HAS_ANDROID_KEYSTORE}" != "true" ]; then
+            echo "::warning::没有配置 Android 签名密钥（ANDROID_KEYSTORE_BASE64 / ANDROID_KEY_ALIAS / ANDROID_KEYSTORE_PASSWORD）：跳过 Android 安装包的构建，其余发布物不受影响。"
+          fi
+
+      - name: Checkout repository
+        if: env.HAS_ANDROID_KEYSTORE == 'true'
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        if: env.HAS_ANDROID_KEYSTORE == 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          check-latest: true
+
+      - name: Set up JDK 17
+        if: env.HAS_ANDROID_KEYSTORE == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Android SDK components
+        if: env.HAS_ANDROID_KEYSTORE == 'true'
+        run: |
+          set -euo pipefail
+          # NDK 版本以 android/ndk-version.txt 为准（与本地构建同一份）；compileSdk / build-tools 与 android/app/build.gradle.kts 一致
+          NDK_VERSION="$(tr -d '[:space:]' < android/ndk-version.txt)"
+          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          yes | "${SDKMANAGER}" --licenses > /dev/null || true
+          "${SDKMANAGER}" "platforms;android-34" "build-tools;34.0.0" "ndk;${NDK_VERSION}" > /dev/null
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${NDK_VERSION}" >> "${GITHUB_ENV}"
+
+      - name: Prepare signing keystore
+        if: env.HAS_ANDROID_KEYSTORE == 'true'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s' "${KEYSTORE_BASE64}" | base64 -d > "${RUNNER_TEMP}/android-release.p12"
+
+      - name: Build and sign APKs (universal + arm64)
+        if: env.HAS_ANDROID_KEYSTORE == 'true'
+        env:
+          RM_ANDROID_KEYSTORE: ${{ runner.temp }}/android-release.p12
+          RM_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          RM_ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          RM_ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          # Gradle / Android 的用户目录放在临时目录里，不写进 SDK 目录
+          GRADLE_USER_HOME: ${{ runner.temp }}/gradle-home
+          ANDROID_USER_HOME: ${{ runner.temp }}/android-user
+        run: |
+          set -euo pipefail
+          # 标签构建：App 与里面的 Agent 都报标签版本（与其他二进制的 main.version 同一写法）；手动触发时用脚本默认的 dev-日期-提交
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then export RELAYMESH_VERSION="${GITHUB_REF_NAME}"; fi
+          # versionCode 用「构建时刻的 Unix 分钟数」：Android 只要求同一把密钥签出的包单调递增；与本地构建同一个算法，
+          # 两条渠道（私有部署 / 公开 Release）出的包互相能覆盖安装（浅克隆里没有完整提交历史，不能用提交总数）
+          export RM_VERSION_CODE="$(( $(date +%s) / 60 ))"
+          mkdir -p android-dist
+          APK=android/app/build/outputs/apk/release/app-release.apk
+
+          # 通用包（arm64-v8a + x86_64）：编 Go 原生库、跑 Kotlin 单元测试、Gradle 出包并签名
+          bash scripts/android/build-apk.sh --release --require-signing
+          bash scripts/android/stage-apk.sh --dist android-dist "${APK}"
+
+          # 精简包（只带 arm64-v8a）：原生库已编好，只重新打包
+          bash scripts/android/build-apk.sh --release --require-signing --abis arm64-v8a --skip-lib --skip-tests
+          bash scripts/android/stage-apk.sh --dist android-dist "${APK}"
+
+      - name: Verify APKs
+        if: env.HAS_ANDROID_KEYSTORE == 'true'
+        env:
+          EXPECTED_CERT_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          ls -l android-dist
+          [ "$(ls android-dist/*.apk | wc -l)" -eq 2 ] || { echo "应该正好有通用包与精简包两个 APK"; exit 1; }
+          for apk in android-dist/*.apk; do
+            echo "== ${apk}"
+            info="$(bash scripts/android/apk-info.sh "${apk}")"
+            echo "${info}"
+            if [ -n "${EXPECTED_CERT_SHA256}" ]; then
+              want="$(printf '%s' "${EXPECTED_CERT_SHA256}" | tr -d ': ' | tr 'A-F' 'a-f')"
+              got="$(sed -n 's/^cert_sha256=//p' <<<"${info}")"
+              [ "${got}" = "${want}" ] || { echo "签名证书指纹与仓库变量 ANDROID_CERT_SHA256 不一致：实际 ${got}，期望 ${want}"; exit 1; }
+              echo "签名证书指纹与 ANDROID_CERT_SHA256 一致"
+            fi
+          done
+          (cd android-dist && sha256sum relaymesh-agent-android-*.apk > relaymesh-agent-android-checksums.txt && cat relaymesh-agent-android-checksums.txt)
+
+      - name: Upload APKs to the GitHub Release
+        if: env.HAS_ANDROID_KEYSTORE == 'true' && github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # --clobber：重跑时覆盖同名资产；不动 Release 的说明与其他资产
+          gh release upload "${GITHUB_REF_NAME}" android-dist/* --clobber --repo "${GITHUB_REPOSITORY}"
+
+      - name: Keep APKs as a workflow artifact (manual runs)
+        if: env.HAS_ANDROID_KEYSTORE == 'true' && github.ref_type != 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: android-dist/*
+          retention-days: 7
+
+      - name: Remove signing keystore
+        if: always() && env.HAS_ANDROID_KEYSTORE == 'true'
+        run: rm -f "${RUNNER_TEMP}/android-release.p12"

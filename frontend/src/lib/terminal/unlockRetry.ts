@@ -68,6 +68,21 @@ export async function withFreshUnlock<T>(fn: () => Promise<T>, deps: FreshUnlock
 }
 
 /**
+ * 本地估计「解锁令牌还算刚换到」的窗口。服务端的窗口是 2 分钟（FreshUnlockWindow）；这里取得更短：
+ * 估短了只是多弹一次密码框，估长了会白挨一次 403 并在审计里留一条「令牌不够新」的拒绝记录。
+ */
+export const FRESH_GUESS_MS = 90_000
+
+/**
+ * 最近一次用密码换取解锁令牌的时刻（verifiedAt，毫秒）是不是还在窗口内。
+ * 没换过（0 / 负数）或时刻在未来（系统时钟被往回调过）都按「不新」处理——宁可多问一次密码。
+ */
+export function recentlyVerified(verifiedAt: number, now: number, windowMs = FRESH_GUESS_MS): boolean {
+  if (!(verifiedAt > 0) || now < verifiedAt) return false
+  return now - verifiedAt < windowMs
+}
+
+/**
  * 需要解锁的 API 路径前缀：终端接口，以及令牌管理（授予终端能力的令牌操作）、OAuth 的批准 / 策略，
  * 还有 OAuth 接入窗口与「刚登记的客户端」的管理（#239：开 / 续 / 关窗口、删除一条登记都要解锁）。
  * 漏掉任何一个前缀，对应的请求就不会带解锁令牌，服务端回 unlock_required、页面反复弹出密码框——新增需要解锁的接口时记得加在这里。

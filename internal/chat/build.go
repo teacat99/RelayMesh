@@ -1,8 +1,6 @@
 package chat
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"strings"
 	"time"
@@ -406,25 +404,12 @@ func attachmentsFrom(images model.SessionImages, ownerID string, skip int) []Att
 		img := images[i]
 		url := img.URL
 		if url == "" {
-			hash := img.Hash
-			if hash == "" && img.Data != "" {
-				hash = imageHash(img.Data)
-			}
-			url = model.BuildSessionImageRelativeURL(ownerID, i, hash)
+			// 与图片接口核对链接用的是同一个值（存的哈希合格就用存的，否则按正文现算），见 SessionImage.ContentHash。
+			url = model.BuildSessionImageRelativeURL(ownerID, i, img.ContentHash())
 		}
 		out = append(out, Attachment{Type: "image", URL: url, Name: img.Name, Width: img.Width, Height: img.Height})
 	}
 	return out
-}
-
-// imageHash 与 api.projectSessionImages 同口径：去掉 data URL 前缀后取 SHA-256 的前 8 字节。
-func imageHash(data string) string {
-	raw := strings.TrimSpace(data)
-	if i := strings.Index(raw, ","); i != -1 {
-		raw = raw[i+1:]
-	}
-	sum := sha256.Sum256([]byte(raw))
-	return hex.EncodeToString(sum[:8])
 }
 
 // clipOneLine 折成一行并按字数截断。

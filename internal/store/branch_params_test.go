@@ -347,6 +347,7 @@ func TestParseSessionParamsPatch(t *testing.T) {
 	t.Run("永不开放的键被点名拒绝", func(t *testing.T) {
 		for _, key := range []string{
 			"profile", "profile_id", "Profile-ID", "auth_profile", "authorization", "credential", "credentials", "token", "secret", "password",
+			"auth_rules", "Auth-Rules", "auth_level", "auth_rev", "auth_custom", "custom_auth", "authorization_rules",
 			"directory", "project_directory", "dir", "host", "host_id", "host_name", "terminal", "terminal_exec",
 			"launch", "expose", "expose_preset", "params", "parent", "parent_workflow_id", "workflow_id", "strict_wrapup",
 		} {

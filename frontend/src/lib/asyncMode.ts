@@ -11,6 +11,8 @@ export interface AsyncModeSummary {
   label: string
   /** 补充说明：这个状态意味着什么、下一步怎么办。 */
   detail: string
+  /** 降级且与 hook 有关时的排查提示（项目里没装 hook，或主机的 agent 已换成 Grok）；其余状态没有。 */
+  hint?: string
   /**
    * 开关能不能点：状态加载出来之后永远能点（#271 起，开启不再要求先收到 hook——没收到时开着只是「等待 hook 接入」，
    * hook 出现后自动生效）；只有还没取到状态时点不了。
@@ -40,6 +42,7 @@ export function summarizeAsyncMode(view: AsyncModeView | null | undefined): Asyn
       state: 'degraded',
       label: waiting ? '已开启，等待 hook 接入' : '已开启，暂未生效',
       detail: view.reason_text || '编辑器 hook 暂未联通，当前按默认的逐条确认模式工作；hook 回来后自动生效。',
+      hint: view.reason_hint || undefined,
       canToggle,
     }
   }
@@ -56,9 +59,19 @@ export function summarizeAsyncMode(view: AsyncModeView | null | undefined): Asyn
   }
 }
 
-/** 异步生效时阶段滑块让位给授权档位：阶段提示词在异步模式里不再注入。 */
+/**
+ * 界面按哪种形态摆（#421）：只看用户的开关，不看编辑器 hook 此刻在不在线。
+ * 以前用 `effective`（开关开着 且 hook 60 分钟内出现过）：智能体一离线，输入区就从异步形态（收尾门、授权）掉回同步形态
+ * （阶段滑块、等待倒计时），来回跳；用户开着异步，界面就该一直是异步的样子。hook 暂时不在线只是「现在有没有生效」这条事实，
+ * 由状态说明（summarizeAsyncMode）如实写出，不再改变整个输入区的形态。回执里给智能体的 mode: async / sync 仍由服务端按 hook 判断，不受这里影响。
+ */
+export function asyncSwitchOn(view: AsyncModeView | null | undefined): boolean {
+  return !!view?.enabled
+}
+
+/** 开关开着时阶段滑块让位给收尾门与授权：阶段提示词在异步模式里不再注入。 */
 export function showPhaseSlider(view: AsyncModeView | null | undefined): boolean {
-  return !view?.effective
+  return !asyncSwitchOn(view)
 }
 
 export function levelLabel(level: string): string {
@@ -70,20 +83,6 @@ export function levelLabel(level: string): string {
     default:
       return level
   }
-}
-
-/** 工具栏上授权档位小标签的文字。 */
-export function profileChipText(view: AsyncModeView | null | undefined): string {
-  const p = view?.profile
-  if (!p) return '授权档位'
-  return `授权：${p.name}`
-}
-
-/** 悬停说明：档位名、等级与规则全文。 */
-export function profileChipTitle(view: AsyncModeView | null | undefined): string {
-  const p = view?.profile
-  if (!p) return ''
-  return `授权档位「${p.name}」（${p.level} ${levelLabel(p.level)}）\n${p.rules}`
 }
 
 /** 档位下拉里一项的文字：默认档位带标记。 */
@@ -131,7 +130,7 @@ export interface TaskUpdateCard {
   title: string
   /** 这次更新之后任务所处的状态（给徽标着色）：有状态变化取变化后的，否则取任务现在的状态。 */
   state: string
-  /** 动词：新建 / 进行中 / 验证中 / 已完成 / 已搁置 / 待办 / 进展（只更新了进度或备注）。 */
+  /** 动词：新建 / 评审 / 进行中 / 验证中 / 已完成 / 已搁置 / 待办 / 进展（只更新了进度或备注）。 */
   verb: string
   /** 这次更新写下的文字（进度 / 备注 / 结论）；没有内容时为空串。 */
   text: string
@@ -141,10 +140,12 @@ export interface TaskUpdateCard {
 
 const STATE_VERB: Record<string, string> = {
   todo: '待办',
+  user_review: '评审',
   doing: '进行中',
   review: '验证中',
   done: '已完成',
   shelved: '已搁置',
+  abandoned: '已废弃',
 }
 
 function ms(v: string | undefined): number {

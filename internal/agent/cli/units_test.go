@@ -190,3 +190,80 @@ func TestRenderLaunchdPlist(t *testing.T) {
 		t.Errorf("未指定日志路径时不应写入 StandardOutPath: %v", err)
 	}
 }
+
+// plistStrings 取出 plist 里所有 <string> 的内容（按出现顺序）。
+func plistStrings(t *testing.T, plist string) []string {
+	t.Helper()
+	dec := xml.NewDecoder(strings.NewReader(plist))
+	dec.Strict = true
+	var out []string
+	inString := false
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			return out
+		}
+		if err != nil {
+			t.Fatalf("plist 不是良构的 XML: %v\n%s", err, plist)
+		}
+		switch v := tok.(type) {
+		case xml.StartElement:
+			inString = v.Name.Local == "string"
+		case xml.EndElement:
+			inString = false
+		case xml.CharData:
+			if inString {
+				out = append(out, string(v))
+			}
+		}
+	}
+}
+
+// 升级器的一次性任务（#338 / M5 切片 C）：载入即运行一次，退出后不能被 launchd 再拉起——
+// 否则升级结束后升级器会一遍遍地重新执行。常驻服务的 plist 则必须保持 KeepAlive 与节流不变。
+func TestRenderLaunchdUpdaterPlistRunsOnceAndIsNeverRelaunched(t *testing.T) {
+	argv := []string{"/usr/local/bin/relaymesh-agent", "updater", "run", "--data-dir", "/var/lib/relay mesh & co", "--log-file", "/var/lib/relay mesh & co/updater.log"}
+	plist, err := renderLaunchdUpdaterPlist(launchdUpdaterLabel, argv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	strs := plistStrings(t, plist)
+	if len(strs) != len(argv)+1 || strs[0] != launchdUpdaterLabel || strings.Join(strs[1:], "|") != strings.Join(argv, "|") {
+		t.Fatalf("标签之后应依次是原样的参数（含需要转义的字符）: %q", strs)
+	}
+	if launchdUpdaterLabel == launchdLabel || !strings.HasPrefix(launchdUpdaterLabel, launchdLabel+".") {
+		t.Fatalf("升级器的标签必须是另一个任务（否则会载入失败或顶掉 Agent 自己）: %q vs %q", launchdUpdaterLabel, launchdLabel)
+	}
+	for _, want := range []string{"<key>RunAtLoad</key>\n\t<true/>", "<key>KeepAlive</key>\n\t<false/>"} {
+		if !strings.Contains(plist, want) {
+			t.Errorf("一次性任务的 plist 缺少 %q:\n%s", want, plist)
+		}
+	}
+	for _, bad := range []string{"<key>KeepAlive</key>\n\t<true/>", "ThrottleInterval", "StandardOutPath", "StandardErrorPath"} {
+		if strings.Contains(plist, bad) {
+			t.Errorf("一次性任务的 plist 不该有 %q（日志由升级器自己的 --log-file 负责）:\n%s", bad, plist)
+		}
+	}
+	if _, err := renderLaunchdUpdaterPlist(launchdUpdaterLabel, []string{"relative"}); err == nil {
+		t.Error("相对路径必须被拒绝")
+	}
+	if _, err := renderLaunchdUpdaterPlist(launchdUpdaterLabel, []string{"/bin/x", "a\x01b"}); err == nil {
+		t.Error("控制字符必须被拒绝")
+	}
+}
+
+func TestRenderLaunchdPlistOfTheServicesKeepsThemAliveAndThrottled(t *testing.T) {
+	for name, render := range map[string]func([]string, string) (string, error){
+		"Agent": renderLaunchdPlist, "会话守护进程": renderLaunchdHolderPlist,
+	} {
+		plist, err := render([]string{"/usr/local/bin/relaymesh-agent", "run"}, "/var/log/x.log")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{"<key>RunAtLoad</key>\n\t<true/>", "<key>KeepAlive</key>\n\t<true/>", "<key>ThrottleInterval</key>\n\t<integer>5</integer>", "<key>StandardOutPath</key>"} {
+			if !strings.Contains(plist, want) {
+				t.Errorf("%s：常驻服务的 plist 缺少 %q:\n%s", name, want, plist)
+			}
+		}
+	}
+}

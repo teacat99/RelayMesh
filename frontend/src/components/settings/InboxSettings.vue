@@ -4,13 +4,13 @@ import { toast } from 'vue-sonner'
 import { AlertTriangle, MessageSquareDashed } from 'lucide-vue-next'
 import { useSessionStore } from '@/stores/session'
 import type { InboxConfig } from '@/api/types'
-import { layersSummary } from '@/lib/inbox'
+import { RETENTION_PRESETS, layersSummary, retentionLabel, validRetentionHours } from '@/lib/inbox'
 
 // 追加指令收件箱的手动开关：总开关 + 三层发现机制各自的开关。每个开关点一下就保存，立即对所有页面与新的 MCP 调用生效
 // （提示词条款例外：它写在 MCP 会话建立时下发的指引里，对新建立的连接生效）。
 
 const sessionStore = useSessionStore()
-const busy = ref<keyof InboxConfig | null>(null)
+const busy = ref<keyof InboxConfig | 'retention_hours' | null>(null)
 const loadFailed = ref(false)
 
 const cfg = computed(() => sessionStore.inboxConfig)
@@ -57,6 +57,52 @@ async function toggle(key: keyof InboxConfig) {
   } finally {
     busy.value = null
   }
+}
+
+// ---- 保留期（Q257 c）：还没被智能体确认的追加保留多久，超过就标为「已过期」 ----
+const retentionDefault = computed(() => cfg.value?.retention_default_hours ?? 168)
+const retentionMax = computed(() => cfg.value?.retention_max_hours ?? 2160)
+const retentionHours = computed(() => cfg.value?.retention_hours ?? retentionDefault.value)
+const customOpen = ref(false)
+const customHours = ref<number | string>(24)
+// 下拉的当前值：常用档位用它的小时数；其余（或点了「自定义」）是 'custom'
+const retentionSelect = computed(() =>
+  customOpen.value || !RETENTION_PRESETS.some(p => p.hours === retentionHours.value) ? 'custom' : String(retentionHours.value),
+)
+const retentionCustomNote = computed(() => (retentionSelect.value === 'custom' ? `当前：${retentionLabel(retentionHours.value)}` : ''))
+
+async function saveRetention(hours: number) {
+  if (busy.value) return
+  if (!validRetentionHours(hours, retentionMax.value)) {
+    toast.error(`保留期要在 1 小时到 ${retentionLabel(retentionMax.value)}（${retentionMax.value} 小时）之间；填 0 表示永不过期`)
+    return
+  }
+  busy.value = 'retention_hours'
+  try {
+    await sessionStore.updateInboxConfig({ retention_hours: hours })
+    customOpen.value = false
+    toast.success(hours === 0 ? '追加将不再过期' : `追加保留期已改为 ${retentionLabel(hours)}`)
+  } catch (err: any) {
+    toast.error('保存失败：' + (err?.response?.data?.error || err?.message || err))
+  } finally {
+    busy.value = null
+  }
+}
+
+function onRetentionSelect(e: Event) {
+  const v = (e.target as HTMLSelectElement).value
+  if (v === 'custom') {
+    customOpen.value = true
+    customHours.value = retentionHours.value > 0 ? retentionHours.value : 24
+    return
+  }
+  customOpen.value = false
+  void saveRetention(Number(v))
+}
+
+function saveCustomRetention() {
+  const n = typeof customHours.value === 'number' ? customHours.value : Number(String(customHours.value).trim())
+  void saveRetention(n)
 }
 
 onMounted(load)
@@ -131,6 +177,51 @@ onMounted(load)
             <div class="w-3.5 h-3.5 rounded-full bg-white transition-transform" :class="cfg[layer.key] ? 'translate-x-3.5' : 'translate-x-0'"></div>
           </div>
         </button>
+      </div>
+
+      <!-- 保留期（Q257 c） -->
+      <div class="p-2.5 rounded-xs border border-border/70 bg-background/70 space-y-2 font-mono" data-testid="inbox-retention">
+        <div class="space-y-0.5">
+          <div class="text-xs font-semibold text-foreground">未被确认的追加保留多久</div>
+          <div class="text-[10px] text-muted-foreground leading-relaxed">
+            追加发出后超过这个时间、智能体仍没有确认，就标为「已过期」、不再送达（默认 7 天；范围 1 小时 ~ 90 天，选「永不过期」则一直保留）。
+            还没被智能体读到的追加，距过期不到 24 小时时会在会话里亮黄色提示；过期之后可以在那条追加上点「重新排队」再发一次。
+            改短会让更早的追加立刻过期；改长不会让已经过期的恢复（需要的话用「重新排队」）。
+          </div>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <select
+            :value="retentionSelect"
+            :disabled="busy !== null"
+            class="h-7 rounded-xs border border-border bg-background px-2 text-[11px] text-foreground disabled:opacity-60"
+            data-testid="inbox-retention-select"
+            @change="onRetentionSelect"
+          >
+            <option v-for="p in RETENTION_PRESETS" :key="p.hours" :value="String(p.hours)">{{ p.label }}</option>
+            <option value="custom">自定义（小时）…</option>
+          </select>
+          <template v-if="retentionSelect === 'custom'">
+            <input
+              v-model="customHours"
+              type="number"
+              min="0"
+              :max="retentionMax"
+              step="1"
+              class="h-7 w-24 rounded-xs border border-border bg-background px-2 text-[11px] text-foreground"
+              data-testid="inbox-retention-custom"
+              @keydown.enter.prevent="saveCustomRetention"
+            />
+            <button
+              type="button"
+              class="h-7 cursor-pointer rounded-xs border border-primary/40 bg-primary/10 px-2.5 text-[11px] text-foreground transition-colors hover:bg-primary/20 disabled:opacity-60"
+              :disabled="busy !== null"
+              data-testid="inbox-retention-save"
+              @click="saveCustomRetention"
+            >保存</button>
+            <span class="text-[10px] text-muted-foreground">1 ~ {{ retentionMax }} 小时，0 = 永不过期{{ retentionCustomNote ? ' · ' + retentionCustomNote : '' }}</span>
+          </template>
+          <span v-else class="text-[10px] text-muted-foreground" data-testid="inbox-retention-current">当前：{{ retentionLabel(retentionHours) }}</span>
+        </div>
       </div>
 
       <p class="text-[10px] font-mono text-muted-foreground" data-testid="inbox-settings-summary" :data-mode="summary.mode">当前生效：{{ summary.text }}</p>

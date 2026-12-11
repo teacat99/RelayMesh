@@ -64,8 +64,9 @@ export const useAuthStore = defineStore('auth', () => {
       authRequired.value = res.data.auth_required
       mcpAuthRequired.value = res.data.mcp_auth_required
       projectId.value = res.data.project_id || 'default'
-      hostName.value = res.data.host_name || ''
-      currentUsername.value = res.data.current_username || 'admin'
+      // 用户名与主机名只对带有效登录令牌的请求返回（#366）：匿名状态里没有这两个字段时保留已知的值，不要重置成默认。
+      hostName.value = res.data.host_name ?? hostName.value
+      currentUsername.value = res.data.current_username || currentUsername.value
       isCustomized.value = !!res.data.is_customized
       version.value = res.data.version || ''
       runMode.value = parseRunMode(res.data.run_mode)
@@ -113,6 +114,8 @@ export const useAuthStore = defineStore('auth', () => {
         showLoginModal.value = false
         isLocked.value = false
         if (countdownInterval) clearInterval(countdownInterval)
+        // 页面打开时的状态请求是匿名的，用户名 / 主机名要带着刚拿到的令牌再取一次（#366：匿名状态不再返回它们）。
+        void checkAuthStatus()
         return true
       } else if (!res.data.auth_required) {
         isAuthenticated.value = true

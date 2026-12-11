@@ -13,20 +13,31 @@ import (
 //   - 状态绑定智能体自己的开发流程（#110）：开发中 → 验证中（回归 / e2e / 热更冒烟）→ 验证通过后由智能体直接置「已完成」，
 //     结论里写明怎么验证的；用户不再逐条点头确认，发现问题直接在会话里说，或在任务上点「改进需求」。
 
-// 任务状态。主线：待办 → 进行中 → 验证中 → 已完成；「已搁置」是旁支，随时可以回到主线。
-// review 这个存储值沿用旧名（数据库里已有大量记录），界面与回执里叫「验证中」。
+// 任务状态。主线：待办 → 评审 → 进行中 → 验证中 → 已完成；「已搁置」是旁支，随时可以回到主线；「已废弃」是终点，决定不做了。
+//
+//   - review 这个存储值沿用旧名（数据库里已有大量记录），界面与回执里叫「验证中」（智能体自己在跑回归 / e2e / 冒烟，会挡收尾）；
+//   - user_review（界面叫「评审」，#325）是停在「等用户评审 / 拍板」：方案待批、结果待验收、要用户在场的操作。
+//     它和「已搁置」一样不挡收尾（等的确认卡被答复而没人接着做时才挡，#376），但含义相反——搁置是「决定先不做 / 等外部长期条件」，评审是「球在用户手里」，
+//     所以要写明在等什么（确认卡 Q<N> 或具体条件）、在概览与回执里被点名、网页上排在进行中前面，答复来了没人接也会被提醒。
+//     存储值刻意不叫 review 的近义词，避免与「验证中」混淆；字符串取值，不需要改库。
+//   - shelved（暂缓 / 已搁置）必须写明「怎么回来」（#424）：前置（blocked_by）、「不早于」（not_before）或一句话的恢复条件（resume_when）至少一项，
+//     见 HasResumePath；这样暂缓的任务不会无限堆积，条件满足了概览与回执会点名「可恢复」，只有文字条件的放久了点名「该复评」。
+//   - abandoned（已废弃，#424）是「决定不做了、不再恢复」：和已完成一样要写结论（为什么不做 / 被什么取代），任务从队列、进度分母与收尾门里消失，
+//     默认在任务页折叠；想重做就把它置回待办。它不是删除：时间线与结论照旧保留。等它的任务不会被悄悄放行，而是被点名「前置已废弃」。
 const (
-	WorkStateTodo    = "todo"
-	WorkStateDoing   = "doing"
-	WorkStateReview  = "review"
-	WorkStateDone    = "done"
-	WorkStateShelved = "shelved"
+	WorkStateTodo       = "todo"
+	WorkStateUserReview = "user_review"
+	WorkStateDoing      = "doing"
+	WorkStateReview     = "review"
+	WorkStateDone       = "done"
+	WorkStateShelved    = "shelved"
+	WorkStateAbandoned  = "abandoned"
 )
 
 // WorkStates 按看板列顺序列出全部状态。
-var WorkStates = []string{WorkStateTodo, WorkStateDoing, WorkStateReview, WorkStateDone, WorkStateShelved}
+var WorkStates = []string{WorkStateTodo, WorkStateUserReview, WorkStateDoing, WorkStateReview, WorkStateDone, WorkStateShelved, WorkStateAbandoned}
 
-// 指派后的接取状态（WorkItem.ClaimState）。空串 = 没有指派。状态机本身不加新状态（todo / doing / review / done / shelved），
+// 指派后的接取状态（WorkItem.ClaimState）。空串 = 没有指派。状态机本身不加新状态（todo / user_review / doing / review / done / shelved / abandoned），
 // 「已交付待验收」就是有协作指派的任务停在 review。
 const (
 	WorkClaimOffered  = "offered"  // 已派未接
@@ -109,18 +120,27 @@ const (
 	WorkProgressMax    = 500
 	WorkConclusionMax  = 400
 	WorkNoteMax        = 500
+	// WorkResumeWhenMax 是暂缓任务「恢复条件」那一句话的上限（#424）：写外部条件（如「有 Mac 环境」），不是进展。
+	WorkResumeWhenMax = 300
+	// WorkShelvedReviewAfterDays：只有文字恢复条件的暂缓任务放了这么多天没人动，概览与回执点名「该复评」（#424）：
+	// 文字条件没人替你盯，久了要有人再看一眼——条件还在就留着，不在了就恢复，不会回来就废弃。
+	WorkShelvedReviewAfterDays = 30
 	// WorkImproveMax 是「发起改进需求」的正文上限：它会连同「改进需求：」前缀一起写进时间线（≤ WorkNoteMax）。
 	WorkImproveMax = 450
 	WorkLabelMax   = 24
 	WorkLabelsMax  = 8
 	WorkRefMax     = 200
 	WorkRefsMax    = 10
+	// WorkBlockedByMax 是一个任务最多等多少个前置（#330 R2）；多于这个数通常说明任务该拆，而不是该多挂几个前置。
+	WorkBlockedByMax = 10
+	// WorkDueSoonWindow：距截止不到这么久（且还没过）算「临近」。固定值，不做成设置：太多旋钮反而没人调。
+	WorkDueSoonWindow = 24 * time.Hour
 	// WorkUpdatesKeep 是每个任务保留的最近进展条数；更早的会被新条目挤掉。
 	WorkUpdatesKeep = 20
 	// WorkFlipMergeMinutes：同一个人在这么多分钟之内把状态改了又改回去，时间线上这两次改动互相抵消、不留记录
 	// （误点后改回来的操作不算进展）；超过这个时间的反复属于真实的重开 / 重新确认，照常记录。
 	WorkFlipMergeMinutes = 30
-	// WorkCompactAfterDays：任务关闭（已完成 / 已搁置）超过这么多天后，进展时间线被压缩掉，只保留结论与引用。
+	// WorkCompactAfterDays：任务关闭（已完成 / 已搁置 / 已废弃）超过这么多天后，进展时间线被压缩掉，只保留结论与引用。
 	WorkCompactAfterDays = 90
 	// WorkConclusionFallback 压缩时若没有结论，从最新进度截取多少字作为结论。
 	WorkConclusionFallback = 300
@@ -152,7 +172,7 @@ type WorkItem struct {
 	// Conclusion 是 1–3 行的结论，任务收尾时写；时间线被压缩后它是唯一保留下来的「做完了什么」。
 	Conclusion string      `gorm:"type:text" json:"conclusion"`
 	Refs       StringArray `gorm:"type:text" json:"refs"`
-	// ParentID 指向「批次」任务，只允许一层嵌套。
+	// ParentID 指向「父任务」，只允许一层嵌套（父任务 / 子任务两级，不做多层，#424）。
 	ParentID *uint `gorm:"index" json:"parent_id,omitempty"`
 	// ModuleID 指向规划树上的模块或功能（work_modules）；为空表示「未归类」。
 	ModuleID *uint `gorm:"index" json:"module_id,omitempty"`
@@ -180,21 +200,100 @@ type WorkItem struct {
 	// 只加一个可空列；旧版本二进制不认识它、直接忽略，回滚不受影响。不对外返回。
 	OfferRemindedAt *time.Time `json:"-"`
 
+	// 计划字段（#330 R2）：回答「什么时候该做完 / 最早什么时候能开工 / 在等谁」。三列都可空、默认空：空 = 与以前完全一样；
+	// 旧版本二进制不认识它们、直接忽略，回滚不受影响。
+	// 它们是计划信息而不是进展：单独改它们不动 updated_at、不写时间线（否则久无进展的任务一调截止日就不再被追踪块点名）；
+	// 带 note 一起写才走普通更新。逾期 / 临近 / 等待 / 被阻塞 / 可开工都是读出来时按「现在」现算的，不落库（见 ApplySchedule）。
+	DueAt     *time.Time `json:"due_at,omitempty"`     // 截止时间
+	NotBefore *time.Time `json:"not_before,omitempty"` // 不早于：到点之前不必开工
+	// BlockedBy 是前置，本任务要等它们先满足：「#12」= 同一张板上的任务 #12 已完成；「Q23」= 创建本任务的工作流的确认项 Q23 已有结果（不再待答）。
+	BlockedBy StringArray `gorm:"type:text" json:"blocked_by,omitempty"`
+	// ResumeWhen 是暂缓任务的「恢复条件」：一句话写清「等什么才回来」（如「有 Mac 环境」「用户答复 Q12」），≤ WorkResumeWhenMax 字（#424）。
+	// 暂缓必须至少有一条回来的路（见 HasResumePath）：前置 / 「不早于」是机器能盯的结构化条件，这一句是机器盯不了、靠人复评的文字条件。
+	// 只加一个可空文本列、默认空：旧版本二进制不认识它、直接忽略，回滚不受影响。和计划字段一样，单独改它不算进展（不动 updated_at、不写时间线）。
+	ResumeWhen string `gorm:"type:text" json:"resume_when,omitempty"`
+
 	// 以下字段不落库，由查询按需填充。
-	Updates     []WorkItemUpdate  `gorm:"-" json:"updates,omitempty"`
-	Sessions    []WorkItemSession `gorm:"-" json:"sessions,omitempty"`
-	ChildTotal  int               `gorm:"-" json:"child_total,omitempty"`
-	ChildDone   int               `gorm:"-" json:"child_done,omitempty"`
-	SessionNum  int               `gorm:"-" json:"session_count,omitempty"`
-	ParentTitle string            `gorm:"-" json:"parent_title,omitempty"`
-	ParentSeq   int               `gorm:"-" json:"parent_seq,omitempty"`
+	Updates  []WorkItemUpdate  `gorm:"-" json:"updates,omitempty"`
+	Sessions []WorkItemSession `gorm:"-" json:"sessions,omitempty"`
+	// ChildTotal / ChildDone 是子任务的计数，不含已废弃的（#424：废弃的不进进度分母）；ChildAbandoned 单独给出废弃的个数，界面据此写「另有 N 个已废弃」。
+	ChildTotal     int `gorm:"-" json:"child_total,omitempty"`
+	ChildDone      int `gorm:"-" json:"child_done,omitempty"`
+	ChildAbandoned int `gorm:"-" json:"child_abandoned,omitempty"`
+	// BlockedAbandoned 是前置里已被废弃的任务（写法同 BlockedBy）：等它的任务不会被悄悄放行，需要改前置或一并废弃（#424）。
+	BlockedAbandoned []string `gorm:"-" json:"blocked_abandoned,omitempty"`
+	SessionNum       int      `gorm:"-" json:"session_count,omitempty"`
+	ParentTitle      string   `gorm:"-" json:"parent_title,omitempty"`
+	ParentSeq        int      `gorm:"-" json:"parent_seq,omitempty"`
 	// ModulePath 是所属模块的完整路径（终端/历史日志）；未归类时为空。
 	ModulePath string `gorm:"-" json:"module,omitempty"`
 	// ProgressPct / ProgressFrom 是进度条上的取值与来源（explicit / children / state），见 EffectivePercent。
 	ProgressPct  int    `gorm:"-" json:"progress_pct"`
 	ProgressFrom string `gorm:"-" json:"progress_from,omitempty"`
+	// 计划字段的派生状态（#330 R2，读出来时按「现在」现算，见 ApplySchedule）；已关闭的任务全部为空。
+	// DueState：overdue = 已过截止，soon = 距截止不到 WorkDueSoonWindow；DueInSec 是距截止的秒数（过了为负）。
+	DueState string `gorm:"-" json:"due_state,omitempty"`
+	DueInSec *int64 `gorm:"-" json:"due_in_sec,omitempty"`
+	// Waiting：设置了「不早于」而且还没到点。
+	Waiting bool `gorm:"-" json:"waiting,omitempty"`
+	// BlockedOn 是还没满足的前置（写法同 BlockedBy、保持顺序）；前置已完成 / 已有结果、或引用的对象已不存在时不算。
+	BlockedOn []string `gorm:"-" json:"blocked_on,omitempty"`
+	// Ready：任务还在待办、设置过「不早于」或前置、而且现在全部满足 —— 可以开工了。没设过任何计划条件的任务不会是 Ready。
+	Ready bool `gorm:"-" json:"ready,omitempty"`
 	// SessionCtx 只在按会话查询（WorkItemFilter.SessionID）时填充：这个会话对这条任务做了什么。
 	SessionCtx *WorkItemSessionCtx `gorm:"-" json:"session_ctx,omitempty"`
+	// Queue 是队列视图里的位置与理由（#378，见 BuildWorkQueue）：只在请求队列视图（GET /work-items?queue=1）时填充，
+	// 平常的响应里没有这个字段，与以前逐字节一致；不落库。
+	Queue *WorkQueueEntry `gorm:"-" json:"queue,omitempty"`
+	// 以下三个标记只在「瘦身」清单里才会是 true（#365 S1，见 Slim）：这一项在清单里被省略 / 截短了，完整内容按编号去取详情
+	// （GET /work-items/:id）。完整形态的响应里它们一律不出现，与以前逐字节一致。
+	DescriptionOmitted  bool `gorm:"-" json:"description_omitted,omitempty"`
+	ProgressTruncated   bool `gorm:"-" json:"progress_truncated,omitempty"`
+	ConclusionTruncated bool `gorm:"-" json:"conclusion_truncated,omitempty"`
+}
+
+// WorkItemSlimTextRunes 是瘦身清单里 progress / conclusion 保留的字数（#365 S1）：够一行预览（任务行、会话页的任务标签）用，
+// 更长的部分在详情里看。截断后补一个「…」，所以结果最多比这个数多 1 个字符。
+const WorkItemSlimTextRunes = 140
+
+// Slim 把任务压成「清单用的瘦身形态」（#365 S1，GET /work-items?slim=1）：
+//   - description 清空，原来有内容的话 DescriptionOmitted 置位；
+//   - progress / conclusion 超过 WorkItemSlimTextRunes 个字就截断并补「…」，对应的 *Truncated 置位；没超的原样保留。
+//
+// 会话页每切一次工作流都要取整张任务表（生产上最重的工作流约 1.2 MB 解压前），其中说明 / 进度 / 结论占六成，而那一页一条都不展示它们
+// （点开任务才取详情）。瘦身只发生在「响应副本」上：调用方必须是刚从库里读出来、只用来序列化的那一份，
+// 绝不能把瘦身后的任务再写回库（会把说明清掉）。幂等：对已经瘦身过的任务再调一次不会改变任何内容，标记也不会被清掉。
+func (w *WorkItem) Slim() {
+	if w.Description != "" {
+		w.Description = ""
+		w.DescriptionOmitted = true
+	}
+	if s, cut := clipRunes(w.Progress, WorkItemSlimTextRunes); cut {
+		w.Progress, w.ProgressTruncated = s, true
+	}
+	if s, cut := clipRunes(w.Conclusion, WorkItemSlimTextRunes); cut {
+		w.Conclusion, w.ConclusionTruncated = s, true
+	}
+}
+
+// clipRunes 按字（不是字节）截断：超过 max 个字时取前 max 个字并补「…」，返回是否截过。
+// 对自己的产物再截一次得到同一个字符串（前 max 个字不变、末尾仍是「…」），所以 Slim 是幂等的。
+func clipRunes(s string, max int) (string, bool) {
+	if max <= 0 || len(s) <= max { // 字节数不超过 max，字数一定不超过
+		return s, false
+	}
+	n := 0
+	cutAt := -1
+	for i := range s {
+		if n == max {
+			cutAt = i
+		}
+		n++
+	}
+	if n <= max {
+		return s, false
+	}
+	return s[:cutAt] + "…", true
 }
 
 // WorkItemSessionCtx 描述「某个会话」与「某条任务」的关系，供会话页的「本对话的任务」展示。
@@ -219,8 +318,14 @@ type WorkItemSessionLink struct {
 	WorkItemSessionCtx
 }
 
-// IsClosed 表示任务已离开主线（已完成或已搁置）。
+// IsClosed 表示任务已离开主线（已完成、已搁置或已废弃）。
 func (w *WorkItem) IsClosed() bool { return IsClosedWorkState(w.State) }
+
+// HasResumePath 表示任务写明了「怎么回来」：有前置、有「不早于」，或有一句文字恢复条件（#424）。
+// 进入暂缓状态必须满足它（写不出回来的路，就该废弃）；已经在暂缓里的旧任务不追溯，只在概览警告里点名。
+func (w *WorkItem) HasResumePath() bool {
+	return len(w.BlockedBy) > 0 || w.NotBefore != nil || strings.TrimSpace(w.ResumeWhen) != ""
+}
 
 // WorkItemUpdate 是时间线上的一条进展：一次状态变化、一段进度或一句备注。
 type WorkItemUpdate struct {
@@ -271,17 +376,29 @@ type WorkItemAlias struct {
 	CreatedAt     time.Time `json:"created_at"`
 }
 
-// IsClosedWorkState 判断状态是否已离开主线。
+// IsClosedWorkState 判断状态是否已离开主线（已完成、已搁置或已废弃）。
 func IsClosedWorkState(state string) bool {
-	return state == WorkStateDone || state == WorkStateShelved
+	return state == WorkStateDone || state == WorkStateShelved || state == WorkStateAbandoned
+}
+
+// IsParkedWorkState 判断任务是不是「停靠」着：暂缓（决定先不做）或评审（等用户拍板）。
+// 两者都不挡收尾，也都应当在进展里写明缘由；确认卡答复了却没人接着做时都会被点名、并挡住收尾直到有人处理（#232 D2 / #325 / #376）。
+func IsParkedWorkState(state string) bool {
+	return state == WorkStateShelved || state == WorkStateUserReview
 }
 
 var workStateAliases = map[string]string{
 	"todo": WorkStateTodo, "pending": WorkStateTodo, "待办": WorkStateTodo, "待处理": WorkStateTodo,
+	"user_review": WorkStateUserReview, "pending_review": WorkStateUserReview, "awaiting_review": WorkStateUserReview,
+	"评审": WorkStateUserReview, "评审中": WorkStateUserReview, "待评审": WorkStateUserReview, "待拍板": WorkStateUserReview,
+	"等你": WorkStateUserReview, "等用户": WorkStateUserReview,
 	"doing": WorkStateDoing, "in_progress": WorkStateDoing, "inprogress": WorkStateDoing, "进行中": WorkStateDoing, "进行": WorkStateDoing,
 	"review": WorkStateReview, "验证中": WorkStateReview, "验证": WorkStateReview, "待确认": WorkStateReview, "待验收": WorkStateReview,
 	"done": WorkStateDone, "completed": WorkStateDone, "complete": WorkStateDone, "已完成": WorkStateDone, "完成": WorkStateDone,
 	"shelved": WorkStateShelved, "blocked": WorkStateShelved, "paused": WorkStateShelved, "已搁置": WorkStateShelved, "搁置": WorkStateShelved,
+	"暂缓": WorkStateShelved, "已暂缓": WorkStateShelved,
+	"abandoned": WorkStateAbandoned, "dropped": WorkStateAbandoned, "cancelled": WorkStateAbandoned, "canceled": WorkStateAbandoned, "wontfix": WorkStateAbandoned,
+	"已废弃": WorkStateAbandoned, "废弃": WorkStateAbandoned, "已取消": WorkStateAbandoned, "取消": WorkStateAbandoned,
 }
 
 // NormalizeWorkState 把状态规整成标准 id（接受中文名与常见英文别名）；无法识别时返回空串。

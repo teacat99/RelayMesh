@@ -1,15 +1,20 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import type { FeedbackSession } from '../api/types'
+import { isStaleIncoming, mergeSessionPatch } from '../utils/sessionSync'
 import {
   KEY_NOTICE_BADGE_TEXT,
+  KEY_NOTICE_TOLD_TEXT,
   isAckedKeyNotice,
+  isAgentToldKeyNotice,
   isKeyNotice,
   isUnackedKeyNotice,
   keyNoticeAckedText,
+  keyNoticeAckedTitle,
   keyNoticeBarText,
   keyNoticeCountOf,
   keyNoticeEntryKey,
+  keyNoticeToldSuffix,
   mergeKeyNoticeCounts,
   patchKeyNoticeCount,
   unackedKeyNotices,
@@ -77,6 +82,49 @@ describe('重点通知的文字（#275）', () => {
     assert.equal(keyNoticeAckedText('10:32'), '已确认 · 10:32')
     assert.equal(keyNoticeAckedText('  '), '已确认')
     assert.equal(keyNoticeEntryKey('sess-abc'), 'notice-sess-abc', '必须与 PreviewMessageList 里拼条目的键一致')
+  })
+})
+
+describe('静默确认回执：智能体已知晓（#377）', () => {
+  const acked = { kind: 'notice', notice_level: 'key', status: 'completed', acked_at: '2026-10-27T10:05:00Z' } as const
+
+  it('已知晓 = 已确认且带 ack_told_at；没确认、普通通知、空值都不算', () => {
+    assert.equal(isAgentToldKeyNotice({ ...acked, ack_told_at: '2026-10-27T10:06:00Z' }), true)
+    assert.equal(isAgentToldKeyNotice(acked), false, '已确认但智能体还没读到：单勾')
+    assert.equal(isAgentToldKeyNotice({ kind: 'notice', notice_level: 'key', status: 'completed', ack_told_at: '2026-10-27T10:06:00Z' }), false, '没确认就谈不上已知晓（字段异常也不信）')
+    assert.equal(isAgentToldKeyNotice({ kind: 'notice', status: 'completed', acked_at: acked.acked_at, ack_told_at: '2026-10-27T10:06:00Z' }), false, '普通通知没有确认回执')
+    assert.equal(isAgentToldKeyNotice(null), false)
+    assert.equal(isAgentToldKeyNotice(undefined), false)
+  })
+
+  it('文字：后缀与悬停说明；没读到时说清它什么时候会读到，读到了声明不等于批准', () => {
+    assert.equal(KEY_NOTICE_TOLD_TEXT, '智能体已知晓')
+    assert.equal(keyNoticeToldSuffix(), '· 智能体已知晓')
+    assert.equal(keyNoticeAckedTitle(undefined, undefined), '')
+    assert.equal(keyNoticeAckedTitle('  ', '2026-10-27T10:06:00Z'), '', '没有确认时间就没有说明')
+    const untold = keyNoticeAckedTitle('2026-10-27T10:05:00Z', undefined)
+    assert.match(untold, /确认于 2026-10-27T10:05:00Z/)
+    assert.match(untold, /还没读到/)
+    assert.match(untold, /异步对话.*下一次调用工具.*静默/)
+    assert.match(untold, /同步对话不会告知/)
+    const told = keyNoticeAckedTitle('2026-10-27T10:05:00Z', '2026-10-27T10:06:00Z')
+    assert.match(told, /确认于 2026-10-27T10:05:00Z/)
+    assert.match(told, /智能体于 2026-10-27T10:06:00Z 读到/)
+    assert.match(told, /不等于批准/)
+    assert.doesNotMatch(told, /还没读到/)
+  })
+
+  it('告知后的广播补丁：updated_at 没变也不算陈旧，单勾翻成双勾，acked_at 保留；整行落后的补丁不把已知晓退回去', () => {
+    const local = sess({ session_id: 'k', kind: 'notice', notice_level: 'key', acked_at: acked.acked_at })
+    const incoming: FeedbackSession = { ...local, ack_told_at: '2026-10-27T10:06:00Z' }
+    assert.equal(isStaleIncoming(local, incoming), false, '确认与告知都不改 updated_at，等值不算陈旧，否则双勾永远翻不过来')
+    assert.equal(isAgentToldKeyNotice(local), false)
+    const merged = mergeSessionPatch(local, incoming)
+    assert.equal(isAgentToldKeyNotice(merged), true)
+    assert.equal(merged.acked_at, local.acked_at)
+    // 之后一个落后的整行快照（服务端 omitempty：没告知就没有这个键）补丁上来，已知晓的状态不会被退回去
+    const late = mergeSessionPatch(merged, { ...local })
+    assert.equal(isAgentToldKeyNotice(late), true)
   })
 })
 

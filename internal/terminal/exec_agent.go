@@ -63,6 +63,13 @@ type RunPage struct {
 	Running bool
 }
 
+// runReadWaiterFrames 是读 max 字节的请求需要的应答帧队列容量。加密输出一帧只带 RunFrameSize 字节明文（比明文应答帧
+// 的 MaxRunDataFrame 小得多），主机每次只交出一整帧：max 字节要 max/RunFrameSize 帧，起点不在帧边界时多一帧，
+// 开头 / 结尾两个区域各有一个短帧，再留一个给运行中的明文尾巴。容量不够时 deliver 会静默丢帧、读取卡到超时，所以宁多勿少。
+func runReadWaiterFrames(max int) int {
+	return max/termproto.RunFrameSize + 4
+}
+
 func (a *agentConn) registerRunRead(frames int) (uint32, *runReadWaiter, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -152,7 +159,7 @@ func (a *agentConn) readRun(ctx context.Context, id, stream string, off uint64, 
 	if max > termproto.MaxRunRead {
 		max = termproto.MaxRunRead
 	}
-	req, w, err := a.registerRunRead(max/termproto.MaxRunDataFrame + 4)
+	req, w, err := a.registerRunRead(runReadWaiterFrames(max))
 	if err != nil {
 		return nil, err
 	}
@@ -164,6 +171,8 @@ func (a *agentConn) readRun(ctx context.Context, id, stream string, off uint64, 
 
 	page := &RunPage{}
 	first := true
+	var sealed *sealedRunState
+	sb, _ := termproto.ParseStream(stream)
 	total := time.NewTimer(runReadTimeout)
 	defer total.Stop()
 	idle := time.NewTimer(runReadIdleTimeout)
@@ -178,19 +187,51 @@ func (a *agentConn) readRun(ctx context.Context, id, stream string, off uint64, 
 			if c == nil {
 				return nil, errRunReadProtocol
 			}
+			data, start, next := c.Data, c.Off, c.Next
+			sealedChunk := c.Flags&termproto.RunFlagSealed != 0
+			trimmed := false
+			if sealedChunk {
+				// 加密帧（#329 第 2 期）：主机只能整帧交出，解开后再裁成请求的范围。
+				if sealed == nil {
+					sealed = newSealedRunState(a.hub.opts.RecordKeeper, id, sb)
+				}
+				plain, err := sealed.open(c)
+				if err != nil {
+					return nil, err
+				}
+				data = plain
+				if first && start < off {
+					// 页起点按帧对齐、早于请求的偏移：裁掉前缀。
+					cut := off - start
+					if cut > uint64(len(data)) {
+						return nil, errRunReadProtocol
+					}
+					data, start = data[cut:], off
+				}
+				if room := max - len(page.Data); len(data) > room {
+					// 整帧可能超出请求的上限：只取需要的部分，游标停在取到的位置，调用方接着读就行。
+					if room < 0 {
+						room = 0
+					}
+					data = data[:room]
+					next = start + uint64(room)
+					trimmed = true
+				}
+			}
 			if first {
-				page.Off = c.Off
+				page.Off = start
 				first = false
 			}
-			page.Data = append(page.Data, c.Data...)
-			page.Next, page.Total = c.Next, c.Total
+			page.Data = append(page.Data, data...)
+			page.Next, page.Total = next, c.Total
 			page.Gap = page.Gap || c.Flags&termproto.RunFlagGap != 0
-			page.EOF = c.Flags&termproto.RunFlagEOF != 0
+			page.EOF = c.Flags&termproto.RunFlagEOF != 0 && !trimmed
 			page.Running = c.Flags&termproto.RunFlagRunning != 0
 			if len(page.Data) > max+termproto.MaxRunDataFrame {
 				return nil, errRunReadProtocol
 			}
-			if c.Flags&termproto.RunFlagLast != 0 {
+			if trimmed || c.Flags&termproto.RunFlagLast != 0 {
+				// 已经凑够了：后面的应答帧（若有）会被当作「请求已结束」丢弃。
 				return page, nil
 			}
 			if !idle.Stop() {

@@ -50,20 +50,24 @@ type WorkModule struct {
 }
 
 // WorkModuleStats 是节点上任务的汇总（顶层模块包含它下面各功能的任务）。
-// 只统计「叶子任务」（没有子任务的任务），批次任务本身不重复计入。
+// 只统计「叶子任务」（没有子任务的任务），父任务本身不重复计入。
+//
+// 已废弃的任务（#424）不计入 Total 与 Percent：完成度 = 完成 ÷（总数 − 废弃）；它们的个数单独放在 Abandoned 里。
 type WorkModuleStats struct {
-	Total   int `json:"total"`
-	Todo    int `json:"todo"`
-	Doing   int `json:"doing"`
-	Review  int `json:"review"`
-	Done    int `json:"done"`
-	Shelved int `json:"shelved"`
-	// Percent 是未搁置任务有效进度（见 EffectivePercent）的平均值；没有任务时为 0。
+	Total      int `json:"total"`
+	Todo       int `json:"todo"`
+	UserReview int `json:"user_review"` // 评审：等用户拍板，算未结束（#325）
+	Doing      int `json:"doing"`
+	Review     int `json:"review"`
+	Done       int `json:"done"`
+	Shelved    int `json:"shelved"`
+	Abandoned  int `json:"abandoned"`
+	// Percent 是未搁置、未废弃任务有效进度（见 EffectivePercent）的平均值；没有任务时为 0。
 	Percent int `json:"percent"`
 }
 
-// Open 是尚未结束的任务数（待办 + 进行中 + 验证中）。
-func (s WorkModuleStats) Open() int { return s.Todo + s.Doing + s.Review }
+// Open 是尚未结束的任务数（待办 + 评审 + 进行中 + 验证中）。
+func (s WorkModuleStats) Open() int { return s.Todo + s.UserReview + s.Doing + s.Review }
 
 // JoinModulePath 把模块名与功能名拼成路径。
 func JoinModulePath(parts ...string) string { return strings.Join(parts, WorkModulePathSep) }
@@ -84,7 +88,8 @@ func SplitModulePath(path string) []string {
 
 // EffectivePercent 是任务进度条上的取值（0–100）：
 //
-//	已完成 = 100；显式写过 percent 的用它；有子任务的按完成比例；否则由状态推导（待办 0 / 进行中 50 / 验证中 90 / 已搁置 0）。
+//	已完成 = 100；显式写过 percent 的用它；有子任务的按完成比例（childTotal 由调用方给，不含已废弃的子任务）；
+//	否则由状态推导（待办 0 / 评审 0 / 进行中 50 / 验证中 90 / 已搁置 0 / 已废弃 0）。
 //
 // derived 说明数值的来源：explicit（显式）/ children（子任务比例）/ state（状态推导，只适合画条、不适合当数字展示）。
 func EffectivePercent(state string, percent *int, childTotal, childDone int) (value int, derived string) {

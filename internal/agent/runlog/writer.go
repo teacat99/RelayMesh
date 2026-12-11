@@ -6,8 +6,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/teacat99/RelayMesh/v2/internal/recordcrypt"
 	"github.com/teacat99/RelayMesh/v2/internal/termproto"
 )
+
+// streamBytes 是两路输出的流编号，下标与 streamIdx 一致。
+var streamBytes = [2]byte{termproto.StreamStdout, termproto.StreamStderr}
 
 // streamState 是写入器里一路输出的状态。
 type streamState struct {
@@ -18,12 +22,16 @@ type streamState struct {
 	dirty   bool   // 结尾环里有尚未写入 .tail 文件的内容
 	first   []byte // 该路最前面的至多 RunInlineMax+1 字节：用来在结束时判断能否内联给 Hub
 	diskErr bool
+	// hs 是加密写盘时开头文件的加密状态（明文写盘时为 nil）。
+	hs *headSeal
 }
 
 // Writer 是一次运行的输出写入器，可被两路输出的读取协程并发使用。
 type Writer struct {
 	s   *Store
 	dir string
+	// enc 非空表示这次运行加密写盘（Begin 时的快照，之后不变）：开头 / 结尾文件与元信息里的敏感字段都只以密文落盘。
+	enc *recordcrypt.Recipient
 	// mem 表示这次运行只在内存里保留（磁盘写不下，见 Store.Begin）：没有目录与文件，
 	// 所有输出只进结尾环，元信息也不落盘。
 	mem bool
@@ -70,14 +78,12 @@ func (w *Writer) Write(stream byte, p []byte) uint64 {
 	rest := p
 	if !w.mem && st.headLen < int64(w.s.o.HeadBytes) {
 		n := int(min(int64(len(rest)), int64(w.s.o.HeadBytes)-st.headLen))
-		if st.file != nil && !st.diskErr {
-			if _, err := st.file.Write(rest[:n]); err != nil {
-				st.diskErr = true
-				w.s.o.Logf("写入运行输出失败（%s %s）: %v", w.meta.ID[:8], streamFile(stream), err)
-			}
-		}
+		w.appendHeadLocked(st, stream, rest[:n])
 		st.headLen += int64(n)
 		rest = rest[n:]
+		if st.headLen >= int64(w.s.o.HeadBytes) {
+			w.flushHeadLocked(st, stream) // 开头区域写满了：加密写盘时把没攒满一帧的尾巴作为最后一帧落盘
+		}
 	}
 	if len(rest) > 0 {
 		st.tail.write(rest)
@@ -97,6 +103,35 @@ func (w *Writer) Write(stream byte, p []byte) uint64 {
 	return start
 }
 
+// appendHeadLocked 把一段开头区域的输出写进开头文件。加密写盘时先攒成整帧，凑够才写（盘上不出现明文）。
+// 写盘失败不影响调用方（见 Write 的说明）。
+func (w *Writer) appendHeadLocked(st *streamState, stream byte, p []byte) {
+	if st.file == nil || st.diskErr {
+		return
+	}
+	var err error
+	if st.hs != nil {
+		err = st.hs.add(st.file, p)
+	} else {
+		_, err = st.file.Write(p)
+	}
+	if err != nil {
+		st.diskErr = true
+		w.s.o.Logf("写入运行输出失败（%s %s）: %v", w.meta.ID[:8], streamFile(stream), err)
+	}
+}
+
+// flushHeadLocked 把加密开头文件里没攒满一帧的尾巴写成最后一帧（明文写盘时没有事可做）。
+func (w *Writer) flushHeadLocked(st *streamState, stream byte) {
+	if st.hs == nil || st.file == nil || st.diskErr {
+		return
+	}
+	if err := st.hs.flush(st.file); err != nil {
+		st.diskErr = true
+		w.s.o.Logf("写入运行输出失败（%s %s）: %v", w.meta.ID[:8], streamFile(stream), err)
+	}
+}
+
 // Totals 返回两路输出到目前为止的总字节数。
 func (w *Writer) Totals() (out, errBytes int64) {
 	w.mu.Lock()
@@ -112,7 +147,7 @@ func (w *Writer) SetStarted(pid int, shell, cwd string, started time.Time) {
 	w.meta.Started = started.UnixMilli()
 	w.refreshStreamMetaLocked()
 	if !w.mem {
-		_ = writeMeta(w.dir, &w.meta)
+		_ = writeMeta(w.dir, &w.meta, w.enc)
 	}
 }
 
@@ -142,7 +177,7 @@ func (w *Writer) FlushTails() {
 	if w.metaDirty {
 		// 同时刷新元信息里的统计：崩溃后据此还原总量与「中间被丢弃了多少」。
 		w.refreshStreamMetaLocked()
-		_ = writeMeta(w.dir, &w.meta)
+		_ = writeMeta(w.dir, &w.meta, w.enc)
 		w.metaDirty = false
 	}
 }
@@ -156,7 +191,16 @@ func (w *Writer) flushTailsLocked(force bool) {
 		if st.tail.len() == 0 || (!st.dirty && !force) {
 			continue
 		}
-		if err := atomicWrite(filepath.Join(w.dir, name+".tail"), st.tail.bytes()); err != nil {
+		data := st.tail.bytes()
+		if w.enc != nil {
+			sealed, err := sealTailFile(*w.enc, w.meta.ID, streamBytes[i], data)
+			if err != nil {
+				w.s.o.Logf("加密运行输出结尾失败（%s %s）: %v", w.meta.ID[:8], name, err)
+				continue
+			}
+			data = sealed
+		}
+		if err := atomicWrite(filepath.Join(w.dir, name+".tail"), data); err != nil {
 			w.s.o.Logf("写入运行输出结尾失败（%s %s）: %v", w.meta.ID[:8], name, err)
 			continue
 		}
@@ -189,6 +233,7 @@ func (w *Writer) Finish(f Finish) Result {
 		w.closed = true
 		w.flushTailsLocked(true)
 		for i := range w.st {
+			w.flushHeadLocked(&w.st[i], streamBytes[i])
 			if w.st[i].file != nil {
 				_ = w.st[i].file.Close()
 				w.st[i].file = nil
@@ -214,7 +259,7 @@ func (w *Writer) Finish(f Finish) Result {
 		switch {
 		case w.mem:
 			w.s.keepInMemory(w)
-		case writeMeta(w.dir, &w.meta) != nil:
+		case writeMeta(w.dir, &w.meta, w.enc) != nil:
 			w.metaLost = true
 			w.s.keepInMemory(w)
 		default:
@@ -271,7 +316,8 @@ func (w *Writer) read(stream byte, off uint64, max int) (Page, error) {
 	if st.file == nil {
 		// 已 Finish：交回文件路径（调用方在注销之前拿到了写入器的极小窗口）。
 		sm := *w.meta.stream(stream)
-		return readRegions(&fileSource{dir: w.dir, name: streamFile(stream)}, sm.Total, sm.Head, sm.Tail, off, max, false)
+		src := &fileSource{dir: w.dir, name: streamFile(stream), sealed: w.enc != nil, head: sm.Head, tail: sm.Tail}
+		return readRegions(src, sm.Total, sm.Head, sm.Tail, off, max, false)
 	}
 	src := &liveSource{w: w, st: st, name: streamFile(stream)}
 	return readRegions(src, st.total, st.headLen, int64(st.tail.len()), off, max, true)
@@ -284,12 +330,27 @@ type liveSource struct {
 	name string
 }
 
-func (l *liveSource) readHead(off int64, n int) ([]byte, error) {
-	return readFileAt(filepath.Join(l.w.dir, l.name+".log"), off, n)
+func (l *liveSource) readHead(off int64, n int) (regionRead, error) {
+	path := filepath.Join(l.w.dir, l.name+".log")
+	hs := l.st.hs
+	if hs == nil {
+		return readRegionFile(path, termproto.RunKindHead, false, 0, off, n)
+	}
+	if off < hs.diskPlain {
+		// 已成帧落盘的部分：整帧密文原样交出（只有 Hub 解得开）。
+		return readRegionFile(path, termproto.RunKindHead, true, hs.diskPlain, off, n)
+	}
+	// 还没攒满一帧的尾巴只在内存里：它本来就以明文走实时流，读取时同样以明文回答。
+	i := off - hs.diskPlain
+	if i < 0 || i >= int64(len(hs.pend)) {
+		return regionRead{start: off}, nil
+	}
+	return regionRead{data: append([]byte(nil), hs.pend[i:min(i+int64(n), int64(len(hs.pend)))]...), start: off}, nil
 }
 
-func (l *liveSource) readTail(off int64, n int) ([]byte, error) {
-	return l.st.tail.slice(int(off), n), nil
+func (l *liveSource) readTail(off int64, n int) (regionRead, error) {
+	// 结尾环在内存里：明文回答（与实时流同一份数据）。
+	return regionRead{data: l.st.tail.slice(int(off), n), start: off}, nil
 }
 
 // markReported 记下 Hub 已确认收到结束事件（只用于「只在内存里」的运行；落盘的运行把标记写进 meta.json）。

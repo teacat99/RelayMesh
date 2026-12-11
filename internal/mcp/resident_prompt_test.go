@@ -214,6 +214,92 @@ func TestResidentRecoveryPathsAlwaysCarry(t *testing.T) {
 	}
 }
 
+// #389（用户确认项 Q357 选 2：S7b + S7c）：智能体在等待片之间用 inbox_peek 轮询，而不是每次都读 inbox。
+// 这条测试钉住指引与工具说明里那句话的事实依据——inbox_peek 便宜、inbox 贵：
+//   - inbox_peek（不带 source / reminder）不带常驻块、不带收尾行，不把任何追加标成已读，也不记提醒次数；
+//   - 同一个会话里，inbox 才每次带整段常驻规则（恢复路径），而且在异步会话里带收尾行。
+//
+// 工具说明里「约 50 token / 约 1,000 token」是实测量级，这里不比 token，只比「有没有那一整块」。
+func TestInboxPeekIsTheCheapPoll(t *testing.T) {
+	srv := setupTestMCPServer(t)
+	const wf = "wf-peek-cheap"
+	seedRound(t, srv, wf)
+	enableAsync(t, srv, wf)
+	saveResident(t, srv, wf, "常驻规则正文（只该出现在恢复路径里）")
+	queueInbox(t, srv, wf, "一条还没读的追加")
+	// 用户刚改过常驻规则时，任何工具的第一份回执都会带一次「刚更新」的块（#232）；线上这个版本早就告知过了，
+	// 所以先用只读的 resident_get 把它消耗掉，再看稳态下的轮询。
+	_ = wfCtx(t, srv, wf, "resident_get", nil)
+
+	for i := 0; i < 3; i++ {
+		res := wfCtx(t, srv, wf, "inbox_peek", nil)
+		if blocks := residentBlocks(res); len(blocks) != 0 {
+			t.Fatalf("第 %d 次 inbox_peek 不该带常驻块：%v", i+1, blocks)
+		}
+		text := resultText(res)
+		for _, banned := range []string{"常驻规则正文", "resident:", "wrapup:"} {
+			if strings.Contains(text, banned) {
+				t.Fatalf("第 %d 次 inbox_peek 的回执不该含 %q：\n%s", i+1, banned, text)
+			}
+		}
+		peek := firstJSON(t, res)
+		if peek["unread"].(float64) != 1 || peek["delivered"].(float64) != 0 || peek["remind"].(bool) || peek["message"] != nil {
+			t.Fatalf("第 %d 次 inbox_peek 应只是查询（仍 1 条未读、没标已读、不提醒）：%+v", i+1, peek)
+		}
+	}
+
+	// 轮询三次没有把「第一次提醒」用掉：编辑器 hook 第一次带 reminder 来问，仍然立即提醒。
+	hook := firstJSON(t, wfCtx(t, srv, wf, "inbox_peek", map[string]any{"reminder": true}))
+	if !hook["remind"].(bool) {
+		t.Fatalf("智能体的轮询不能消耗 hook 的提醒次数：%+v", hook)
+	}
+
+	// 对照：inbox 才带常驻全文与收尾行（所以不要拿它当轮询）。
+	full := wfCtx(t, srv, wf, "inbox", nil)
+	if blocks := residentBlocks(full); len(blocks) != 1 || !strings.Contains(blocks[0], "常驻规则正文") {
+		t.Fatalf("inbox 应带一整块常驻规则：%v", blocks)
+	}
+	if !strings.Contains(resultText(full), "wrapup:") {
+		t.Fatalf("异步会话里 inbox 应带收尾行：\n%s", resultText(full))
+	}
+}
+
+// 工具说明与指引里关于「怎么便宜地看一眼收件箱」的话（#389）：说明要让智能体读到 inbox_peek 可以自己用、inbox 每次带常驻规则，
+// 而不是「inbox 几乎不花钱」（旧说法与实测不符）。
+func TestInboxCheapPollWordingIsPinned(t *testing.T) {
+	desc := ""
+	for _, d := range GetToolDefinitionsForPermissions(model.AllPermissions()) {
+		if d.Name == "workflow_context" {
+			desc = d.Description
+		}
+	}
+	if desc == "" {
+		t.Fatal("tools/list 里没有 workflow_context")
+	}
+	for _, must := range []string{
+		`call "inbox" only when it reports unread messages`,
+		`the cheap way for the agent to poll between wait slices`,
+		`pure query`,
+	} {
+		if !strings.Contains(desc, must) {
+			t.Errorf("workflow_context 的说明缺少 %q", must)
+		}
+	}
+	for _, banned := range []string{"costs almost nothing", "Meant for editor hooks, not for the agent"} {
+		if strings.Contains(desc, banned) {
+			t.Errorf("workflow_context 的说明不该再含 %q（与实测不符）", banned)
+		}
+	}
+	for _, must := range []string{`inbox_peek`, `不带 source / reminder 时是纯查询`, `不要拿它当轮询`} {
+		if !strings.Contains(inboxInstructionsSection, must) {
+			t.Errorf("指引第 11 条缺少 %q：%s", must, inboxInstructionsSection)
+		}
+	}
+	if strings.Contains(inboxInstructionsSection, "几乎没有开销") {
+		t.Error("指引第 11 条不该再说 inbox「几乎没有开销」（它每次带整段常驻规则）")
+	}
+}
+
 func TestResidentGetIsReadOnlyAndMarksTold(t *testing.T) {
 	srv := setupTestMCPServer(t)
 	const wf = "wf-resident-get"

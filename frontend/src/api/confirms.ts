@@ -3,6 +3,7 @@
 
 import { api } from './client'
 import { workErrorMessage } from './workItems'
+import { confirmListParams } from '../lib/confirms'
 
 export type ConfirmKind = 'ask' | 'plan' | 'decision'
 export type ConfirmRisk = 'L0' | 'L1' | 'L2'
@@ -58,6 +59,8 @@ export interface ConfirmItem {
   /** 主会话转交 / 超时升级 / 关系结束善后的时刻。 */
   escalated_at?: string
   escalation?: ConfirmEscalation
+  /** 列表请求带 slim=1 时，已处理的确认项省略了正文与选项说明（#365 S4），这时为 true；展开回看再取详情（confirmsApi.get）。 */
+  slim?: boolean
   created_by: string
   created_at: string
   updated_at: string
@@ -84,6 +87,8 @@ export interface ConfirmListQuery {
   offset?: number
   /** asc = 旧的在前（待确认队列）；默认新的在前。 */
   order?: 'asc' | 'desc'
+  /** 已处理的确认项不带正文与选项说明（#365 S4）；展开回看时再取详情。待处理的不受影响。 */
+  slim?: boolean
 }
 
 export interface ConfirmBatchEntry {
@@ -106,14 +111,7 @@ export const confirmsApi = {
   },
 
   async list(workflowId: string, q: ConfirmListQuery = {}): Promise<ConfirmItem[]> {
-    const params: Record<string, string | number> = {}
-    if (q.status?.length) params.status = q.status.join(',')
-    if (q.kind?.length) params.kind = q.kind.join(',')
-    if (q.task_seq) params.task_seq = q.task_seq
-    if (q.doc_id) params.doc_id = q.doc_id
-    if (q.limit) params.limit = q.limit
-    if (q.offset) params.offset = q.offset
-    if (q.order === 'asc') params.order = 'asc'
+    const params = confirmListParams(q)
     const { data } = await api.get<{ items: ConfirmItem[] }>(base(workflowId), { params })
     return data?.items ?? []
   },

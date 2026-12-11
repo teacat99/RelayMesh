@@ -22,8 +22,8 @@ var registry = []Topic{
 	},
 	{
 		ID: "shared-task-board", File: "shared-task-board.md", Title: "共享任务板",
-		Summary:  "任务与规划树（模块 / 功能）、任务状态与阶段、同一项目的工作流共用一张板、工作流在哪张板上（由会话目录决定；名下有了任务就钉在原来的板上，之后登记目录也不会自动换板）、指派 / 接取 / 交付 / 验收协议、管理 Agent 与普通 Agent 各能做什么。",
-		Keywords: []string{"task_board", "任务", "任务板", "看板", "task", "指派", "分配", "派任务", "认领", "assign", "assignee", "claim", "接取", "交付", "deliver", "验收", "board", "module", "规划", "workflow_context", "独立任务板", "钉住", "换板", "归板", "board_reason"},
+		Summary:  "任务与规划树（模块 / 功能）、任务状态与阶段（含「评审」：等用户评审 / 拍板或评估中的活跃任务，不挡收尾但一直被点名，与进行中 / 验证中 / 暂缓的分工；暂缓必须写明怎么回来（resume_when / 前置 / 不早于），决定不做了就置「已废弃」abandoned：不计入完成度与分母、默认折叠）、同一项目的工作流共用一张板、工作流在哪张板上（由会话目录决定；名下有了任务就钉在原来的板上，之后登记目录也不会自动换板）、指派 / 接取 / 交付 / 验收协议、管理 Agent 与普通 Agent 各能做什么；任务的计划字段（截止 due_at、不早于 not_before、前置 blocked_by，以及现算的已逾期 / 被阻塞 / 可开工状态，只改计划字段不算进展）；digest 动作（确定性的 Markdown 任务摘要，截止与前置写绝对值）与异步会话回执 / inbox 里的 track: 追踪行（进行中久未更新、临近或已逾期的截止、可开工的任务、父任务待收口、在等用户的确认卡，阈值与开关在通知偏好里）。",
+		Keywords: []string{"task_board", "任务", "任务板", "看板", "task", "指派", "分配", "派任务", "认领", "assign", "assignee", "claim", "接取", "交付", "deliver", "验收", "board", "module", "规划", "workflow_context", "独立任务板", "钉住", "换板", "归板", "board_reason", "评审", "user_review", "等你", "评估中", "任务状态", "暂缓", "shelved", "废弃", "已废弃", "abandoned", "不做了", "恢复条件", "resume_when", "怎么回来", "父任务", "子任务", "awaiting_user", "digest", "摘要", "STATE", "OPEN", "track:", "追踪行", "久未更新", "待收口", "孤儿父任务", "stale_working", "orphan_parents", "pending_asks", "track_off", "track_stale_minutes", "due_at", "not_before", "blocked_by", "截止", "逾期", "不早于", "前置", "可开工", "due_watch", "ready_tasks", "overdue", "due_state", "blocked_on", "计划字段", "队列视图", "队列", "queue", "next:", "下一步", "先做哪个", "优先级", "排序规则", "久无更新"},
 	},
 	{
 		ID: "credentials-and-permissions", File: "credentials-and-permissions.md", Title: "凭据与权限位",
@@ -37,8 +37,8 @@ var registry = []Topic{
 	},
 	{
 		ID: "async-mode", File: "async-mode.md", Title: "异步对话模式",
-		Summary:  "发完进度就继续干活：wait:false 与回复窗口、什么时候该等什么时候不该等、严格收尾门（本会话名下未完成任务清零才能收尾、暂缓要写缘由）、授权档位、界面里能看到什么。",
-		Keywords: []string{"async", "异步", "回复窗口", "wait", "window", "interactive_feedback", "非阻塞", "进度通知", "notice", "收尾门", "收尾", "暂缓", "shelved", "strict_wrapup", "release-gate", "本次放行", "wrapup_gate"},
+		Summary:  "发完进度就继续干活：wait:false 与收尾判定（回执 wrapup: 行、stop hook 追问、本次放行；没有回复窗口）、什么时候该等什么时候不该等、严格收尾门（本会话名下未完成任务清零才能收尾；评审 / 暂缓不挡收尾、要写缘由，评审会一直被点名）、授权档位、界面里能看到什么。",
+		Keywords: []string{"async", "异步", "回复窗口", "wait", "window", "interactive_feedback", "非阻塞", "进度通知", "notice", "收尾门", "收尾", "暂缓", "shelved", "评审", "user_review", "等你", "strict_wrapup", "release-gate", "本次放行", "wrapup_gate", "next:", "下一步", "wrapup", "收尾判定", "stop hook", "stop_followup", "追问"},
 	},
 	{
 		ID: "inbox", File: "inbox.md", Title: "追加指令收件箱",
@@ -47,13 +47,13 @@ var registry = []Topic{
 	},
 	{
 		ID: "branch-sessions", File: "branch-sessions.md", Title: "分支会话",
-		Summary:  "把岔出去的一块工作做成独立会话：主会话与分支的关系规则（一层、数量与限额）、向主会话开放的范围（含「改参数」四个档位：放宽要验证密码、收紧不要，总闸关着时放宽的项被压回）、branch 工具（list / create / say / read / close，以及主会话处理分支请示用的 answer / escalate）、决策路由（分支的 async_ask 请示先送主会话定夺、转交、超时自动转交、L2 兜底、先到先得）、session_params 工具（主会话在用户开放的档位内改分支的常驻规则 / 阶段 / 标题 / 唤醒词 / 异步开关：全有或全无、每小时 30 项、分支回执里的 params: 行、用户登录即可撤销）、主会话唤醒分支（用户在分支面板里打开「启动」并且有指向分支的续聊预设，主会话才能用 preset_run 运行它；没打开时预设仍列出但 can_run 为否、branch_launch_closed；别的管理 Agent 看不到；每次调用现查、关掉立刻被拒）、branch list 里每个分支的状态一览（agent_state / open_tasks / launch）、主会话给分支派任务（用户在分支面板里打开「任务」派单——不用再验证密码——并且两边在同一张项目任务板上，主会话才能用 assignee 把自己建的任务派给自己的活动分支；分支接取、交付后由主会话验收；派单不会叫醒分支；每次调用现查；结束分支时没做完的任务退回主会话；branch list 里的 assign 与分支一侧的 tasks_from_main；不在同一张板时 assign 的 board_reason / board_note 写明真实原因——分支沿用的主会话自己没落在项目板上、登记在别的项目、已有任务或规划节点钉住了原来的板，后一种登记目录也换不了板）、分支默认沿用主会话的任务板（目录没登记进别的项目的分支不用登记目录就和主会话同板；对主会话和别人建的任务只读，能新建自己的任务、往规划树追加节点、接手派给自己的任务，与项目权限档位无关；结束之后仍是只读别人的客人）、分支的内容只显示在分支自己的页面上、主会话页头只给「待答 N」徽标、回执里的 branch: 行、分支消息在收件箱里的样子、用户发言抄送主会话、branch-link 运维命令。",
-		Keywords: []string{"branch", "分支", "分支会话", "主会话", "拆分", "岔出去", "并行会话", "子会话", "say", "请示", "抄送", "branch-link", "branch-unlink", "开放范围", "visible", "collab", "managed", "answer", "escalate", "定夺", "决策路由", "转交", "代答", "分支请示", "pending_asks", "async_ask", "session_params", "改参数", "参数档位", "resident_phase", "压回", "params:", "preset_run", "branch_launch_closed", "唤醒分支", "分支启动", "状态一览", "agent_state", "open_tasks", "派单", "派任务", "任务派单", "分支任务", "assignee", "tasks_from_main", "returned_tasks", "board_shared", "board_reason", "board_note", "board_tip", "main_board_reason", "pinned_by_tasks", "pinned_by_modules", "dir_not_registered", "no_session_dir", "project_dir", "钉住", "归板", "换板", "不在这张任务板上", "不同板", "inherited", "沿用主会话", "沿用任务板", "继承任务板", "board_why", "分支只读", "客人", "待答"},
+		Summary:  "把岔出去的一块工作做成独立会话：主会话与分支的关系规则（一层、数量与限额）、向主会话开放的范围（含「改参数」四个档位：放宽要验证密码、收紧不要，总闸关着时放宽的项被压回）、branch 工具（list / create / say / read / close，以及主会话处理分支请示用的 answer / escalate）、决策路由（分支的 async_ask 请示先送主会话定夺、转交、超时自动转交、L2 兜底、先到先得）、session_params 工具（主会话在用户开放的档位内改分支的常驻规则 / 阶段 / 标题 / 唤醒词 / 异步开关：全有或全无、每小时 30 项、分支回执里的 params: 行、用户登录即可撤销）、主会话唤醒分支（用户在分支面板里打开「启动」并且有指向分支的续聊预设，主会话才能用 preset_run 运行它；没打开时预设仍列出但 can_run 为否、branch_launch_closed；别的管理 Agent 看不到；每次调用现查、关掉立刻被拒）、branch list 里每个分支的状态一览（agent_state / open_tasks / launch）、主会话给分支派任务（用户在分支面板里打开「任务」派单——不用再验证密码——并且两边在同一张项目任务板上，主会话才能用 assignee 把自己建的任务派给自己的活动分支；分支接取、交付后由主会话验收；派单不会叫醒分支；每次调用现查；结束分支时没做完的任务退回主会话；branch list 里的 assign 与分支一侧的 tasks_from_main；不在同一张板时 assign 的 board_reason / board_note 写明真实原因——分支沿用的主会话自己没落在项目板上、登记在别的项目、已有任务或规划节点钉住了原来的板，后一种登记目录也换不了板）、分支默认沿用主会话的任务板（目录没登记进别的项目的分支不用登记目录就和主会话同板；对主会话和别人建的任务只读，能新建自己的任务、往规划树追加节点、接手派给自己的任务，与项目权限档位无关；结束之后仍是只读别人的客人）、分支任务页顶部的「任务板」开关（用户在网页上选「继承主会话任务板」或「独立任务板」：独立模式下分支有自己的任务单、主会话不能给它派单，board_reason 是 own_board；从独立切回继承时独立板上的内容要处理——并入主会话的板（任务接在现有编号之后重新编号、旧编号作废）或永久删除（无法恢复、二次确认、编号不复用）；只在关系生效期间有效、只能在网页上切、留审计）、分支的内容只显示在分支自己的页面上、主会话页头只给「待答 N」徽标、回执里的 branch: 行、分支消息在收件箱里的样子、用户发言抄送主会话、branch-link 运维命令。",
+		Keywords: []string{"branch", "分支", "分支会话", "主会话", "拆分", "岔出去", "并行会话", "子会话", "say", "请示", "抄送", "branch-link", "branch-unlink", "开放范围", "visible", "collab", "managed", "answer", "escalate", "定夺", "决策路由", "转交", "代答", "分支请示", "pending_asks", "async_ask", "session_params", "改参数", "参数档位", "resident_phase", "压回", "params:", "preset_run", "branch_launch_closed", "唤醒分支", "分支启动", "状态一览", "agent_state", "open_tasks", "派单", "派任务", "任务派单", "分支任务", "assignee", "tasks_from_main", "returned_tasks", "board_shared", "board_reason", "board_note", "board_tip", "main_board_reason", "pinned_by_tasks", "pinned_by_modules", "dir_not_registered", "no_session_dir", "project_dir", "钉住", "归板", "换板", "不在这张任务板上", "不同板", "inherited", "沿用主会话", "沿用任务板", "继承任务板", "board_why", "分支只读", "客人", "待答", "任务板开关", "board_mode", "own_board", "继承主会话任务板", "切换任务板", "并入主会话", "永久删除"},
 	},
 	{
 		ID: "session-prompts", File: "session-prompts.md", Title: "会话提示词：常驻规则与唤醒词",
 		Summary:  "用户为某个会话写的常驻规则：回执头里的 resident: 行、改过后只提醒一次、上下文压缩后的恢复路径、resident_get 只读取回、不能放宽 auth: 授权、在 Web 哪里写、模板与历史版本；以及唤醒词（Hub 叫醒你或接入新对话时发给你的那段话）：四类、预设 > 会话模板 > 全局覆盖 > 内置默认四层、%变量清单、预览与限制。",
-		Keywords: []string{"resident", "resident_get", "常驻", "常驻规则", "常驻指令", "会话提示词", "提示词", "模板", "刚更新", "上下文压缩", "规矩", "rev", "唤醒词", "唤醒", "wake", "续聊", "新开对话", "启动提示词", "%workflow", "%inbox", "变量"},
+		Keywords: []string{"resident", "resident_get", "常驻", "常驻规则", "常驻指令", "会话提示词", "会话规范", "提示词", "模板", "刚更新", "上下文压缩", "规矩", "rev", "唤醒词", "唤醒", "wake", "续聊", "新开对话", "启动提示词", "%workflow", "%inbox", "变量"},
 	},
 	{
 		ID: "project-docs", File: "project-docs.md", Title: "项目文档库",
@@ -66,9 +66,14 @@ var registry = []Topic{
 		Keywords: []string{"ntfy", "推送", "通知", "push", "手机", "notification"},
 	},
 	{
+		ID: "capsule-reminder", File: "capsule-reminder.md", Title: "恢复胶囊提醒",
+		Summary:  "恢复胶囊久没更新时怎么提醒：四条触发规则（距上次保存多久、累计多少轮、每天固定时刻、阶段 / 交付又变了）、三个渠道（智能体回执里的 capsule: 行、会话页黄条、手机推送）、冷却、生效时段 / 星期 / 时区、稍后提醒与「提醒智能体」、对单个会话单独设置、设置页的实时清单、接口与排错。",
+		Keywords: []string{"恢复胶囊", "胶囊", "checkpoint_save", "capsule", "capsule:", "capsule_due", "主动提醒", "提醒保存", "久没更新", "黄条", "稍后提醒", "今天不再提醒", "提醒智能体", "冷却", "生效时段", "静默时段", "固定时刻", "定点", "时区", "上下文压缩", "压缩", "没存", "忘了存", "capsule-reminders", "capsule_reminder_changed", "RELAYMESH_CAPSULE_SCAN_MS"},
+	},
+	{
 		ID: "terminal-operations", File: "terminal-operations.md", Title: "远程终端与模型执行（运维手册）",
-		Summary:  "ExecMesh：升级与回滚、数据放在哪里、SSH 网关、终端启动器（含项目管理 Agent 运行预设 8.12、预设的对话来源 新会话 / 最近会话 / 指定会话 8.13）、长任务、输出追赶等。很长，请用 search 找小节或用 section 读。",
-		Keywords: []string{"terminal", "ExecMesh", "exec", "终端", "ssh", "启动器", "launcher", "preset", "预设", "headless", "无人值守", "启用 Agent", "agent", "主机", "升级", "回滚", "data", "数据目录"},
+		Summary:  "ExecMesh：升级与回滚、数据放在哪里、SSH 网关、终端启动器（含项目管理 Agent 运行预设 8.12、预设的对话来源 新会话 / 最近会话 / 指定会话 8.13）、长任务、输出追赶、Android 手机 / 平板上的 Agent（第 12 节：侧载 APK 接入、本机开关、保持在线、没有真机验证的项）、第三种启动器的实验原型 Cursor SDK 垫片 relaymesh-sdk-agent（第 13 节：桥就是 @cursor/sdk、Key、Max 守卫——Max 是变体的属性、默认严格核对公开目录、会话续接、禁用子 Agent、没有逐条审批、内存与并发——默认不限、真桥实测数据、hook 实测、退出码）等。很长，请用 search 找小节或用 section 读。",
+		Keywords: []string{"terminal", "ExecMesh", "exec", "终端", "ssh", "启动器", "launcher", "preset", "预设", "headless", "无人值守", "启用 Agent", "agent", "主机", "升级", "回滚", "data", "数据目录", "android", "安卓", "手机", "apk", "特权主机", "root 主机", "su", "Magisk", "KernelSU", "DroidDeck", "proot", "sudo", "假 root", "fake root", "仅当前用户", "--user", "--yes", "身份", "机器码", "relaymesh-sdk-agent", "cursor sdk", "sdk bridge", "cursor-sdk-bridge", "垫片", "第三种启动器", "Max 开关", "RELAYMESH_SDK_MAX", "RELAYMESH_SDK_KEY_FILE", "RELAYMESH_SDK_MODEL", "RELAYMESH_SDK_MAX_RUNS", "RELAYMESH_SDK_RSS_LIMIT_MB", "RELAYMESH_SDK_MAX_CHECK", "RELAYMESH_SDK_BACKEND_URL", "RELAYMESH_SDK_KEY_IN_ENV", "Max Mode", "isMaxMode", "Max 守卫", "local_memory_limit", "local_queue_timeout", "disallowedTools"},
 	},
 	{
 		ID: "execmesh-migration", File: "execmesh-migration.md", Title: "从独立 ExecMesh 迁移",
@@ -97,7 +102,7 @@ var registry = []Topic{
 	},
 	{
 		ID: "deploy-with-ai", File: "deploy-with-ai.md", Title: "部署、升级与备份",
-		Summary:  "让 AI 助手帮用户部署 RelayMesh：Docker Compose / 单二进制 + systemd / stdio / 前台四条路径，验证脚本、升级、备份、回滚与排错。",
-		Keywords: []string{"deploy", "部署", "docker", "compose", "升级", "upgrade", "备份", "backup", "回滚", "安装", "install", "systemd"},
+		Summary:  "让 AI 助手帮用户部署 RelayMesh：Docker Compose / 单二进制 + systemd / stdio / 前台四条路径，验证脚本、升级、备份、回滚与排错；Docker 部署可选加「升级前置门」让升级那十来秒里的调用被按住后送达、不失败。",
+		Keywords: []string{"deploy", "部署", "docker", "compose", "升级", "upgrade", "备份", "backup", "回滚", "安装", "install", "systemd", "升级前置门", "前置门", "relaymesh front", "升级中", "升级期间", "无感升级", "热更", "连接被拒绝", "502", "RELAYMESH_FRONT_ALLOW_OFFLINK"},
 	},
 }

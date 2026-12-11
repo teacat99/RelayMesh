@@ -70,6 +70,8 @@ export interface ProjectBoard {
   active: number
   doing: number
   review: number
+  /** 评审中（等你评审 / 拍板，或评估中）；旧版本的服务端不带这一项，按 0 处理。 */
+  user_review?: number
   updated_at: string
 }
 
@@ -236,6 +238,11 @@ function clean<T extends Record<string, unknown>>(q: T): Record<string, string |
   return out
 }
 
+async function workflowProject(workflowId: string): Promise<{ project: Project | null; boardKey: string }> {
+  const { data } = await api.get<{ project: Project | null; board_key?: string }>(`/workflows/${encodeURIComponent(workflowId)}/project`)
+  return { project: data?.project ?? null, boardKey: typeof data?.board_key === 'string' ? data.board_key : '' }
+}
+
 export const projectsApi = {
   async list(archived = false): Promise<Project[]> {
     const { data } = await api.get<{ items: Project[] }>('/projects', { params: archived ? { archived: 1 } : undefined })
@@ -337,8 +344,11 @@ export const projectsApi = {
     return data
   },
   async ofWorkflow(workflowId: string): Promise<Project | null> {
-    const { data } = await api.get<{ project: Project | null }>(`/workflows/${encodeURIComponent(workflowId)}/project`)
-    return data?.project ?? null
+    return (await workflowProject(workflowId)).project
+  },
+  /** 同上，并带回这个工作流现在使用的任务板 board_key（旧服务端不带 = 空串）。#365 S2：会话页据此在发清单请求之前就按板命中缓存。 */
+  ofWorkflowWithBoard(workflowId: string): Promise<{ project: Project | null; boardKey: string }> {
+    return workflowProject(workflowId)
   },
   async grants(id: number, all = false): Promise<AclGrant[]> {
     const { data } = await api.get<{ items: AclGrant[] }>(`/projects/${id}/grants`, { params: all ? { all: 1 } : undefined })

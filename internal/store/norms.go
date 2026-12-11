@@ -17,11 +17,19 @@ const (
 	NormMaxCount      = 50
 )
 
-const DefaultAgentModesSummary = "会话场景模式 playbook（online 值守 / away 安全兜底 / autopilot 外部编排）+ Phase 0-7 开发工作流。"
+// #386：摘要会原样出现在每条回执的 active_skills: 行里，异步对话也一样。以前它写着「online 值守 / away 安全兜底 / autopilot 外部编排」，
+// 而这三种模式在异步里没有对应物，异步智能体每条回执都读到一遍。现在先把适用范围说在前面：场景模式只用于同步 1:1 与外部编排，
+// 异步以回执头里的异步契约、授权与常驻规则为准。存量库里还是旧摘要的，启动时刷新（norms_upgrade.go，用户改过的不动）。
+//
+// 注意：摘要进每一条回执（同步的也进），所以不能写 async: / auth: / resident: / wrapup: 这类「带冒号的回执头标记词」——
+// 回执里有没有这些行，好几处是靠子串判断的（resident_prompt_test、wrapup_receipt_test、next_line_test 等），
+// 摘要里带了就等于每条回执都冒出一个假的标记。第一版写成了「异步对话以回执 async: / auth: / resident: 为准」，
+// 被 TestResidentSilentWhenNotConfigured 当场抓到；neutral_prompts_test 里有专门的守卫。
+const DefaultAgentModesSummary = "会话场景模式 playbook（只用于同步 1:1 与外部编排；异步对话以回执头里的异步契约、授权与常驻规则为准）+ Phase 0-7 开发工作流。"
 
 const DefaultAgentModesContent = `---
 name: agent-modes
-description: 会话场景模式 playbook（online 值守 / away 安全兜底 / autopilot 外部编排）+ Phase 0-7 开发工作流。隶属 L0 路由契约，冲突以 L0 为准。RelayMesh flowPrompts 为行为指令主载体，本 Skill 为 RelayMesh 不可用时的最小兜底。触发词：场景模式 / 值守 / 兜底 / 自驾 / 静默推进 / autopilot / Phase / 工作流 / agent-modes。
+description: 会话场景模式 playbook（online 值守 / away 安全兜底 / autopilot 外部编排；只用于同步 1:1 与外部编排，异步对话见第 5 节）+ Phase 0-7 开发工作流。隶属 L0 路由契约，冲突以 L0 为准。RelayMesh flowPrompts 为行为指令主载体，本 Skill 为 RelayMesh 不可用时的最小兜底。触发词：场景模式 / 值守 / 兜底 / 自驾 / 静默推进 / autopilot / Phase / 工作流 / agent-modes。
 ---
 
 # agent-modes · 会话场景模式 + 开发工作流
@@ -29,9 +37,10 @@ description: 会话场景模式 playbook（online 值守 / away 安全兜底 / a
 > **定位**：本 Skill 是 L0 路由契约的〈模式 + Phase〉兜底实现档。
 > **RelayMesh 为主**：在线值守的等待 / 超时指令由 RelayMesh flowPrompts 在 MCP 回执中动态注入；away / autopilot 是智能体按场景自行进入的行为约定（Hub 里没有「我的状态」开关，也不再注入对应回执），以本规范为准。
 > **模式判定**：online 在线值守（默认）/ away 安全兜底（MCP 通信异常自动降级）/ autopilot 外部编排（Task API 编排）。
+> **异步对话**：回执头有 mode: async 时，上面三种模式不适用——异步里没有「值守等待」，行为只由回执里的 async: 契约、auth: 授权、wrapup: 收尾口径与 resident: 常驻规则决定（见第 5 节）。
 > **全模式底线**：生产部署、DB 迁移、删数据、破坏性命令、push main、发布 release/tag 等不可逆或高风险操作，必须二次确认。
 
-## 1. 模式总览与行为约束
+## 1. 模式总览与行为约束（同步 1:1 与外部编排；异步见第 5 节）
 
 | 模式 | 代码值 | 场景 | 核心行为 |
 |---|---|---|---|
@@ -60,7 +69,21 @@ description: 会话场景模式 playbook（online 值守 / away 安全兜底 / a
 
 - 场景 A：若项目根目录存在 .cursor/sessions/ 规范，按该规范维护本地会话文档；
 - 场景 B：遵守当前项目文档规范（如项目自有 docs/ 体系）；
-- 场景 C：若项目无本地文档体系，统一使用 workflow_context(action: "session_doc_save") 持久化至中枢。`
+- 场景 C：若项目无本地文档体系，统一使用 workflow_context(action: "session_doc_save") 持久化至中枢。
+
+## 5. 异步下的状态（回执头有 mode: async 时）
+
+online / away / autopilot 是同步 1:1 与外部编排里的行为约定，异步对话里没有对应物：没有「值守等待」，是否停下、能做什么都由回执决定。
+
+| 要判断的事 | 看哪里 |
+|---|---|
+| 能做什么 | 回执 auth: 行的授权；不可逆（L2）操作发 async_ask（risk:"L2"）确认卡，批准前绝不执行 |
+| 要不要问用户 | 工作时不为问话停下来等；有默认值且可回滚的事带 default_option 先做，大改动先发 kind:"plan" 的方案卡 |
+| 用户的追加与答复 | 回执出现 inbox: 行时读收件箱（workflow_context 的 inbox 动作） |
+| 能不能收尾 | 回执 wrapup: 行说「可以收尾」才收尾；还有待办、进行中、验证中的任务就先做完 |
+| 常驻规则 | 回执 resident: 行（用户在 Web 里为这个会话配置） |
+
+阶段：异步下没有阶段切换，回执头的 current_phase 只是页面上的进度标签、不是限制；第 2、3 节（Phase 0-7、C-PLAN / C-RT）的工程要求照常适用。`
 
 func (s *Store) SeedBuiltinNorms(ctx context.Context) error {
 	var count int64

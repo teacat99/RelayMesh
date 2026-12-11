@@ -19,6 +19,8 @@ const (
 	// PromptFieldWakeResume / PromptFieldWakeNew 是会话自己的唤醒词模板在版本记录里的字段名（#232 D3）。
 	PromptFieldWakeResume = "wake_resume"
 	PromptFieldWakeNew    = "wake_new"
+	// PromptFieldAuth 是会话自定义授权规则在版本记录里的字段名（#388）：Text 是规则，Level 是等级。
+	PromptFieldAuth = "auth"
 )
 
 // WorkflowPrompt 是某个工作流的提示词设置；每个工作流至多一行，没有行等于「从没配置过」。
@@ -34,20 +36,29 @@ type WorkflowPrompt struct {
 	// WakeResume / WakeNew 是这个会话自己的唤醒词模板（#232 D3）：Hub 在非交互续聊 / 新开对话时发给智能体的那段话。
 	// 空串 = 没有，沿用全局设置里的覆盖，再没有就用内置默认。模板里的 %变量 在每次发送时现算（见 internal/sessionprompt）。
 	// 它们没有「已告知」状态：模板由 Hub 在发送时读取，不是智能体在回执里读的，所以保存即生效、不涨 ResidentRev。
-	WakeResume string    `gorm:"type:text" json:"wake_resume"`
-	WakeNew    string    `gorm:"type:text" json:"wake_new"`
-	UpdatedAt  time.Time `json:"updated_at"`
+	WakeResume string `gorm:"type:text" json:"wake_resume"`
+	WakeNew    string `gorm:"type:text" json:"wake_new"`
+	// AuthRules / AuthLevel / AuthRev 是这个会话自己的授权规则（#388）：不为空时，回执里的 auth: 行用它取代工作流选用的档位
+	// （档位是「默认版本」，这里是「自定义覆盖」）；空串 = 没有自定义，照旧用档位。AuthLevel 只有 L0 / L1，空串按 L1。
+	// AuthRev 每次保存（内容有变化时）加一；它与 ResidentRev 互不相干。智能体不需要「已告知」状态：
+	// 回执里 auth: 行的签名（asyncmode.Signature）本来就把规则内容算在内，改了会自动补一次说明。
+	AuthRules string    `gorm:"type:text" json:"auth_rules"`
+	AuthLevel string    `gorm:"size:4" json:"auth_level"`
+	AuthRev   int       `gorm:"default:0" json:"auth_rev"`
+	UpdatedAt time.Time `json:"updated_at"`
 	// UpdatedBy 是最近一次保存的操作者（Web 登录用户名；回滚时同样记录）。
 	UpdatedBy string `gorm:"size:64" json:"updated_by,omitempty"`
 }
 
 // WorkflowPromptRevision 是提示词的一个历史版本，用于回滚与审计。
 type WorkflowPromptRevision struct {
-	ID         uint      `gorm:"primaryKey" json:"id"`
-	WorkflowID string    `gorm:"size:128;not null;index:idx_wpr_wf_field,priority:1" json:"workflow_id"`
-	Field      string    `gorm:"size:32;not null;index:idx_wpr_wf_field,priority:2" json:"field"`
-	Rev        int       `json:"rev"`
-	Text       string    `gorm:"type:text" json:"text"`
-	Actor      string    `gorm:"size:64" json:"actor,omitempty"`
-	CreatedAt  time.Time `json:"created_at"`
+	ID         uint   `gorm:"primaryKey" json:"id"`
+	WorkflowID string `gorm:"size:128;not null;index:idx_wpr_wf_field,priority:1" json:"workflow_id"`
+	Field      string `gorm:"size:32;not null;index:idx_wpr_wf_field,priority:2" json:"field"`
+	Rev        int    `json:"rev"`
+	Text       string `gorm:"type:text" json:"text"`
+	// Level 只有授权规则（PromptFieldAuth）的版本才有：该版本的等级 L0 / L1；其余字段为空串。
+	Level     string    `gorm:"size:4" json:"level,omitempty"`
+	Actor     string    `gorm:"size:64" json:"actor,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
 }

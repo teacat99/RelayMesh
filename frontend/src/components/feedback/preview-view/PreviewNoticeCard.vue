@@ -8,14 +8,23 @@
 //
 // 「重点」等级的通知（#275，智能体发布时 level:"key"）在这张卡上多三样东西：
 //   · 还没确认：琥珀色的强调卡 + 头部实心「重点」徽标 + 正文末尾的滑动确认条（滑到位才算收到，见 SlideToConfirm）；
-//   · 确认之后：恢复成普通进度卡的样子，头部换成「已确认 · 时间」的灰色标签，滑块消失；
-//   · 确认只写进 Hub 的记录、同步给其它标签页，不会通知智能体。
+//   · 确认之后：恢复成普通进度卡的样子，头部换成「已确认 · 时间」的灰色标签（单勾），滑块消失；
+//   · 确认是静默回执（#377）：不进智能体的收件箱；异步对话里它的下一次工具调用会读到一行 ack:，Hub 随后广播 ack_told_at，
+//     标签换成双勾加「智能体已知晓」（窄屏只留双勾，说明在悬停提示里）；同步对话不告知，一直是单勾。
 // 滑块放在正文门里面：正文还没取回（骨架）时不出现滑块，避免没看内容就确认。
 import { computed, ref } from 'vue'
-import { BellRing, CheckCheck } from 'lucide-vue-next'
+import { BellRing, Check, CheckCheck } from 'lucide-vue-next'
 import type { TimelineEntry } from '../../../lib/timeline'
 import { CARD_CHIP_PLAIN_CLASS, cardTimeText, type CardMenuItem } from '../../../lib/messageCard'
-import { KEY_NOTICE_BADGE_TEXT, isAckedKeyNotice, isKeyNotice, keyNoticeAckedText } from '../../../lib/keyNotice'
+import {
+  KEY_NOTICE_BADGE_TEXT,
+  isAckedKeyNotice,
+  isAgentToldKeyNotice,
+  isKeyNotice,
+  keyNoticeAckedText,
+  keyNoticeAckedTitle,
+  keyNoticeToldSuffix,
+} from '../../../lib/keyNotice'
 import { replyHash, replyRefToken } from '../../../lib/replyRef'
 import { useSessionStore } from '../../../stores/session'
 import PreviewBodyGate from './PreviewBodyGate.vue'
@@ -40,6 +49,8 @@ const menuItems = computed<CardMenuItem[]>(() => [
 // 待确认 = 重点通知且还没有确认时间。已归档工作流里的也算（归档只是不再计入侧栏徽标与顶部汇总条，卡片上仍能补确认）
 const pending = computed(() => isKeyNotice(session.value) && !session.value.acked_at)
 const acked = computed(() => isAckedKeyNotice(session.value))
+// 智能体也读到了这次确认（服务端静默告知后记 ack_told_at 并广播）：单勾 → 双勾
+const agentTold = computed(() => isAgentToldKeyNotice(session.value))
 const ackedAtText = computed(() => cardTimeText(session.value.acked_at ?? ''))
 
 const ackBusy = ref(false)
@@ -92,10 +103,13 @@ async function onAck() {
       <span
         v-else-if="acked"
         :class="[CARD_CHIP_PLAIN_CLASS, 'gap-1']"
-        :title="session.acked_at"
+        :title="keyNoticeAckedTitle(session.acked_at, session.ack_told_at)"
+        :data-agent-told="agentTold ? 'true' : 'false'"
         data-testid="key-notice-acked"
       >
-        <CheckCheck class="size-3" aria-hidden="true" />{{ keyNoticeAckedText(ackedAtText) }}
+        <CheckCheck v-if="agentTold" class="size-3" aria-hidden="true" data-testid="key-notice-told-icon" />
+        <Check v-else class="size-3" aria-hidden="true" />{{ keyNoticeAckedText(ackedAtText) }}
+        <span v-if="agentTold" class="hidden sm:inline" data-testid="key-notice-told">{{ keyNoticeToldSuffix() }}</span>
       </span>
     </template>
     <template #menu>

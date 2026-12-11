@@ -93,6 +93,10 @@ type LauncherRunPlan struct {
 	// MaxRunSeconds 是这次运行的最长运行时间（秒）：预设里设的值，没设就是平台上限 7 天。
 	MaxRunSeconds int      `json:"max_run_seconds"`
 	Warnings      []string `json:"warnings,omitempty"`
+	// Engine 是这次运行用的引擎（#384）：sdk = Cursor SDK 垫片；CLI 引擎为空（不输出）。
+	Engine string `json:"engine,omitempty"`
+	// KeyHub 为真表示这次运行的 Cursor API Key 由 Hub 保管、凭一次性票据取（#384 二期）；Key 在主机上的运行（含全部 CLI 运行）为假，不输出。
+	KeyHub bool `json:"key_hub,omitempty"`
 }
 
 // LauncherRunView 是一个「非交互续聊」预设最近一次运行的现状（给启动器清单用；运行记录本身在 ExecMesh 里）。
@@ -130,6 +134,12 @@ type LauncherRunView struct {
 	// Conversation 是这次运行实际接上的对话编号（#191）：命令里有 --resume 就是它；新会话与最近会话的命令里没有编号，
 	// 从输出开头的 init 事件里取（运行还没读到、或认不出时没有）。最近会话接到哪个是 Cursor CLI 的决定，在这里能看到实际结果。
 	Conversation string `json:"conversation,omitempty"`
+	// Engine 是这次运行用的引擎（#384，从命令判断）：sdk = Cursor SDK 垫片；空 = Cursor CLI（旧记录与 CLI 运行都不输出这个字段）。
+	// SDK 运行的 Conversation 是 SDK 的 agentId（垫片把它当 session_id 写在 init 事件里）。
+	Engine string `json:"engine,omitempty"`
+	// SDK 是运行的资源现状（SDK 运行，或开了「记录资源占用」的 CLI 运行，#407）：运行中是监视实时读到的最新一条，结束后取自输出末尾预览；
+	// 没有数据（本平台不采样 / 还没读到 / 没开采样）时为空。
+	SDK *RunSDKView `json:"sdk,omitempty"`
 }
 
 // ---------- 提交一次运行 ----------
@@ -154,6 +164,10 @@ type launcherInspect struct {
 	warnings  []string
 	maxRunSec int
 	command   string
+	// hc 是拼 command 的输入；keyHubURL 不为空表示这次运行的 Key 来源是 Hub：预览里的 command 带的是占位票据，
+	// 提交时（runLauncherWith）才签发真票据、补进 hc 再拼一遍。keyHubURL 是票据要带的 Hub 地址（已核对可用）。
+	hc        headlessCmd
+	keyHubURL string
 	// windows 表示目标主机是 Windows（#178）：命令是 PowerShell 写法，提交时要让 Agent 用 PowerShell 执行（shell）。
 	windows bool
 	// shell 是 Windows 主机上执行命令的 shell（pwsh / powershell）；其他主机为空，由 Agent 按主机默认选。
@@ -237,18 +251,33 @@ func (g *guardService) inspectLauncherPrefer(ctx context.Context, p store.Termin
 	}
 
 	in.maxRunSec = run.EffectiveMaxRunSeconds()
+	// Key 来源是 Hub（SDK 引擎）：先核对 Hub 里有没有 Key、有没有能送 Key 的对外地址、垫片支不支持——不满足就把原因列进 errs（命令预览不带票据）。
+	keyHub := ""
+	if keyHubOf(run) {
+		if u, kerr := g.h.checkSDKKeyForRun(ctx, p.Host); kerr != nil {
+			in.errs = append(in.errs, kerr)
+		} else {
+			keyHub = u
+		}
+	}
 	if conv != "" || in.newConv || in.cont {
 		kind := sessionprompt.KindResume // 最近会话（--continue）也是续聊：用「续聊」那类唤醒词
 		if in.newConv {
 			kind = sessionprompt.KindNew
 		}
 		prompt := renderLauncherWake(ctx, g.h.store, launcherWake{
-			Kind: kind, Custom: run.Prompt, WorkflowID: run.WorkflowID, Project: p.Dir, MaxRunSec: in.maxRunSec,
+			Kind: kind, Custom: run.Prompt, WorkflowID: run.WorkflowID, Project: p.Dir, MaxRunSec: in.maxRunSec, LimitSet: run.HasOwnMaxRun(),
 		}).Text
-		cmd, berr := headlessCmd{
+		hc := headlessCmd{
 			Bin: run.EffectiveBin(), ChatID: conv, New: in.newConv, Continue: in.cont, Dir: strings.TrimSpace(p.Dir), Posture: run.EffectivePosture(),
-			Prompt: prompt, Model: run.Model, Windows: in.windows,
-		}.build()
+			Prompt: prompt, Model: run.Model, Windows: in.windows, SDK: sdkOptionsOf(run),
+		}
+		if keyHub != "" {
+			hc.KeyTicket, hc.KeyURL = sdkKeyPreviewTicket, keyHub
+			in.keyHubURL = keyHub
+		}
+		in.hc = hc
+		cmd, berr := hc.build()
 		if berr != nil {
 			in.add(http.StatusConflict, "headless_command", berr.Error())
 		} else {
@@ -307,6 +336,21 @@ func (g *guardService) runLauncherWith(ctx context.Context, presetID string, now
 		return LauncherRunPlan{}, zero, in.errs[0]
 	}
 	conv, warnings, maxRunSec, cmd := in.conv, in.warnings, in.maxRunSec, in.command
+	if in.keyHubURL != "" {
+		// Key 来源是 Hub：此刻才签发真票据（预览里是占位），再把命令拼一遍。
+		// 签发之后到提交之间任何一步失败，票据都只是一串没人知道的随机数，几分钟后自己过期。
+		ticket, terr := g.h.issueSDKKeyTicketFor(ctx, p.Host, p.ID, sdkKeyTicketTTLFor(in.host))
+		if terr != nil {
+			return LauncherRunPlan{}, zero, sdkKeyRunError(terr)
+		}
+		hc := in.hc
+		hc.KeyTicket = ticket
+		built, berr := hc.build()
+		if berr != nil {
+			return LauncherRunPlan{}, zero, newWakeError(http.StatusConflict, "headless_command", berr.Error())
+		}
+		cmd = built
+	}
 
 	desc, userAgent := fmt.Sprintf("预设「%s」的非交互续聊", p.Name), "relaymesh-launcher-run"
 	switch {
@@ -326,7 +370,7 @@ func (g *guardService) runLauncherWith(ctx context.Context, presetID string, now
 		Machine: p.Host, Workflow: strings.TrimSpace(run.WorkflowID), Conversation: conv, NewConversation: in.newConv, ContinueConversation: in.cont, AfterNew: afterNew,
 		Cwd: strings.TrimSpace(p.Dir), Command: cmd, Shell: in.shell,
 		Description: desc, Thread: launcherThreadPrefix + p.ID,
-		TimeoutSec: maxRunSec,
+		TimeoutSec: maxRunSec, ResourceStats: run.WantsResourceStats(),
 	})
 	if serr != nil {
 		var te *termexec.Error
@@ -339,8 +383,9 @@ func (g *guardService) runLauncherWith(ctx context.Context, presetID string, now
 	plan := LauncherRunPlan{
 		Name: p.Name, Host: p.Host, RunID: res.RunID, RunState: res.State,
 		Posture: run.EffectivePosture(), Model: run.Model, ConversationID: conv, NewConversation: in.newConv, AfterNew: afterNew, Continue: in.cont, MaxRunSeconds: maxRunSec, Warnings: warnings,
+		Engine: engineTag(run), KeyHub: in.keyHubURL != "",
 	}
-	if plan.Posture == store.HeadlessPostureAllowlist {
+	if plan.Posture == store.HeadlessPostureAllowlist && !run.IsSDK() { // 白名单是 CLI 的概念：SDK 本地运行没有逐条命令审批，这条提示对它不适用
 		plan.Warnings = append(plan.Warnings, allowlistRunWarning)
 	}
 	if res.State == model.RunAwaitingApproval {
@@ -365,10 +410,7 @@ func (g *guardService) runLauncherWith(ctx context.Context, presetID string, now
 // launcherAutoLineText 是自动续跑提交运行时聊天里的系统行：谁发起的、第几次、为什么、接着哪个对话、什么模型与权限。
 // 和手动运行一样，不含提示词与命令。
 func launcherAutoLineText(plan LauncherRunPlan, auto autoRunInfo) string {
-	posture := "只放行白名单内的操作"
-	if plan.Posture == store.HeadlessPostureForce {
-		posture = "放开全部命令（--force）"
-	}
+	posture := planPostureText(plan)
 	modelName := plan.Model
 	if modelName == "" {
 		modelName = "默认模型"
@@ -382,13 +424,13 @@ func launcherAutoLineText(plan LauncherRunPlan, auto autoRunInfo) string {
 }
 
 // convPhrase 是聊天系统行里「这次运行接哪个对话」的说法：续聊写对话编号的前 8 位，新开对话（#176）直接写「新开对话」，
-// 最近会话（#191）写明接哪个由 Cursor CLI 决定。
+// 最近会话（#191）写明接哪个由 Cursor CLI（SDK 引擎是垫片，#384）决定。
 func convPhrase(plan LauncherRunPlan) string {
 	switch {
 	case plan.NewConversation:
 		return "新开对话"
 	case plan.Continue:
-		return "接着最近的对话（由 Cursor CLI 决定）"
+		return "接着最近的对话（由 " + continueDecider(plan.Engine == store.HeadlessEngineSDK) + " 决定）"
 	}
 	return "接着对话 " + shortConv(plan.ConversationID)
 }
@@ -401,10 +443,7 @@ func launcherRunLineText(plan LauncherRunPlan) string {
 // launcherPlanSummary 是运行系统行括号里的那一段：非交互续聊 · 接着哪个对话 · 什么模型 · 什么权限（· 最长运行多久）。
 // 手动运行与项目管理 Agent 发起的运行（agent_run.go）共用，所以两种系统行描述运行的口径一致。
 func launcherPlanSummary(plan LauncherRunPlan) string {
-	posture := "只放行白名单内的操作"
-	if plan.Posture == store.HeadlessPostureForce {
-		posture = "放开全部命令（--force）"
-	}
+	posture := planPostureText(plan)
 	modelName := plan.Model
 	if modelName == "" {
 		modelName = "默认模型"
@@ -414,6 +453,26 @@ func launcherPlanSummary(plan LauncherRunPlan) string {
 		limit = " · 最长运行 " + runLimitText(plan.MaxRunSeconds) // 只在预设设了时限时写：默认的 7 天不是用户的选择，不占位置
 	}
 	return fmt.Sprintf("非交互续聊 · %s · %s · %s%s", convPhrase(plan), modelName, posture, limit)
+}
+
+// planPostureText 是聊天系统行里「什么权限」的说法。SDK 引擎没有白名单 / --force 这套姿态（SDK 本地运行没有逐条命令审批），
+// 写成引擎名；写「只放行白名单内的操作」会让人以为这次运行受白名单约束（#384）。
+func planPostureText(plan LauncherRunPlan) string {
+	switch {
+	case plan.Engine == store.HeadlessEngineSDK:
+		return "Cursor SDK 引擎"
+	case plan.Posture == store.HeadlessPostureForce:
+		return "放开全部命令（--force）"
+	}
+	return "只放行白名单内的操作"
+}
+
+// continueDecider 是「最近会话」接哪个对话的决定者：Cursor CLI，SDK 引擎是垫片（它按目录里最近的 SDK 对话来选）。
+func continueDecider(sdk bool) string {
+	if sdk {
+		return "SDK 垫片"
+	}
+	return "Cursor CLI"
 }
 
 // shortConv 取对话编号的前 8 位用来显示（编号本身不是秘密，只是太长）。
@@ -478,10 +537,11 @@ func (g *guardService) launcherPick(ctx context.Context, run store.HeadlessRun, 
 		views = v
 	}
 
+	sdk := run.IsSDK()
 	conv := run.ConversationID
 	switch run.EffectiveSource() {
 	case store.HeadlessSourceContinue:
-		return g.pickContinue(ctx, wf, views)
+		return g.pickContinue(ctx, wf, views, sdk)
 	case store.HeadlessSourceNew:
 		if after := run.EffectiveAfterNew(); after != store.HeadlessAfterRemember {
 			if prefer == "" {
@@ -498,14 +558,20 @@ func (g *guardService) launcherPick(ctx context.Context, run store.HeadlessRun, 
 		}
 	}
 
+	// SDK 引擎（#396）：没固定对话编号时只接着 SDK 自己记的对话，hook 汇报的编辑器 / CLI 对话（会话列表与对话链路）一概不看——
+	// SDK 认不得它们，--resume 过去只会 not_found。固定了编号的照旧（用户明确指定的）。会话列表只用来给这个对话做状态保护。
+	if sdk && conv == "" {
+		conv = g.sdkRememberedConversation(ctx, wf)
+	}
+
 	var cur *store.AgentSessionView
 	for i := range views {
-		if (conv != "" && views[i].ConversationID == conv) || (conv == "" && views[i].ConversationID != "") {
+		if (conv != "" && views[i].ConversationID == conv) || (conv == "" && !sdk && views[i].ConversationID != "") {
 			cur = &views[i]
 			break
 		}
 	}
-	if conv == "" {
+	if conv == "" && !sdk {
 		switch {
 		case cur != nil:
 			conv = cur.ConversationID
@@ -520,7 +586,14 @@ func (g *guardService) launcherPick(ctx context.Context, run store.HeadlessRun, 
 			if e := liveAgentError(views); e != nil {
 				return convPick{Err: e}
 			}
-			return convPick{Mode: convNew, Warnings: []string{newConversationNotice}}
+			notice := newConversationNotice
+			if sdk {
+				notice = sdkNewConversationNotice
+			}
+			return convPick{Mode: convNew, Warnings: []string{notice}}
+		}
+		if sdk {
+			return convPick{Err: sdkNoConversationError()}
 		}
 		return convPick{Cur: cur, Err: newWakeError(http.StatusConflict, "no_conversation",
 			"还不知道要接着哪个对话（hook 没汇报过这个工作流的对话编号）：在预设里固定一个对话编号，或先让智能体在这个工作流里跑一次")}
@@ -535,10 +608,19 @@ func (g *guardService) launcherPick(ctx context.Context, run store.HeadlessRun, 
 // pickContinue 是「最近会话」（--continue）的运行前检查：Hub 在运行前不知道 Cursor CLI 会接到哪个对话，
 // 只能按这个工作流已知的对话做近似的保护——已知对话正在工作 / 等你时拒绝（与指定会话同一套 conversation_live），
 // 未知就放行；任何情况都带一条「可能接错」的提示。
-func (g *guardService) pickContinue(ctx context.Context, wf string, views []store.AgentSessionView) convPick {
+//
+// SDK 引擎的「最近会话」（#396）由垫片按目录里最近的 SDK 对话来选：Hub 能猜的只有这个工作流记着的 SDK 对话，
+// 状态保护也只看它——编辑器 / CLI 里的对话在不在运行，与 SDK 要接的对话无关。
+func (g *guardService) pickContinue(ctx context.Context, wf string, views []store.AgentSessionView, sdk bool) convPick {
 	var cur *store.AgentSessionView
+	want := ""
+	if sdk {
+		if want = g.sdkRememberedConversation(ctx, wf); want == "" {
+			views = nil // 没有已知的 SDK 对话：不拿别的引擎的对话做状态保护
+		}
+	}
 	for i := range views {
-		if views[i].ConversationID != "" {
+		if (want == "" && views[i].ConversationID != "") || (want != "" && views[i].ConversationID == want) {
 			cur = &views[i]
 			break
 		}
@@ -549,7 +631,11 @@ func (g *guardService) pickContinue(ctx context.Context, wf string, views []stor
 		pk.Err = err
 		return pk
 	}
-	pk.Warnings = append([]string{continueNotice}, warnings...)
+	notice := continueNotice
+	if sdk {
+		notice = sdkContinueNotice
+	}
+	pk.Warnings = append([]string{notice}, warnings...)
 	return pk
 }
 
@@ -705,6 +791,7 @@ func (g *guardService) launcherRunViews(ctx context.Context, now time.Time) (map
 		state = store.GuardStateDoc{}
 	}
 	out := map[string]LauncherRunView{}
+	maxRuns := g.h.autoResumeLimit(ctx) // 界面上显示「24 小时内最多几次」：与实际检查读的是同一个数
 	for _, p := range launchers {
 		if !p.IsHeadless() {
 			continue
@@ -714,7 +801,7 @@ func (g *guardService) launcherRunViews(ctx context.Context, now time.Time) (map
 			continue
 		}
 		v := g.runViewOf(ctx, *rec, now)
-		v.Auto = autoResumeViewOf(p, state.Presets[p.ID], *rec, g.autoResumeOK(p))
+		v.Auto = autoResumeViewOf(p, state.Presets[p.ID], *rec, g.autoResumeOK(p), maxRuns)
 		out[p.ID] = v
 	}
 	return out, nil
@@ -846,6 +933,9 @@ func (g *guardService) runViewOf(ctx context.Context, rec model.TerminalRun, now
 		TimeoutSec: rec.TimeoutSec, By: parseAgentRunSuffix(rec.Description),
 		Mode: runModeOf(rec.Command), Conversation: convOfRun(rec),
 	}
+	if isSDKCommand(rec.Command) {
+		v.Engine = store.HeadlessEngineSDK
+	}
 	if model.IsFinalRunState(rec.State) {
 		// 输出不超过开头预览的容量时，整份输出都在 PreviewHead、PreviewTail 为空；更长时结尾在 PreviewTail。
 		src := rec.PreviewTail
@@ -853,6 +943,7 @@ func (g *guardService) runViewOf(ctx context.Context, rec model.TerminalRun, now
 			src = rec.PreviewHead
 		}
 		v.Reply = extractRunReply(src)
+		v.SDK = extractRunSDK(src) // SDK 垫片或 CLI 主机守护进程（#407）写的资源行；没有就是 nil
 		v.Silent = g.runWasSilent(ctx, rec)
 		if rec.State == model.RunCancelled || rec.State == model.RunRejected || rec.State == model.RunDenied ||
 			rec.State == model.RunLost || (rec.State == model.RunFailed && rec.ExitCode == nil) {
@@ -862,6 +953,8 @@ func (g *guardService) runViewOf(ctx context.Context, rec model.TerminalRun, now
 		if v.Failure != nil && v.Failure.Raw != "" && v.Reply == v.Failure.Raw {
 			v.Reply = "" // 失败时「最后一条回复」常常就是 CLI 的那行错误：已经在失败说明里了，不重复显示
 		}
+	} else if v.Active && g.h.exec != nil {
+		v.SDK = g.h.exec.watch.sdkView(rec.RunID) // 运行中：监视实时读到的最新资源数据（没有监视、或还没读到时为空）
 	}
 	return v
 }
@@ -929,7 +1022,7 @@ func (h *Hub) handleLauncherRun(c *gin.Context) {
 	}
 	h.audit.record(ctx, auditEvent{
 		Event: EvLauncherRun, Actor: subjectOf(c), IP: c.ClientIP(), MachineCode: preset.Host, RunID: plan.RunID,
-		Detail: fmt.Sprintf("preset=%s posture=%s", preset.ID, plan.Posture),
+		Detail: launcherRunDetail(preset.ID, plan.Posture, plan.Engine, plan.KeyHub, ""),
 	})
 	c.JSON(http.StatusOK, gin.H{"run": plan})
 }

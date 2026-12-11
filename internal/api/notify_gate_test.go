@@ -153,7 +153,8 @@ func waitDone(t *testing.T, done chan *httptest.ResponseRecorder) {
 	}
 }
 
-// 阻塞待答是穿透类：免打扰 + 会话静音下两条通道照常到达；ntfy 走的仍是老的构造器（标题、优先级、不带摘要）。
+// 阻塞待答是穿透类：免打扰 + 会话静音下两条通道照常到达；ntfy 走的仍是老的构造器（标题、优先级、不带摘要），
+// 点击地址和浏览器通道是同一条深链（直接落在这条请求所在的工作流与会话上，#332）。
 func TestNotifyGate_BlockingFeedbackPenetratesAndLegacyPushIsUnchanged(t *testing.T) {
 	g := newGateRig(t)
 	g.setPrefs(map[string]any{"dnd": true})
@@ -178,8 +179,9 @@ func TestNotifyGate_BlockingFeedbackPenetratesAndLegacyPushIsUnchanged(t *testin
 	posts := g.fake.waitFor(t, 1)
 	b := posts[0].Body
 	msg, _ := b["message"].(string)
-	if b["title"] != "智能体在等你回复" || b["priority"] != float64(4) || b["click"] != "https://rm.example.com/" {
-		t.Fatalf("老渠道的推送应保持原样（固定标题、配置优先级、固定点击地址）：%+v", b)
+	wantClick := "https://rm.example.com" + p.DeepLink
+	if b["title"] != "智能体在等你回复" || b["priority"] != float64(4) || b["click"] != wantClick {
+		t.Fatalf("老渠道的推送应保持固定标题与配置优先级，点击地址指向这条请求（想要 %q）：%+v", wantClick, b)
 	}
 	if !strings.Contains(msg, "请确认方案") || !strings.Contains(msg, "项目：Demo") || strings.Contains(msg, "方案已就绪") {
 		t.Fatalf("推送正文应含标题与项目、不含摘要：%q", msg)
@@ -304,9 +306,16 @@ func TestNotifyGate_AsyncAskBecomesAskCard(t *testing.T) {
 	if p.Kind != notify.KindAskCard || p.Penetrate || p.Preview != "先做 A 还是先做 B？" || p.WorkflowID != "wf-ask" || p.ID != "ask:wf-ask:Q1" {
 		t.Fatalf("ask_card 载荷不对：%+v", p)
 	}
+	// 深链选中这个工作流并点名这张卡（#332）：只给工作流的话，点开后还得在卡片列表里自己找。
+	if p.DeepLink != "/?wf=wf-ask&q=Q1" {
+		t.Fatalf("ask_card 的深链应点名 Q1：%q", p.DeepLink)
+	}
 	posts := g.fake.waitFor(t, 1)
 	if posts[0].Body["message"] != "先做 A 还是先做 B？" || posts[0].Body["priority"] != float64(3) {
 		t.Fatalf("ask_card 的 ntfy 报文不对：%+v", posts[0].Body)
+	}
+	if posts[0].Body["click"] != "https://rm.example.com/?wf=wf-ask&q=Q1" {
+		t.Fatalf("ask_card 的点击地址应点名 Q1：%v", posts[0].Body["click"])
 	}
 
 	// 同一问题（标题与选项相同）仍在待处理：没有新建，不再通知。
@@ -325,13 +334,22 @@ func TestNotifyGate_RunEndIsNtfyOnlyAndRespectsDND(t *testing.T) {
 	g := newGateRig(t)
 	hook := g.srv.notifier.RunEndHook()
 
-	hook(longRun("r-1", nil))
+	hook(longRun("r-1", func(ev *terminal.RunEndEvent) { ev.Run.ThreadKey = "t1ab" }))
 	posts := g.fake.waitFor(t, 1)
 	if posts[0].Body["title"] != "模型命令失败（退出码 2）" || posts[0].Body["priority"] != float64(4) {
 		t.Fatalf("运行结束的推送应保持原样：%+v", posts[0].Body)
 	}
+	// 点开落在这次运行所在的模型线程页并点名这次运行（#332）；没有线程键的老数据退回终端页。
+	if posts[0].Body["click"] != "https://rm.example.com/exec/r/t1ab?run=r-1" {
+		t.Fatalf("运行结束的点击地址应指向线程页上的这次运行：%v", posts[0].Body["click"])
+	}
 	if got := g.notifies(); len(got) != 0 {
 		t.Fatalf("运行结束没有浏览器通道：%+v", got)
+	}
+	hook(longRun("r-1b", nil))
+	posts = g.fake.waitFor(t, 2)
+	if posts[1].Body["click"] != "https://rm.example.com/exec" {
+		t.Fatalf("没有线程键的运行应退回终端页：%v", posts[1].Body["click"])
 	}
 
 	g.setPrefs(map[string]any{"dnd": true})
@@ -359,6 +377,9 @@ func TestNotifyGate_AutoResumeGaveUpPenetratesWithItsOwnWording(t *testing.T) {
 	posts := g.fake.waitFor(t, 1)
 	if posts[0].Body["title"] != "「夜间回归」不再自动续跑" {
 		t.Fatalf("ntfy 标题不对：%+v", posts[0].Body)
+	}
+	if posts[0].Body["click"] != "https://rm.example.com/exec" {
+		t.Fatalf("不再自动续跑的点击地址应落在终端页：%v", posts[0].Body["click"])
 	}
 	msg, _ := posts[0].Body["message"].(string)
 	if !strings.Contains(msg, "连续 2 次") || !strings.Contains(msg, "这次的失败原因：Cursor CLI 报了「可重试」的错误") || strings.Contains(msg, "一键唤醒") {

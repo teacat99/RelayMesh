@@ -231,7 +231,7 @@ func TestBoardWhyClosedTasksAndModulesStillPin(t *testing.T) {
 	done := mustCreate(t, e.st, WorkItemInput{WorkflowID: "wf-late", Title: "已经做完的任务"}, e.human)
 	shelved := mustCreate(t, e.st, WorkItemInput{WorkflowID: "wf-late", Title: "搁置的任务"}, e.human)
 	mustUpdate(t, e.st, done.ID, WorkItemPatch{State: sp(model.WorkStateDone), Conclusion: sp("做完了")}, e.human)
-	mustUpdate(t, e.st, shelved.ID, WorkItemPatch{State: sp(model.WorkStateShelved), Conclusion: sp("先不做")}, e.human)
+	mustUpdate(t, e.st, shelved.ID, WorkItemPatch{State: sp(model.WorkStateShelved), Conclusion: sp("先不做"), ResumeWhen: sp("等排期")}, e.human)
 	e.register(t, "/tmp/late")
 
 	// 任务都已关闭，照样钉住（个数里也算上）。

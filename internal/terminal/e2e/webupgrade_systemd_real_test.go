@@ -8,6 +8,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -29,7 +31,17 @@ import (
 //  2. 有活动会话时，没有确认的请求被拒绝（并带回会话摘要）；确认后升级完成，程序、版本、请求状态与主机上的结果记录都对；
 //  3. 升级只重启 Agent：会话守护进程的进程号不变，里面的 Shell 原样存活（升级不打断正在运行的命令）；
 //  4. 已经是服务端自带的版本时不再升级；
-//  5. 新版本通过了自检却起不来：升级进程在超时后自动还原旧版本，请求以「已还原」收场，会话同样不受影响。
+//  5. 新版本通过了自检却起不来：升级进程在超时后自动还原旧版本，请求以「已还原」收场，会话同样不受影响；
+//  6. 升级进程在「程序已替换、还没确认」时被杀（断电、被 OOM 杀、被误杀的缩影）：升级事务日志留在半路，
+//     接上线的新版本发现负责的进程没了，把事务确认下来并补上成功记录——不会留下谁也不管的半截升级。
+//     （这一步需要第三个版本的程序：RM_E2E_AGENT_NEWER，scripts/e2e-systemd/run.sh 会准备好。）
+//  7. 升级前预演（#336）：成功的升级之前，Agent 让新程序对真实的 Hub 做一次探测握手，日志里留着「探测握手，通过」；
+//     预演没通过（新程序能跑、报对了版本，对服务端的探测握手却连不上）时不交接——已安装的程序、Agent 与守护进程的进程号都不变，
+//     没有新的升级事务、没有暂存的程序，请求以 failed（verify，原因写明「升级前预演没有通过」）收场，会话原样存活。
+//     坏版本的演练因此多了一个前提：它得能通过预演（只有「通过预演、装上之后才起不来」，才轮得到自动还原）。
+//  8. 升级进度汇报（#338）：交接之后升级进程用升级票据把每一步汇报给 Hub——成功的升级在审计里留下 prepared、backed_up、swapped
+//     （成功本身不汇报，Hub 只认新版本的握手），升级进程收尾后作业单与队列都不留在磁盘上；坏版本的升级一路汇报到 rolling_back，
+//     不会出现 failed / interrupted。
 
 // stageDist 往分发目录里放一个 Agent 程序，并写好 VERSION。先写临时文件再改名，Hub 永远不会读到半截文件。
 func stageDist(t *testing.T, dist, asset, version string, content []byte) {
@@ -70,6 +82,94 @@ func installedVersion(t *testing.T, bin string) string {
 	return strings.TrimSpace(string(out))
 }
 
+// selfcheckReport 拼出 selfcheck 的结果行 JSON（RM-SELFCHECK 之后的部分）：probe 是探测结果，extra 是追加的字段（以逗号开头）。
+func selfcheckReport(ver, probe, extra string) string {
+	return fmt.Sprintf(`{"v":1,"version":%q,"protocol":%d,"os":"linux","arch":%q,"probe":%q%s}`, ver, termproto.ProtocolVersion, runtime.GOARCH, probe, extra)
+}
+
+// fakeAgentScript 返回一个只会回答 version 与 selfcheck 的假「新程序」（shell 脚本）：version 报 ver；selfcheck 打印结果行并以
+// selfcheckExit 退出；其余任何子命令——比如被升级进程当成服务启动——都报错退出。
+func fakeAgentScript(ver, report string, selfcheckExit int) string {
+	return fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = version ]; then echo 'RelayMesh Agent %s'; exit 0; fi\nif [ \"$1\" = selfcheck ]; then echo 'RM-SELFCHECK %s'; exit %d; fi\necho 'boom: cannot start' >&2\nexit 1\n", ver, report, selfcheckExit)
+}
+
+// upgradeReportSteps 读审计里某次升级请求收到的汇报步骤，按序号先后排列。管理员发起的升级，Hub 对升级进程汇报的每一步
+// 记一条 agent_web_upgrade 审计，详情形如「step id=<请求编号> step=swapped seq=3」。
+func upgradeReportSteps(t *testing.T, h *hub, jobID string) []string {
+	t.Helper()
+	var out struct {
+		Logs []struct {
+			Event  string `json:"event"`
+			Detail string `json:"detail"`
+		} `json:"logs"`
+	}
+	if c := h.api.call("GET", "/audit?limit=500", nil, &out); c != 200 {
+		t.Fatalf("读取审计: HTTP %d", c)
+	}
+	type rec struct {
+		seq  int
+		step string
+	}
+	var recs []rec
+	prefix := "step id=" + jobID + " step="
+	for _, e := range out.Logs {
+		if e.Event != terminal.EvWebUpgrade || !strings.HasPrefix(e.Detail, prefix) {
+			continue
+		}
+		f := strings.Fields(strings.TrimPrefix(e.Detail, prefix))
+		if len(f) < 2 || !strings.HasPrefix(f[1], "seq=") {
+			continue
+		}
+		n, err := strconv.Atoi(strings.TrimPrefix(f[1], "seq="))
+		if err != nil {
+			continue
+		}
+		recs = append(recs, rec{n, f[0]})
+	}
+	sort.Slice(recs, func(i, j int) bool { return recs[i].seq < recs[j].seq })
+	steps := make([]string, 0, len(recs))
+	for _, r := range recs {
+		steps = append(steps, r.step)
+	}
+	return steps
+}
+
+// hasInOrder 看 steps 里是否按先后顺序（可以夹着别的步骤）出现了 want 里的每一步。
+func hasInOrder(steps []string, want ...string) bool {
+	i := 0
+	for _, s := range steps {
+		if i < len(want) && s == want[i] {
+			i++
+		}
+	}
+	return i == len(want)
+}
+
+// waitReportSteps 等审计里出现按顺序的 want 步骤（汇报是升级进程在后台送出的，比请求的状态变化稍晚一点）。
+func waitReportSteps(t *testing.T, h *hub, jobID string, want ...string) []string {
+	t.Helper()
+	var steps []string
+	waitUntil(t, 20*time.Second, fmt.Sprintf("Hub 收到升级进程汇报的步骤 %v", want), func() bool {
+		steps = upgradeReportSteps(t, h, jobID)
+		return hasInOrder(steps, want...)
+	})
+	return steps
+}
+
+// journalHas 看某个单元的日志里有没有 want。日志里连「已连接并上线」这种一定会有的行都没有（容器里的 journald 没收到）时
+// usable 为 false，调用方不应据此下结论。
+func journalHas(unit, want string) (found, usable bool) {
+	out, err := exec.Command("journalctl", "-u", unit, "--no-pager", "-o", "cat").CombinedOutput()
+	if err != nil {
+		return false, false
+	}
+	s := string(out)
+	if !strings.Contains(s, "已连接并上线") {
+		return false, false
+	}
+	return strings.Contains(s, want), true
+}
+
 func TestRealSystemdWebUpgrade(t *testing.T) {
 	if os.Getenv("RM_E2E_SYSTEMD") != "1" {
 		t.Skip("设置 RM_E2E_SYSTEMD=1 才会在本机安装 / 卸载真实的 systemd 系统服务（用 scripts/e2e-systemd/run.sh 在一次性容器里跑）")
@@ -108,8 +208,13 @@ func TestRealSystemdWebUpgrade(t *testing.T) {
 		if t.Failed() {
 			out, _ := exec.Command("journalctl", "-u", "relaymesh-agent.service", "-n", "40", "--no-pager").CombinedOutput()
 			t.Logf("---- relaymesh-agent.service 日志 ----\n%s", out)
+			upOut, _ := exec.Command("journalctl", "-u", "relaymesh-agent-upgrade-*", "-n", "60", "--no-pager").CombinedOutput()
+			t.Logf("---- 瞬态升级单元（升级进程）日志 ----\n%s", upOut)
 			if b, err := os.ReadFile(filepath.Join(dataDir, "upgrade", "last.json")); err == nil {
 				t.Logf("---- 主机上的升级结果记录 ----\n%s", b)
+			}
+			if b, err := os.ReadFile(agent.UpgradeTxnPath(dataDir)); err == nil {
+				t.Logf("---- 主机上的升级事务日志 ----\n%s", b)
 			}
 		}
 		bin := installed
@@ -226,6 +331,17 @@ func TestRealSystemdWebUpgrade(t *testing.T) {
 	if got.UpgradeAvailable {
 		t.Fatal("升级后不应再提醒升级")
 	}
+	// 升级进程在换上新程序、重启 Agent 之前，就已用升级票据把「接手、备份、替换」逐步汇报给了 Hub（#338）；
+	// 成功本身不汇报：窗口在新版本握手时就关了，Hub 认的是握手。
+	okSteps := waitReportSteps(t, h, got.UpgradeJob.ID, termproto.UpgradeStepPrepared, termproto.UpgradeStepBackedUp, termproto.UpgradeStepSwapped)
+	for _, s := range okSteps {
+		if termproto.UpgradeStepTerminal(s) {
+			t.Fatalf("成功的升级不应收到终态汇报: %v", okSteps)
+		}
+	}
+	if !termproto.ValidUpgradeStep(got.UpgradeJob.Step) {
+		t.Fatalf("请求的状态里应带着最近一步汇报，实际 %q", got.UpgradeJob.Step)
+	}
 	// 成功的结果记录由升级进程在确认新版本连上之后才写下（Hub 靠版本变化就知道完成了；记录随 Agent 下一次握手带给 Hub），
 	// 所以这里直接看主机上的文件。
 	waitUntil(t, 20*time.Second, "主机上留下了升级成功的记录", func() bool {
@@ -234,6 +350,13 @@ func TestRealSystemdWebUpgrade(t *testing.T) {
 	})
 	if out := installedVersion(t, installed); !strings.Contains(out, newVer) {
 		t.Fatalf("已安装的程序应是新版本，实际 %q", out)
+	}
+	// 升级前预演真的跑了，而且是新程序对真实 Hub 做的探测握手（旧版本 Agent 把结论写在它的日志里）。
+	wantRehearsal := "升级前预演：新程序 " + newVer + " 对服务端做了探测握手，通过（服务端判定这台主机为 enabled）"
+	if found, usable := journalHas("relaymesh-agent.service", wantRehearsal); usable && !found {
+		t.Fatalf("Agent 的日志里应有预演通过的记录 %q", wantRehearsal)
+	} else if !usable {
+		t.Log("容器里的 journald 没有收到 Agent 的日志，跳过「预演通过」的日志核对")
 	}
 	if now := unitMainPID(t, "relaymesh-agent.service"); now == agentPID || !unitActive("relaymesh-agent.service") {
 		t.Fatalf("Agent 应已被重启并在运行（进程号 %d → %d）", agentPID, now)
@@ -244,6 +367,13 @@ func TestRealSystemdWebUpgrade(t *testing.T) {
 		out, _ := exec.Command("systemctl", "list-units", "--all", "--no-legend", "relaymesh-agent-upgrade-*").Output()
 		return strings.TrimSpace(string(out)) == ""
 	})
+	// 升级进程收尾后，作业单（里面有一次性票据）与上报队列都不该留在磁盘上。
+	upgradeDir := agent.UpgradeDir(dataDir)
+	for _, p := range []string{agent.UpgradeJobPath(upgradeDir), filepath.Join(upgradeDir, "report-queue.json")} {
+		if _, err := os.Stat(p); err == nil {
+			t.Fatalf("成功的升级收尾后不应留下 %s", p)
+		}
+	}
 	// 升级完成后开关仍然保持（升级不替主机所有者改主意）。
 	if got.WebUpgrade != "on" {
 		t.Fatalf("升级后允许开关应保持 on，实际 %q", got.WebUpgrade)
@@ -255,9 +385,53 @@ func TestRealSystemdWebUpgrade(t *testing.T) {
 		t.Fatalf("已是最新时应拒绝: HTTP %d code=%q", c, rejected.Code)
 	}
 
-	// —— 6. 坏版本：能通过 version 自检，装上之后却起不来 → 超时自动还原旧版本 ——
-	bad := "#!/bin/sh\nif [ \"$1\" = version ]; then echo 'RelayMesh Agent " + badVer + "'; exit 0; fi\necho 'boom: cannot start' >&2\nexit 1\n"
-	stageDist(t, dist, asset, badVer, []byte(bad))
+	// —— 5b. 升级前预演没通过：新程序能跑、报对了版本，对服务端的探测握手却连不上 → 不交接，什么都不动 ——
+	// 用一个「version 正常、selfcheck 报告连不上服务端」的脚本来演：Agent 在交接之前对新程序运行 selfcheck，
+	// 失败的结果行加退出码 1，与新程序真的连不上服务端时一模一样（真实的探测握手见 internal/terminal 的 TestLive* 与下面成功的几次升级）。
+	waitUntil(t, 60*time.Second, "上一次升级的事务已收尾", func() bool {
+		txn, ok, err := agent.ReadUpgradeTxn(dataDir)
+		return err == nil && ok && txn.Terminal()
+	})
+	const noRehearsalVer = "v1.7.5-norehearsal"
+	stageDist(t, dist, asset, noRehearsalVer, []byte(fakeAgentScript(noRehearsalVer, selfcheckReport(noRehearsalVer, "failed", `,"class":"connect","detail":"拨号失败: x509: certificate signed by unknown authority"`), 1)))
+	waitHost(t, h, code, "Hub 看到更新的自带版本", func(v terminal.HostView) bool { return v.UpgradeAvailable && v.LatestAgentVersion == noRehearsalVer })
+	agentBeforeRehearsal := unitMainPID(t, "relaymesh-agent.service")
+	holderBeforeRehearsal := unitMainPID(t, "relaymesh-holder.service")
+	txnBefore, txnBeforeOK, _ := agent.ReadUpgradeTxn(dataDir)
+	if c := post(map[string]any{"confirm_sessions": true}, &accepted); c != 200 || accepted.UpgradeJob == nil {
+		t.Fatalf("发起升级失败: HTTP %d", c)
+	}
+	refusedByRehearsal := waitHostFor(t, h, code, 60*time.Second, "预演没通过：请求以 failed 收场，没有交接", func(v terminal.HostView) bool {
+		return v.Online && v.UpgradeJob != nil && v.UpgradeJob.State == terminal.UpgradeJobFailed && v.UpgradeJob.To == noRehearsalVer
+	})
+	if j := refusedByRehearsal.UpgradeJob; j.Code != termproto.UpgradeCodeVerify || j.RolledBack ||
+		!strings.Contains(j.Detail, "升级前预演没有通过") || !strings.Contains(j.Detail, "连不上服务端") || !strings.Contains(j.Detail, "没有改动任何东西") {
+		t.Fatalf("预演没通过应以 verify 失败、写明原因、且不是「已还原」: %+v", j)
+	}
+	if out := installedVersion(t, installed); !strings.Contains(out, newVer) {
+		t.Fatalf("预演没通过时已安装的程序应纹丝不动（仍是 %s），实际 %q", newVer, out)
+	}
+	if now := unitMainPID(t, "relaymesh-agent.service"); now != agentBeforeRehearsal {
+		t.Fatalf("预演没通过时 Agent 不应被重启（进程号 %d → %d）", agentBeforeRehearsal, now)
+	}
+	if now := unitMainPID(t, "relaymesh-holder.service"); now != holderBeforeRehearsal {
+		t.Fatalf("预演没通过时守护进程不应被重启（进程号 %d → %d）", holderBeforeRehearsal, now)
+	}
+	if txnAfter, ok, _ := agent.ReadUpgradeTxn(dataDir); ok != txnBeforeOK || txnAfter.From != txnBefore.From || txnAfter.To != txnBefore.To || txnAfter.State != txnBefore.State {
+		t.Fatalf("预演没通过时不应有新的升级事务: 前 %+v 后 %+v", txnBefore, txnAfter)
+	}
+	if ents, err := os.ReadDir(agent.UpgradeDir(dataDir)); err == nil {
+		for _, ent := range ents {
+			if info, ierr := ent.Info(); ierr == nil && info.Mode().IsRegular() && info.Mode()&0o111 != 0 {
+				t.Fatalf("预演没通过后不应留下暂存的程序: %s", ent.Name())
+			}
+		}
+	}
+	assertSessionIntact("预演没通过后")
+
+	// —— 6. 坏版本：能通过 version 与升级前预演，装上之后却起不来 → 超时自动还原旧版本 ——
+	// （预演只回答「新程序现在能不能连上服务端」；通过预演、却在服务单元的环境里起不来，正是预演兜不住、要靠自动还原兜底的那一类。）
+	stageDist(t, dist, asset, badVer, []byte(fakeAgentScript(badVer, selfcheckReport(badVer, "probe_ok", `,"status":"enabled"`), 0)))
 	waitHost(t, h, code, "Hub 看到更新的自带版本", func(v terminal.HostView) bool { return v.UpgradeAvailable && v.LatestAgentVersion == badVer })
 	holderBefore := unitMainPID(t, "relaymesh-holder.service")
 	if c := post(map[string]any{"confirm_sessions": true}, &accepted); c != 200 || accepted.UpgradeJob == nil {
@@ -268,6 +442,14 @@ func TestRealSystemdWebUpgrade(t *testing.T) {
 	})
 	if !failed.UpgradeJob.RolledBack {
 		t.Fatalf("请求应标明已还原: %+v", failed.UpgradeJob)
+	}
+	// 汇报一路到「开始还原」：旧版本重新连上后 Hub 可能已用握手收了尾，之后的 rolled_back 汇报有可能被拒收，所以只要求到 rolling_back；
+	// 但已还原的升级绝不该汇报 failed / interrupted。
+	badSteps := waitReportSteps(t, h, failed.UpgradeJob.ID, termproto.UpgradeStepPrepared, termproto.UpgradeStepBackedUp, termproto.UpgradeStepSwapped, termproto.UpgradeStepRollingBack)
+	for _, s := range badSteps {
+		if s == termproto.UpgradeStepFailed || s == termproto.UpgradeStepInterrupted {
+			t.Fatalf("已还原的升级不应汇报 failed / interrupted: %v", badSteps)
+		}
 	}
 	if failed.LastUpgrade == nil || failed.LastUpgrade.Outcome != termproto.UpgradeOutcomeRolledBack {
 		t.Fatalf("主机上的升级结果记录应是已还原: %+v", failed.LastUpgrade)
@@ -282,6 +464,94 @@ func TestRealSystemdWebUpgrade(t *testing.T) {
 		t.Fatalf("坏版本折腾期间守护进程不应被重启（进程号 %d → %d）", holderBefore, now)
 	}
 	assertSessionIntact("还原后")
+
+	// —— 6b. 升级进程在「程序已替换、还没确认」时被杀：新版本接手，把半截的事务确认下来 ——
+	// 做法：升级到一个更新的好版本；等升级进程把程序换好、新版本进程被拉起，立刻把整个瞬态升级单元冻住（SIGSTOP），
+	// 这样它必然没来得及确认；新版本连上 Hub 之后再 SIGKILL 它——负责的进程没了，事务停在半路。
+	// 随后新版本里常驻的恢复逻辑应发现「负责的进程没了、而自己已经连上 Hub」，把事务收尾为 confirmed 并补写成功记录。
+	if newerBin := os.Getenv("RM_E2E_AGENT_NEWER"); newerBin == "" {
+		t.Log("没有设置 RM_E2E_AGENT_NEWER，跳过「升级进程中途被杀」的演练")
+	} else {
+		const newerVer = "v1.9.0"
+		newerBytes, err := os.ReadFile(newerBin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// 上一次（坏版本）的升级进程可能还在收尾：它要等旧版本重新连上，才把事务记成「已还原」。事务没收尾时 Agent 会拒绝新的升级
+		// （PendingUpgradeTxn：主机现在不适合升级），所以先等它收尾——就像用户看到「稍后再试」之后做的那样。
+		// （第一版演练没等，新的请求恰好撞上它的收尾，在后面被悄悄拒绝，网页上只剩一个没有结果的升级。）
+		waitUntil(t, 90*time.Second, "上一次升级的事务已收尾", func() bool {
+			txn, ok, err := agent.ReadUpgradeTxn(dataDir)
+			return err == nil && ok && txn.Terminal()
+		})
+		stageDist(t, dist, asset, newerVer, newerBytes)
+		waitHost(t, h, code, "Hub 看到更新的自带版本", func(v terminal.HostView) bool { return v.UpgradeAvailable && v.LatestAgentVersion == newerVer })
+		agentBefore := unitMainPID(t, "relaymesh-agent.service")
+		holderBefore := unitMainPID(t, "relaymesh-holder.service")
+		if c := post(map[string]any{"confirm_sessions": true}, &accepted); c != 200 || accepted.UpgradeJob == nil {
+			t.Fatalf("发起升级失败: HTTP %d", c)
+		}
+		var upgradeUnit string
+		waitUntil(t, 90*time.Second, "新版本进程已被拉起、升级进程正等它连上 Hub", func() bool {
+			txn, ok, err := agent.ReadUpgradeTxn(dataDir)
+			if err != nil || !ok || txn.To != newerVer || txn.State != agent.TxnRestarted {
+				return false
+			}
+			if p := unitMainPID(t, "relaymesh-agent.service"); p == 0 || p == agentBefore { // 0 是 restart 期间的空档
+				return false
+			}
+			out, _ := exec.Command("systemctl", "list-units", "--all", "--no-legend", "--plain", "relaymesh-agent-upgrade-*").Output()
+			fields := strings.Fields(string(out))
+			if len(fields) == 0 {
+				return false
+			}
+			if exec.Command("systemctl", "kill", "--signal=SIGSTOP", fields[0]).Run() != nil {
+				return false
+			}
+			upgradeUnit = fields[0]
+			return true
+		})
+		waitHostFor(t, h, code, 90*time.Second, "新版本连上了 Hub（升级进程已被冻住，事务还没收尾）", func(v terminal.HostView) bool {
+			return v.Online && v.AgentVersion == newerVer
+		})
+		if txn, ok, err := agent.ReadUpgradeTxn(dataDir); err != nil || !ok || txn.Terminal() {
+			t.Fatalf("负责的升级进程还活着（只是被冻住）时，事务不应已被收尾: %+v ok=%v err=%v", txn, ok, err)
+		}
+		mustSudo(t, "systemctl", "kill", "--signal=SIGKILL", upgradeUnit)
+		var closed agent.UpgradeTxn
+		waitUntil(t, 90*time.Second, "新版本把没收尾的事务确认下来，并补写了成功记录", func() bool {
+			txn, ok, err := agent.ReadUpgradeTxn(dataDir)
+			n := agent.ReadUpgradeNote(dataDir)
+			if err != nil || !ok || txn.State != agent.TxnConfirmed || n == nil || n.Outcome != termproto.UpgradeOutcomeOK || n.To != newerVer {
+				return false
+			}
+			closed = txn
+			return true
+		})
+		if closed.From != newVer || closed.To != newerVer {
+			t.Fatalf("被收尾的应是 %s → %s 这一次: %+v", newVer, newerVer, closed)
+		}
+		wantRehearsalNewer := "升级前预演：新程序 " + newerVer + " 对服务端做了探测握手，通过（服务端判定这台主机为 enabled）"
+		if found, usable := journalHas("relaymesh-agent.service", wantRehearsalNewer); usable && !found {
+			t.Fatalf("Agent 的日志里应有预演通过的记录 %q", wantRehearsalNewer)
+		}
+		if out := installedVersion(t, installed); !strings.Contains(out, newerVer) {
+			t.Fatalf("已安装的程序应是 %s，实际 %q", newerVer, out)
+		}
+		if !unitActive("relaymesh-agent.service") {
+			t.Fatal("事务收尾后 Agent 服务应在运行")
+		}
+		if now := unitMainPID(t, "relaymesh-holder.service"); now != holderBefore {
+			t.Fatalf("升级进程被杀期间守护进程不应被重启（进程号 %d → %d）", holderBefore, now)
+		}
+		// 收尾是「确认」，不该再重启一次 Agent：它仍是连上 Hub 的那个进程。
+		pidAfter := unitMainPID(t, "relaymesh-agent.service")
+		time.Sleep(8 * time.Second)
+		if again := unitMainPID(t, "relaymesh-agent.service"); again != pidAfter {
+			t.Fatalf("确认事务不应重启 Agent（进程号 %d → %d）", pidAfter, again)
+		}
+		assertSessionIntact("升级进程被杀后")
+	}
 
 	// —— 7. 卸载：两个单元与进程都消失 ——
 	out := mustSudo(t, installed, "uninstall", "--purge", "--yes", "--data-dir", dataDir, "--config-dir", cfgDir)

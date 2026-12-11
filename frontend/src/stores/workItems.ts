@@ -22,6 +22,7 @@ import {
   groupSessionTasks,
   inBoard,
   isWorkState,
+  normalizeTaskSort,
   summarizeTracks,
   type BoardWhy,
   type ModuleSelection,
@@ -38,8 +39,12 @@ import {
   type WorkState,
   type WorkflowStat,
 } from '../lib/workItems'
+import { SAVED_FILTER_VERSION, migrateSavedStates } from '../lib/workSearch'
 import { registerConnectHook } from '../lib/connectHooks'
 import { whenSecondaryOpen } from '../lib/secondaryGate'
+import { createEpochCache } from '../lib/epochCache'
+import type { FeedFetchPlan } from '../lib/boardFeed'
+import { workBoardFeed } from '../lib/workBoardFeed'
 
 const FILTER_KEY = 'relaymesh_work_filter'
 
@@ -60,12 +65,18 @@ interface SavedFilter {
   closedDays?: number
   sort?: TaskSort
   states?: WorkState[]
+  /** 记录的版本（见 SAVED_FILTER_VERSION）；旧记录没有这个字段。 */
+  v?: number
 }
 
 function readSavedFilter(): SavedFilter {
   try {
     const raw = localStorage.getItem(FILTER_KEY)
-    return raw ? (JSON.parse(raw) as SavedFilter) : {}
+    if (!raw) return {}
+    const saved = JSON.parse(raw) as SavedFilter
+    // 旧记录里的状态筛选是用户没见过「评审」时存下的：补上评审，免得升级后评审任务在任务页悄悄看不见（#325）
+    const states = migrateSavedStates(saved.states, saved.v)
+    return states === saved.states ? saved : { ...saved, states }
   } catch {
     return {}
   }
@@ -104,6 +115,14 @@ function mergeItem(old: WorkItem, next: WorkItem): WorkItem {
 /** 会话时间线一次最多取多少条任务进展（更早的去任务页看）。 */
 const FEED_UPDATES_LIMIT = 60
 
+/**
+ * 会话页任务数据缓存的有效期与容量（#353 B）。切换工作流时要取整张任务表（带关联，生产上最重的工作流约 387 KB）加进展流，
+ * 而绝大多数切换发生在几十秒内、任务根本没变：60 秒内切回来、且期间没有任何任务相关的服务端事件 / 本页写入，就直接用上一份，不再发请求；
+ * 超过 60 秒或有变化照常取（取的时候服务端的弱 ETag 兜着，没变也只回一个 304）。最多留 3 个工作流（最近用到的），免得堆内存。
+ */
+const FEED_CACHE_TTL_MS = 60_000
+const FEED_CACHE_MAX = 3
+
 export const useWorkItemStore = defineStore('workItems', () => {
   const saved = readSavedFilter()
 
@@ -138,7 +157,7 @@ export const useWorkItemStore = defineStore('workItems', () => {
     kind: saved.kind || '',
     query: '',
     closedDays: typeof saved.closedDays === 'number' ? saved.closedDays : DEFAULT_CLOSED_DAYS,
-    sort: (saved.sort === 'recent' ? 'recent' : 'plan') as TaskSort,
+    sort: normalizeTaskSort(saved.sort) as TaskSort,
     /** 承接者过滤（共享任务板）：只在本次打开页面期间有效，不记在本机——换了项目 / 工作流，旧编号就没意义了。 */
     assignee: ASSIGNEE_ALL as string,
     /** 协作快捷筛选（指派给我 / 我派出的 / 待接取）：同样只在本次打开页面期间有效；「我」= filter.workflowId。 */
@@ -185,6 +204,17 @@ export const useWorkItemStore = defineStore('workItems', () => {
    */
   const changeTick = ref(0)
 
+  /**
+   * 会话页任务数据的缓存（#353 B，见顶部 FEED_CACHE_TTL_MS 的说明）：键是工作流编号。
+   * 任何任务相关的服务端事件、实时流重连（补取）和本页的写入都让它整体作废（onServerEvent / refreshAfterWrite / applyServerItem 三处），
+   * 宁可多取一次也不显示过期内容。
+   */
+  const feedCache = createEpochCache<{ items: WorkItem[]; links: WorkSessionLink[]; updates: WorkflowUpdate[] }>({
+    ttlMs: FEED_CACHE_TTL_MS,
+    max: FEED_CACHE_MAX,
+    name: 'workItemsFeed', // 命中 / 未命中原因 / 作废原因计数（#365 零期，window.__rmCacheStats）
+  })
+
   let loadSeq = 0
   let detailSeq = 0
   let feedSeq = 0
@@ -202,6 +232,7 @@ export const useWorkItemStore = defineStore('workItems', () => {
           closedDays: filter.closedDays,
           sort: filter.sort,
           states: filter.states,
+          v: SAVED_FILTER_VERSION,
         })
       )
     } catch {
@@ -241,7 +272,7 @@ export const useWorkItemStore = defineStore('workItems', () => {
   const visible = computed(() => scoped.value.filter(i => filter.states.includes(i.state)))
   const groups = computed(() => buildTaskGroups(visible.value, modules.value, { sort: filter.sort, expanded: batchExpanded }))
   const openTotal = computed(
-    () => (globalCounts.value.todo || 0) + (globalCounts.value.doing || 0) + (globalCounts.value.review || 0)
+    () => (globalCounts.value.todo || 0) + (globalCounts.value.user_review || 0) + (globalCounts.value.doing || 0) + (globalCounts.value.review || 0)
   )
   /** 当前项目的概况（来自工作流列表）。 */
   const currentStat = computed(() => workflows.value.find(w => w.workflow_id === filter.workflowId) || null)
@@ -299,6 +330,8 @@ export const useWorkItemStore = defineStore('workItems', () => {
       const res = await workItemsApi.list({
         workflow_id: filter.workflowId || undefined,
         closed_days: filter.closedDays || undefined,
+        // 队列视图（#378）要的位置由服务端算好随清单一起给：始终带上，切换到「队列」时不必再取一次（计算量可以忽略）
+        queue: true,
       })
       if (seq !== loadSeq) return
       items.value = res.items
@@ -402,22 +435,39 @@ export const useWorkItemStore = defineStore('workItems', () => {
 
   // ---------- 会话页的任务 ----------
 
+  /**
+   * 取一个工作流所在任务板的清单（会话页形态，#365 S1 瘦身）。能带条件就带条件：拿上一份的 ETag 问服务端，没变回 304、不传正文，
+   * 复用手里那份（S2a）；取回来之后登记「工作流 → 板」、条件请求的锚与按板的缓存（S2，逻辑见 lib/boardFeed.ts）。
+   */
+  async function fetchBoardFeed(workflowId: string, plan: FeedFetchPlan<WorkItem, WorkSessionLink>) {
+    const r = await workItemsApi.listFeed(workflowId, plan.anchor?.etag ?? '')
+    if (r.notModified) return workBoardFeed.settle(workflowId, plan, { kind: 'notModified' })
+    return workBoardFeed.settle(workflowId, plan, { kind: 'full', boardKey: r.list.board_key, etag: r.etag, items: r.list.items, links: r.list.links })
+  }
+
   /** 读取一个工作流的全部任务与「会话 ↔ 任务」关联。silent=true（服务端事件触发的刷新）不显示加载态，也不因暂时的网络错误清空已有内容。 */
   async function loadFeed(workflowId: string, silent = false) {
     const seq = ++feedSeq
+    // 发起时刻的世代与时间：回来时世代变了（请求在途期间又有事件 / 写入）这一份就不能当作最新的，不进缓存
+    const startedEpoch = feedCache.epoch()
+    const startedAt = feedCache.now()
     if (!silent) feed.loading = true
     try {
+      // 同板命中（#365 S2）：同一个项目的工作流共用一张任务板、清单是同一份内容，缓存按板记；命中就不发清单请求，只取这个工作流自己的进展流。
+      // 静默刷新（服务端事件触发）不读缓存——事件就是在说它变了；没命中时 plan 里带着上一份的 ETag，变了回 200、没变回 304（S2a）。
+      const plan = workBoardFeed.plan(workflowId, silent)
       // 进展流失败不影响任务列表：旧服务端没有这个接口时保持原样，时间线只是没有进展卡
-      const [res, updates] = await Promise.all([
-        workItemsApi.list({ workflow_id: workflowId, with_links: true }),
-        workItemsApi.workflowUpdates(workflowId, { limit: FEED_UPDATES_LIMIT }).catch(() => null),
-      ])
+      const updatesReq = workItemsApi.workflowUpdates(workflowId, { limit: FEED_UPDATES_LIMIT }).catch(() => null)
+      const got = plan.kind === 'hit' ? plan : await fetchBoardFeed(workflowId, plan)
+      const updates = await updatesReq
       if (seq !== feedSeq || feed.workflowId !== workflowId) return
-      feed.items = res.items
-      feed.links = res.links
+      feed.items = got.items
+      feed.links = got.links
       if (updates) feed.updates = updates
       feed.error = ''
       feed.loaded = true
+      // 进展流取失败时这一份不完整（时间线会少进展卡），不记：下次切回来照常重取
+      if (updates) feedCache.remember(workflowId, { items: got.items, links: got.links, updates }, startedEpoch, startedAt)
     } catch (err) {
       if (seq !== feedSeq || feed.workflowId !== workflowId) return
       if (!silent) feed.error = workErrorMessage(err, '无法加载这个项目的任务')
@@ -438,6 +488,16 @@ export const useWorkItemStore = defineStore('workItems', () => {
     feed.loading = false
     feed.error = ''
     if (workflowId) {
+      // 缓存命中（#353 B）：60 秒内切回来、期间没有任务相关的事件 / 写入，直接用上一份，不发请求
+      const cached = feedCache.get(workflowId)
+      if (cached) {
+        feedWatchSeq++
+        feed.items = cached.items
+        feed.links = cached.links
+        feed.updates = cached.updates
+        feed.loaded = true
+        return
+      }
       // 次要请求让路（#169 第三期，lib/secondaryGate.ts）：整表在途时先等一等，放行后再取；等的这段时间里又切走了就不发
       // （令牌对不上）。栅栏没立着时 whenSecondaryOpen 同步执行，与以前一样。
       const token = ++feedWatchSeq
@@ -523,6 +583,8 @@ export const useWorkItemStore = defineStore('workItems', () => {
 
   /** 把服务端返回的任务合并进本地列表与详情，避免等下一次整表刷新才看到变化。 */
   function applyServerItem(item: WorkItem) {
+    feedCache.invalidate('local-write') // 本页写了任务：各工作流缓存的会话页任务数据都不再可信（#353 B）
+    workBoardFeed.invalidate('local-write', item.board_key || undefined) // 按板的清单缓存只作废这条任务所在的板（#365 S2）
     const idx = items.value.findIndex(i => i.id === item.id)
     const inScope = !filter.workflowId || inCurrentBoard(item)
     if (idx >= 0) {
@@ -594,6 +656,8 @@ export const useWorkItemStore = defineStore('workItems', () => {
 
   /** 写入之后的校准：本地已经按返回值更新过，这里取一次服务端的计数、规划树统计与批次进度。 */
   async function refreshAfterWrite() {
+    feedCache.invalidate('write-refresh')
+    workBoardFeed.invalidate('write-refresh', boardKey.value || undefined) // 当前看的板；不知道是哪张就整体作废
     changeTick.value++
     await load(true)
     if (selectedId.value) await openDetail(selectedId.value, true)
@@ -637,7 +701,17 @@ export const useWorkItemStore = defineStore('workItems', () => {
    * 收到 work_item_updated / work_module_updated（或 SSE 重连）后的刷新。短时间内的多次事件合并成一次请求；
    * 任务页没打开过时只更新侧栏计数。MCP 的成批写入广播时不带具体编号（bulk），此时整表刷新、已打开的详情重取。
    */
-  function onServerEvent(payload?: { id?: number; deleted?: boolean; workflow_id?: string; bulk?: boolean }) {
+  function onServerEvent(
+    payload?: { id?: number; deleted?: boolean; workflow_id?: string; board_key?: string; bulk?: boolean },
+    cause: 'event' | 'reconnect' = 'event'
+  ) {
+    // 事件一到就让缓存作废（不等下面 150 ms 的合并）：合并窗口内切换工作流，不能拿到事件之前的旧清单（#353 B）。
+    // 作废原因只用于计数（#365 零期）：实时流重连补取 / 成批写入（MCP 的 bulk）/ 带编号的单条事件分开记，看哪一类最常把缓存冲掉
+    const reason = cause === 'reconnect' ? 'reconnect' : payload?.bulk ? 'server-event-bulk' : 'server-event'
+    feedCache.invalidate(reason)
+    // 按板的清单缓存只作废事件所在的那张板（所有任务 / 模块事件都带 board_key，#365 S2）：别的板上的变动不冲掉它；
+    // 重连补取（连上之前发生了什么没人知道）与不带板的事件（旧服务端）拿不准是哪张，整体作废
+    workBoardFeed.invalidate(reason, cause === 'reconnect' ? undefined : payload?.board_key || undefined)
     if (refreshTimer) clearTimeout(refreshTimer)
     refreshTimer = setTimeout(() => {
       refreshTimer = null
@@ -648,14 +722,15 @@ export const useWorkItemStore = defineStore('workItems', () => {
       const open = selectedId.value
       if (open) {
         if (payload?.deleted && payload.id === open) closeDetail()
-        else if (!payload?.id || payload.id === open) void openDetail(open, true)
+        // 有前置的任务：前置任务（别的任务的事件）完成会让它的「被阻塞 / 可开工」跟着变（#330 R2），所以任何事件都重取
+        else if (!payload?.id || payload.id === open || (detail.value?.blocked_by?.length ?? 0) > 0) void openDetail(open, true)
       }
     }, 150)
   }
 
   // 实时流连上之后补取一遍（#243）：连上之前发生的变化没人听见。登记写在这里而不是由会话仓库直接调用，
   // 是为了「只有用到过这个仓库的页面才补取」——设置页这类从不显示任务清单的页面不会实例化它，也就不会为它多发请求。
-  registerConnectHook('workItems', () => onServerEvent())
+  registerConnectHook('workItems', () => onServerEvent(undefined, 'reconnect'))
 
   return {
     items,

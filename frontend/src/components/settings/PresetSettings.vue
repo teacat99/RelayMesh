@@ -18,6 +18,7 @@ import {
 } from 'lucide-vue-next'
 import QuickPresetEditDialog from '../feedback/QuickPresetEditDialog.vue'
 import PresetVersionArchive from './PresetVersionArchive.vue'
+import ModeSection from './ModeSection.vue'
 import Badge from '../ui/badge/Badge.vue'
 
 const settingsStore = useSettingsStore()
@@ -170,6 +171,159 @@ function resetPhaseTemplate() {
       </button>
     </div>
 
+    <!-- 快捷回复：输入区上方的快捷语，两种对话模式通用（#374） -->
+    <ModeSection scope="presets" mode="quick">
+    <!-- 1. 快捷回复预设（输入区上方的标签） -->
+    <div class="space-y-3">
+      <div class="flex items-center justify-between pb-1.5 border-b border-border/70">
+        <div class="flex items-center gap-1.5">
+          <MessageSquareQuote class="w-3.5 h-3.5 text-primary" />
+          <span class="text-xs font-bold font-mono text-foreground">快捷回复预设（输入区上方的标签）</span>
+        </div>
+        <!-- 手机宽度下让标题换行、别让「新建 / 恢复默认」按钮的字被挤成两行 -->
+        <div class="flex items-center gap-2 shrink-0 whitespace-nowrap">
+          <button
+            type="button"
+            class="text-[10px] font-mono text-primary hover:underline flex items-center gap-1 cursor-pointer transition-colors"
+            @click="openCreateDialog('status')"
+          >
+            <Plus class="w-3 h-3" />
+            <span>新建快捷回复</span>
+          </button>
+          <button
+            type="button"
+            class="text-[10px] font-mono text-muted-foreground hover:text-foreground underline underline-offset-2 flex items-center gap-1 cursor-pointer transition-colors"
+            @click="resetCurrentStatusPresets"
+          >
+            <RotateCcw class="w-2.5 h-2.5" />
+            <span>恢复默认</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- 快捷回复标签列表 -->
+      <div class="p-3 rounded-xs border border-border/70 bg-card/60 space-y-2.5">
+        <div class="flex flex-wrap gap-2">
+          <div
+            v-for="item in currentStatusPresets"
+            :key="item.id"
+            class="flex items-center gap-1.5 px-2.5 py-1 rounded-xs bg-background border border-border/80 text-xs font-mono text-foreground group transition-all hover:border-border"
+          >
+            <Tag class="w-3 h-3 text-muted-foreground group-hover:text-primary transition-colors" />
+            <span class="font-medium">{{ item.title }}</span>
+
+                   <!-- Allow append badge -->
+                   <Badge v-if="item.allowAppend" variant="outline" class="text-[9px] px-1 py-0 rounded-2xs text-primary border-primary/30 font-normal">
+                     可追加
+                   </Badge>
+
+                   <Badge v-if="item.allowAppend && item.isMutex" variant="outline" class="text-[9px] px-1 py-0 rounded-2xs text-amber-600 dark:text-amber-400 border-amber-500/30 font-normal">
+                     互斥
+                   </Badge>
+
+            <div class="flex items-center gap-1 ml-1 opacity-60 group-hover:opacity-100 transition-opacity">
+              <button
+                type="button"
+                class="text-muted-foreground hover:text-primary transition-colors cursor-pointer p-0.5"
+                title="编辑此预设规则"
+                @click="openEditDialog('status', item)"
+              >
+                <Edit2 class="w-3 h-3" />
+              </button>
+              <button
+                type="button"
+                class="text-muted-foreground hover:text-destructive transition-colors cursor-pointer p-0.5"
+                title="删除此预设"
+                @click="handleRemoveStatusPreset(item.id)"
+              >
+                <Trash2 class="w-3 h-3" />
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="text-[11px] text-muted-foreground pt-1 flex items-center justify-between">
+          <span>💡 提示：点击编辑图标可修改实际回复内容并配置「允许自动追加」规则。</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- 2. 全局通用快捷标签 -->
+    <div class="space-y-3 pt-2">
+      <div class="flex items-center justify-between pb-1.5 border-b border-border/70">
+        <div class="flex items-center gap-1.5">
+          <Sparkles class="w-3.5 h-3.5 text-primary" />
+          <span class="text-xs font-bold font-mono text-foreground">全局通用快捷回复预设</span>
+        </div>
+        <!-- 手机宽度下让标题换行、别让「新建 / 恢复默认」按钮的字被挤成两行 -->
+        <div class="flex items-center gap-2 shrink-0 whitespace-nowrap">
+          <button
+            type="button"
+            class="text-[10px] font-mono text-primary hover:underline flex items-center gap-1 cursor-pointer transition-colors"
+            @click="openCreateDialog('general')"
+          >
+            <Plus class="w-3 h-3" />
+            <span>新建通用预设</span>
+          </button>
+          <button
+            type="button"
+            class="text-[10px] font-mono text-muted-foreground hover:text-foreground underline underline-offset-2 flex items-center gap-1 cursor-pointer transition-colors"
+            @click="resetGeneralPresets"
+          >
+            <RotateCcw class="w-2.5 h-2.5" />
+            <span>恢复默认</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="p-3 rounded-xs border border-border/70 bg-card/60 space-y-2.5">
+        <div class="flex flex-wrap gap-2">
+          <div
+            v-for="item in currentGeneralPresets"
+            :key="item.id"
+            class="flex items-center gap-1.5 px-2.5 py-1 rounded-xs bg-background border border-border/80 text-xs font-mono text-foreground group transition-all hover:border-border"
+          >
+            <Tag class="w-3 h-3 text-muted-foreground group-hover:text-primary transition-colors" />
+            <span class="font-medium">{{ item.title }}</span>
+
+            <Badge v-if="item.allowAppend" variant="outline" class="text-[9px] px-1 py-0 rounded-2xs text-primary border-primary/30 font-normal">
+              可追加
+            </Badge>
+
+            <Badge v-if="item.allowAppend && item.isMutex" variant="outline" class="text-[9px] px-1 py-0 rounded-2xs text-amber-600 dark:text-amber-400 border-amber-500/30 font-normal">
+              互斥
+            </Badge>
+
+            <div class="flex items-center gap-1 ml-1 opacity-60 group-hover:opacity-100 transition-opacity">
+              <button
+                type="button"
+                class="text-muted-foreground hover:text-primary transition-colors cursor-pointer p-0.5"
+                title="编辑此预设规则"
+                @click="openEditDialog('general', item)"
+              >
+                <Edit2 class="w-3 h-3" />
+              </button>
+              <button
+                type="button"
+                class="text-muted-foreground hover:text-destructive transition-colors cursor-pointer p-0.5"
+                title="删除此预设"
+                @click="handleRemoveGeneralPreset(item.id)"
+              >
+                <Trash2 class="w-3 h-3" />
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+    </ModeSection>
+
+    <!-- 同步 1:1（兼容）：阶段滑块模板，只有同步工作流的工具栏上才有阶段滑块，默认折叠（#374） -->
+    <ModeSection
+      scope="presets"
+      mode="sync"
+      summary="阶段滑块（讨论 / 方案 / 开发）只在同步 1:1 的工作流里出现；异步对话生效时由授权档位取代它，阶段提示词不再注入。模板只在新建工作流时用作默认阶段。默认折叠。"
+    >
     <!-- 0. 阶段滑块模板 -->
     <div class="space-y-3">
       <div class="flex items-center justify-between pb-1.5 border-b border-border/70">
@@ -177,7 +331,8 @@ function resetPhaseTemplate() {
           <SlidersHorizontal class="w-3.5 h-3.5 text-primary" />
           <span class="text-xs font-bold font-mono text-foreground">工作流阶段滑块模板</span>
         </div>
-        <div class="flex items-center gap-2">
+        <!-- 手机宽度下让标题换行、别让「新建 / 恢复默认」按钮的字被挤成两行 -->
+        <div class="flex items-center gap-2 shrink-0 whitespace-nowrap">
           <button
             type="button"
             class="text-[10px] font-mono text-primary hover:underline flex items-center gap-1 cursor-pointer transition-colors"
@@ -260,148 +415,7 @@ function resetPhaseTemplate() {
         </div>
       </div>
     </div>
-
-    <!-- 1. 快捷回复预设（输入区上方的标签） -->
-    <div class="space-y-3">
-      <div class="flex items-center justify-between pb-1.5 border-b border-border/70">
-        <div class="flex items-center gap-1.5">
-          <MessageSquareQuote class="w-3.5 h-3.5 text-primary" />
-          <span class="text-xs font-bold font-mono text-foreground">快捷回复预设（输入区上方的标签）</span>
-        </div>
-        <div class="flex items-center gap-2">
-          <button
-            type="button"
-            class="text-[10px] font-mono text-primary hover:underline flex items-center gap-1 cursor-pointer transition-colors"
-            @click="openCreateDialog('status')"
-          >
-            <Plus class="w-3 h-3" />
-            <span>新建快捷回复</span>
-          </button>
-          <button
-            type="button"
-            class="text-[10px] font-mono text-muted-foreground hover:text-foreground underline underline-offset-2 flex items-center gap-1 cursor-pointer transition-colors"
-            @click="resetCurrentStatusPresets"
-          >
-            <RotateCcw class="w-2.5 h-2.5" />
-            <span>恢复默认</span>
-          </button>
-        </div>
-      </div>
-
-      <!-- 快捷回复标签列表 -->
-      <div class="p-3 rounded-xs border border-border/70 bg-card/60 space-y-2.5">
-        <div class="flex flex-wrap gap-2">
-          <div
-            v-for="item in currentStatusPresets"
-            :key="item.id"
-            class="flex items-center gap-1.5 px-2.5 py-1 rounded-xs bg-background border border-border/80 text-xs font-mono text-foreground group transition-all hover:border-border"
-          >
-            <Tag class="w-3 h-3 text-muted-foreground group-hover:text-primary transition-colors" />
-            <span class="font-medium">{{ item.title }}</span>
-
-                   <!-- Allow append badge -->
-                   <Badge v-if="item.allowAppend" variant="outline" class="text-[9px] px-1 py-0 rounded-2xs text-primary border-primary/30 font-normal">
-                     可追加
-                   </Badge>
-
-                   <Badge v-if="item.allowAppend && item.isMutex" variant="outline" class="text-[9px] px-1 py-0 rounded-2xs text-amber-600 dark:text-amber-400 border-amber-500/30 font-normal">
-                     互斥
-                   </Badge>
-
-            <div class="flex items-center gap-1 ml-1 opacity-60 group-hover:opacity-100 transition-opacity">
-              <button
-                type="button"
-                class="text-muted-foreground hover:text-primary transition-colors cursor-pointer p-0.5"
-                title="编辑此预设规则"
-                @click="openEditDialog('status', item)"
-              >
-                <Edit2 class="w-3 h-3" />
-              </button>
-              <button
-                type="button"
-                class="text-muted-foreground hover:text-destructive transition-colors cursor-pointer p-0.5"
-                title="删除此预设"
-                @click="handleRemoveStatusPreset(item.id)"
-              >
-                <Trash2 class="w-3 h-3" />
-              </button>
-            </div>
-          </div>
-        </div>
-
-        <div class="text-[11px] text-muted-foreground pt-1 flex items-center justify-between">
-          <span>💡 提示：点击编辑图标可修改实际回复内容并配置「允许自动追加」规则。</span>
-        </div>
-      </div>
-    </div>
-
-    <!-- 2. 全局通用快捷标签 -->
-    <div class="space-y-3 pt-2">
-      <div class="flex items-center justify-between pb-1.5 border-b border-border/70">
-        <div class="flex items-center gap-1.5">
-          <Sparkles class="w-3.5 h-3.5 text-primary" />
-          <span class="text-xs font-bold font-mono text-foreground">全局通用快捷回复预设</span>
-        </div>
-        <div class="flex items-center gap-2">
-          <button
-            type="button"
-            class="text-[10px] font-mono text-primary hover:underline flex items-center gap-1 cursor-pointer transition-colors"
-            @click="openCreateDialog('general')"
-          >
-            <Plus class="w-3 h-3" />
-            <span>新建通用预设</span>
-          </button>
-          <button
-            type="button"
-            class="text-[10px] font-mono text-muted-foreground hover:text-foreground underline underline-offset-2 flex items-center gap-1 cursor-pointer transition-colors"
-            @click="resetGeneralPresets"
-          >
-            <RotateCcw class="w-2.5 h-2.5" />
-            <span>恢复默认</span>
-          </button>
-        </div>
-      </div>
-
-      <div class="p-3 rounded-xs border border-border/70 bg-card/60 space-y-2.5">
-        <div class="flex flex-wrap gap-2">
-          <div
-            v-for="item in currentGeneralPresets"
-            :key="item.id"
-            class="flex items-center gap-1.5 px-2.5 py-1 rounded-xs bg-background border border-border/80 text-xs font-mono text-foreground group transition-all hover:border-border"
-          >
-            <Tag class="w-3 h-3 text-muted-foreground group-hover:text-primary transition-colors" />
-            <span class="font-medium">{{ item.title }}</span>
-
-            <Badge v-if="item.allowAppend" variant="outline" class="text-[9px] px-1 py-0 rounded-2xs text-primary border-primary/30 font-normal">
-              可追加
-            </Badge>
-
-            <Badge v-if="item.allowAppend && item.isMutex" variant="outline" class="text-[9px] px-1 py-0 rounded-2xs text-amber-600 dark:text-amber-400 border-amber-500/30 font-normal">
-              互斥
-            </Badge>
-
-            <div class="flex items-center gap-1 ml-1 opacity-60 group-hover:opacity-100 transition-opacity">
-              <button
-                type="button"
-                class="text-muted-foreground hover:text-primary transition-colors cursor-pointer p-0.5"
-                title="编辑此预设规则"
-                @click="openEditDialog('general', item)"
-              >
-                <Edit2 class="w-3 h-3" />
-              </button>
-              <button
-                type="button"
-                class="text-muted-foreground hover:text-destructive transition-colors cursor-pointer p-0.5"
-                title="删除此预设"
-                @click="handleRemoveGeneralPreset(item.id)"
-              >
-                <Trash2 class="w-3 h-3" />
-              </button>
-            </div>
-          </div>
-        </div>
-      </div>
-    </div>
+    </ModeSection>
 
     <!-- 3. 版本留存：出厂预设更新 / 恢复默认时被换下来的旧版、没启用的新版 -->
     <PresetVersionArchive />

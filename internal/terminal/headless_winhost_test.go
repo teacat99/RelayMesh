@@ -262,8 +262,11 @@ func TestSessionEnableOnWindowsHost(t *testing.T) {
 	if pv["can_run"] != true || !strings.HasPrefix(cmd, `& 'agent' -p --approve-mcps --trust --force --workspace 'C:\work\app' --output-format stream-json '`) {
 		t.Fatalf("Windows 主机的启用预览不对: %s", res.Raw)
 	}
-	if !strings.Contains(cmd, "workflow_id ''"+wf+"''") { // 内置的新开提示词里 workflow_id "…" 的双引号换成了单引号
-		t.Errorf("提示词里的工作流编号应带单引号: %s", cmd)
+	if !strings.Contains(cmd, "level:''key''") { // 内置的新开提示词里 level:"key" 的双引号换成了单引号（PowerShell 单引号字符串里再写成两个）
+		t.Errorf("提示词里的 level:\"key\" 应换成单引号: %s", cmd)
+	}
+	if !strings.Contains(cmd, "workflow_id："+wf) {
+		t.Errorf("提示词里应点名工作流编号: %s", cmd)
 	}
 	prompt, _ := pv["prompt"].(string)
 	_, n := winNeutralize(prompt)

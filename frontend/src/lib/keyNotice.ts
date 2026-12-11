@@ -1,13 +1,15 @@
 // 「重点」级进度通知（#275）的前端纯逻辑。
 //
 // 智能体用 interactive_feedback(wait:false, level:"key") 发的通知，网页上要用户滑动确认「已收到」：
-// 会话行带 notice_level = 'key'，确认之后带 acked_at。确认只是网页侧的记录，智能体不会收到任何通知。
-// 这里放判定（是不是重点 / 待不待确认）、摘要条与徽标的文字、侧栏按工作流存的待确认条数（与 lib/workflowRounds.ts 同一做法）。
+// 会话行带 notice_level = 'key'，确认之后带 acked_at。确认是静默回执（#377）：不进收件箱、不计未读、不影响智能体等待与收尾；
+// 异步对话里智能体的下一次工具调用会读到一行 ack:（只一次，只表示已读到，不等于批准），服务端随后记下 ack_told_at 并广播，
+// 卡片据此从「已确认」换成「已确认 · 智能体已知晓」（聊天软件式的单勾 / 双勾）；同步对话不告知，一直停在单勾。
+// 这里放判定（是不是重点 / 待不待确认 / 智能体知不知道）、摘要条与徽标的文字、侧栏按工作流存的待确认条数（与 lib/workflowRounds.ts 同一做法）。
 // 全是纯函数，组件与 store 只负责接线。
 import type { FeedbackSession } from '../api/types'
 
 /** 判定用到的会话字段（FeedbackSession 的子集，便于测试）。 */
-export type KeyNoticeLike = Pick<FeedbackSession, 'kind' | 'notice_level' | 'acked_at' | 'status'>
+export type KeyNoticeLike = Pick<FeedbackSession, 'kind' | 'notice_level' | 'acked_at' | 'ack_told_at' | 'status'>
 
 /** 卡片头部的徽标文字。 */
 export const KEY_NOTICE_BADGE_TEXT = '重点'
@@ -25,6 +27,11 @@ export function isUnackedKeyNotice(s: KeyNoticeLike | null | undefined): boolean
 /** 是不是已经确认过的重点通知。 */
 export function isAckedKeyNotice(s: KeyNoticeLike | null | undefined): boolean {
   return !!s && isKeyNotice(s) && !!s.acked_at
+}
+
+/** 已确认、且智能体也已被静默告知（ack_told_at）的重点通知：卡片显示双勾与「智能体已知晓」。 */
+export function isAgentToldKeyNotice(s: KeyNoticeLike | null | undefined): boolean {
+  return !!s && isAckedKeyNotice(s) && !!s.ack_told_at
 }
 
 /** 一批会话里还要确认的重点通知，按发布时间从早到晚（时间解析不了的排最前）。 */
@@ -46,6 +53,26 @@ export function keyNoticeBarText(n: number): string {
 export function keyNoticeAckedText(timeText: string): string {
   const t = timeText.trim()
   return t ? `已确认 · ${t}` : '已确认'
+}
+
+/** 「智能体已知晓」：接在「已确认 · 时间」后面的文字（窄屏隐藏，只靠双勾图标表达）。 */
+export const KEY_NOTICE_TOLD_TEXT = '智能体已知晓'
+
+/** 已确认标签接在时间后的后缀：「· 智能体已知晓」（与前面的「已确认 · 时间」之间的空格由模板里的空白节点提供）。 */
+export function keyNoticeToldSuffix(): string {
+  return `· ${KEY_NOTICE_TOLD_TEXT}`
+}
+
+/**
+ * 已确认标签的悬停说明：确认时间 + 智能体有没有读到。
+ * 没读到时说清它什么时候会读到（异步对话里下一次调用工具时静默收到一行回执；同步对话不告知），免得用户以为智能体已经看到了。
+ */
+export function keyNoticeAckedTitle(ackedAt: string | undefined, toldAt: string | undefined): string {
+  const acked = (ackedAt ?? '').trim()
+  if (!acked) return ''
+  const told = (toldAt ?? '').trim()
+  if (told) return `确认于 ${acked}；智能体于 ${told} 读到。这只表示它读到了，不等于批准。`
+  return `确认于 ${acked}。智能体还没读到这次确认：异步对话里，它下一次调用工具时会静默收到一行回执；同步对话不会告知。`
 }
 
 /** 时间线上这张通知卡的条目键（与 PreviewMessageList 里拼条目时一致），摘要条「跳到最早一条」靠它找卡。 */

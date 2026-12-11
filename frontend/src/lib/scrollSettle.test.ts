@@ -501,7 +501,8 @@ describe('useScrollSettle 驱动（源码级防线）', () => {
   it('三处平滑跳转落地后都做校准：滚到某一轮、轨上点刻度、搜索命中落点', () => {
     assert.match(list, /const \{ settle: settleScroll, hold: holdAnchor, isActive: scrollJobActive \} = useScrollSettle\(\)/)
     assert.equal([...list.matchAll(/settleScroll\(/g)].length, 3)
-    assert.match(list, /el\.scrollIntoView\(\{ behavior: 'smooth', block: 'start' \}\)\s*\n\s*settleScroll\(chatScrollContainer\.value, el, \{ onSettled: armHighlight \}\)/)
+    // （#402：切到新的待答复会话时瞬时到位，behavior 由 opts.instant 决定；落地后的校准与高亮不变）
+    assert.match(list, /el\.scrollIntoView\(\{ behavior: opts\.instant \? 'instant' : 'smooth', block: 'start' \}\)\s*\n\s*settleScroll\(chatScrollContainer\.value, el, \{ onSettled: armHighlight \}\)/)
     assert.equal([...list.matchAll(/container\.scrollTo\(\{ top: jumpScrollTop\(top, container\), behavior: 'smooth' \}\)\s*\n[^\n]*\n?\s*settleScroll\(container, el, \{ onSettled: \(\) => flashElement\(container, el\) \}\)/g)].length, 2)
   })
 

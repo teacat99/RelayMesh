@@ -93,6 +93,9 @@ type SessionEnablePreview struct {
 	// Prompt 是实际交给智能体的提示词（%workflow 已替换）；DefaultPrompt 是没填自定义提示词时的默认正文（%workflow 原样保留）。
 	Prompt        string `json:"prompt"`
 	DefaultPrompt string `json:"default_prompt"`
+	// DefaultPromptLayer 是 DefaultPrompt 取自哪一层（session / global / builtin）：弹窗据此在「提示词」留空时写明
+	// 「留空时发出的是哪一份」，用户不用自己去猜这个会话到底有没有写模板（#410，确认项 Q360）。
+	DefaultPromptLayer string `json:"default_prompt_layer"`
 	// Command 是将要在主机上运行的完整命令（只读展示，方便核对）；拼不出来时为空。
 	Command       string            `json:"command"`
 	MaxRunMinutes int               `json:"max_run_minutes"`
@@ -306,9 +309,11 @@ func (g *guardService) sessionEnablePreview(ctx context.Context, req sessionEnab
 	wf := strings.TrimSpace(e.req.WorkflowID)
 	render := func(kind sessionprompt.Kind) {
 		pv.Prompt = renderLauncherWake(ctx, g.h.store, launcherWake{
-			Kind: kind, Custom: run.Prompt, WorkflowID: wf, Project: e.req.Dir, MaxRunSec: run.EffectiveMaxRunSeconds(),
+			Kind: kind, Custom: run.Prompt, WorkflowID: wf, Project: e.req.Dir, MaxRunSec: run.EffectiveMaxRunSeconds(), LimitSet: run.HasOwnMaxRun(),
 		}).Text
-		pv.DefaultPrompt, _ = g.h.store.ResolveWakeTemplate(ctx, kind, wf, "", wf != "")
+		var layer store.WakeLayer
+		pv.DefaultPrompt, layer = g.h.store.ResolveWakeTemplate(ctx, kind, wf, "", wf != "")
+		pv.DefaultPromptLayer = string(layer)
 	}
 	if run.ConversationID != "" {
 		render(sessionprompt.KindResume)
@@ -378,7 +383,7 @@ func (g *guardService) enableSessionAgent(ctx context.Context, req sessionEnable
 		switch {
 		case errors.Is(err, store.ErrLauncherLimit):
 			return LauncherRunPlan{}, zero, newWakeError(http.StatusConflict, "launcher_limit",
-				fmt.Sprintf("终端启动预设已经有 %d 条了，放不下新的：「启用 Agent」会给每个会话建一条，先到终端启动器里删掉不用的预设", store.MaxTerminalLaunchers))
+				fmt.Sprintf("终端启动预设已经有 %d 条，到了防自动化失控的安全上限：「启用 Agent」会给每个会话建一条，先到终端启动器里删掉不用的预设", g.h.store.TerminalLauncherLimit()))
 		case errors.Is(err, store.ErrInvalidLauncher):
 			return LauncherRunPlan{}, zero, newWakeError(http.StatusBadRequest, "bad_launcher", strings.TrimPrefix(err.Error(), store.ErrInvalidLauncher.Error()+"："))
 		}

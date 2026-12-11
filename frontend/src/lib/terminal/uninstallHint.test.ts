@@ -43,7 +43,9 @@ describe('uninstallHint', () => {
 
     const ok = uninstallOutcomeNotice('requested', 'Ubuntu')
     assert.equal(ok?.level, 'success')
-    assert.ok(ok?.description.includes('保留'), '应说明录像与命令输出仍保留在设备上')
+    assert.ok(ok?.description.includes('一起清掉'), '应说明新版 Agent 会连录像与命令输出一起清掉（#343）')
+    assert.ok(ok?.description.includes('无法恢复'), '删除后无法恢复要写明')
+    assert.ok(ok?.description.includes('版本较旧') && ok.description.includes('仍留在设备'), '应说明旧版 Agent 没有这个行为，内容仍留在设备上')
 
     for (const o of ['offline', 'unsupported', 'failed'] as const) {
       const n = uninstallOutcomeNotice(o, 'Ubuntu')

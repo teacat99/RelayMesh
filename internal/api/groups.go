@@ -337,7 +337,10 @@ func (h *APIHandler) sendGroupMessage(c *gin.Context) {
 			mentions = append(mentions, m)
 		}
 	}
-	msg, res, err := h.chatService().PostHuman(c.Request.Context(), c.Param("id"), req.Text, mentions, req.ReplyTo)
+	// 写入用户刚提交的内容：与浏览器的连接脱钩（用户刷新 / 崩溃不会把一半写入掐断，见 detachedWriteCtx）
+	ctx, cancel := detachedWriteCtx(c)
+	defer cancel()
+	msg, res, err := h.chatService().PostHuman(ctx, c.Param("id"), req.Text, mentions, req.ReplyTo)
 	if err != nil {
 		writeGroupAPIError(c, err)
 		return

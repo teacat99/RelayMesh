@@ -336,14 +336,49 @@ func TestBranchTool_ArgumentErrors(t *testing.T) {
 
 func TestBranchTool_CreateHourlyLimit(t *testing.T) {
 	srv, _ := branchFixture(t)
+	var made []string
 	for i := 0; i < store.BranchCreatePerHour; i++ {
-		branchDo(t, srv, "wf-main", map[string]any{"action": "create", "title": fmt.Sprintf("分支 %d", i+1)})
+		created := branchDo(t, srv, "wf-main", map[string]any{"action": "create", "title": fmt.Sprintf("分支 %d", i+1)})
+		made = append(made, created["branch"].(string))
+	}
+	// 活动上限与每小时额度相同：满额时第一道拦的是同时活动数；被拒的创建不留下半个分支。
+	if msg := branchFail(t, srv, "wf-main", map[string]any{"action": "create", "title": "多出来的一个"}); !strings.Contains(msg, "个活动分支") {
+		t.Fatalf("满额的活动分支应先触发活动上限: %s", msg)
+	}
+	if l := branchDo(t, srv, "wf-main", map[string]any{"action": "list"}); l["count"] != float64(store.MaxActiveBranches) {
+		t.Fatalf("被拒的创建不应留下半个分支: %v", l)
+	}
+	// 全部结束后同时活动数回到 0，但这一小时的新建数还是满额：每小时限额拦住「开了又关」的循环。
+	for _, b := range made {
+		branchDo(t, srv, "wf-main", map[string]any{"action": "close", "branch": b})
 	}
 	if msg := branchFail(t, srv, "wf-main", map[string]any{"action": "create", "title": "多出来的一个"}); !strings.Contains(msg, "一小时内已经新建了") {
 		t.Fatalf("应触发每小时限额: %s", msg)
 	}
-	if l := branchDo(t, srv, "wf-main", map[string]any{"action": "list"}); l["count"] != float64(store.BranchCreatePerHour) {
+	// 全部结束、被拒的创建又没留下半个分支：主会话已经没有任何活动分支（list 回到 role: none）。
+	if l := branchDo(t, srv, "wf-main", map[string]any{"action": "list"}); l["role"] != "none" {
 		t.Fatalf("被拒的创建不应留下半个分支: %v", l)
+	}
+}
+
+// branch 工具说明里写的上限必须与服务端真正执行的常量一致：说明由占位符 {{max_active}} / {{create_per_hour}} 现填，
+// 这条测试守着「占位符都被替换、数字就是常量」，以后只改常量即可。
+func TestBranchTool_DescriptionTracksLimits(t *testing.T) {
+	var desc string
+	for _, d := range GetToolDefinitionsForPermissions(model.Permissions{Feedback: true}) {
+		if d.Name == "branch" {
+			desc = d.Description
+		}
+	}
+	if desc == "" {
+		t.Fatal("tools/list 里应有 branch")
+	}
+	if strings.Contains(desc, "{{") {
+		t.Fatalf("工具说明里还有没替换的占位符: %s", desc)
+	}
+	want := fmt.Sprintf("a main session has at most %d active branches, and may create at most %d per hour", store.MaxActiveBranches, store.BranchCreatePerHour)
+	if !strings.Contains(desc, want) {
+		t.Fatalf("工具说明里的上限应是 %q，说明是: %s", want, desc)
 	}
 }
 

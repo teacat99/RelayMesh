@@ -133,8 +133,8 @@ func (s *Store) BoardDigestFor(ctx context.Context, workflowID string, now time.
 	return d, nil
 }
 
-// digestOpenStates 是「未结束」的状态；已完成 / 已搁置的指派不再提醒。
-var digestOpenStates = []string{model.WorkStateTodo, model.WorkStateDoing, model.WorkStateReview}
+// digestOpenStates 是「未结束」的状态（评审也算：它是活跃任务）；已完成 / 已搁置的指派不再提醒。
+var digestOpenStates = []string{model.WorkStateTodo, model.WorkStateUserReview, model.WorkStateDoing, model.WorkStateReview}
 
 // sortByAssigned 按派出时间从早到晚排（没有时间的排最前），同一时刻按编号，保证「列哪 5 个」稳定。
 func sortByAssigned(items []model.WorkItem) {

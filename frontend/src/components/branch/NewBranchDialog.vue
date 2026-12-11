@@ -71,7 +71,7 @@ const nameHint = computed(() => (draft.name.trim() ? (errors.value.name ?? '') :
 const idHint = computed(() => idConflict.value || errors.value.workflowId || '')
 const canSubmit = computed(() => validation.value.ok && !idConflict.value && !busy.value && !!props.parentWorkflowId)
 const suggestions = computed(() => collectNewSessionSuggestions(sessionStore.sessions))
-const appliedList = computed(() => appliedLines(created.value?.applied))
+const appliedList = computed(() => appliedLines(created.value?.applied, created.value?.released))
 const warningList = computed(() => warningLines(created.value?.warnings))
 const presetHint = computed(() => BRANCH_PRESETS.find(p => p.id === preset.value)?.hint ?? '')
 /** 创建结果里被压回的放宽项（终端不可用时）；没有则为空串。 */
@@ -380,6 +380,7 @@ const labelClass = 'text-[11px] font-bold text-muted-foreground uppercase tracki
                 <p v-else class="text-[10px] text-muted-foreground leading-normal">
                   默认不绑定：分支的智能体接入后以它自己汇报的目录为准。分支默认沿用主会话的任务板：能看到主会话的全部任务，可以新建自己的、接手派给它的，别人建的任务只读；目录没登记进别的项目就不用管它。
                   要在另一个目录（比如 git worktree）里干活就填它：目录登记在主会话所在的项目里，分支同样在这张项目板上；登记在别的项目里，分支就改用那个项目的板，和主会话不在同一张板上，不能互相派任务。
+                  想让分支有自己独立的任务单：建好之后在它的任务页顶部切到「独立任务板」，随时可以切回来。
                   不要填成和主会话相同的目录——绑定之后，该目录里没带工作流编号的汇报会被并进这个分支。
                 </p>
               </div>

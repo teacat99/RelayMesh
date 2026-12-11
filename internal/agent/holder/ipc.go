@@ -3,6 +3,7 @@ package holder
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -27,6 +28,8 @@ const (
 	TIPCStatus      = "ipc_status"
 	TIPCStatusReply = "ipc_status_reply"
 	TIPCBye         = "ipc_bye"
+	// TIPCDrainReply 是守护进程对「条件式排空」与「撤销排空」的回应（只有声明了 CapDrainCtl 的守护进程会发）。
+	TIPCDrainReply = "ipc_drain_reply"
 )
 
 // 连接角色。
@@ -52,6 +55,11 @@ const (
 	CapSSHStore = termproto.HolderCapSSHStore
 	// CapRecLines：记录引擎支持按行数限高（见 record.Policy.SessionLines）。
 	CapRecLines = termproto.HolderCapRecLines
+	// CapRecEnc：记录引擎支持 Agent 端信封加密（见 record.Policy.Enc，#329 第 2 期）。
+	CapRecEnc = termproto.HolderCapRecEnc
+	// CapDrainCtl：管理端可以请求「只在完全空闲时才进入排空」（IPCShutdown.IfIdle）与「撤销排空」（ShutdownCancelDrain），
+	// 守护进程用 ipc_drain_reply 回应（#337 M4）。旧守护进程没有它：它们的排空是无条件的、不可撤销的，所以客户端对它们不能带 IfIdle。
+	CapDrainCtl = "drain_ctl"
 )
 
 // 关停方式。
@@ -60,6 +68,17 @@ const (
 	ShutdownNow = "now"
 	// ShutdownDrain 不再接受新会话与新命令，等运行中的会话和模型命令都自然结束后退出。
 	ShutdownDrain = "drain"
+	// ShutdownCancelDrain 撤销一次尚未完成的排空，守护进程恢复接受新会话与新命令。只有管理端、且守护进程声明了 CapDrainCtl 时有效。
+	ShutdownCancelDrain = "cancel_drain"
+)
+
+// ipc_drain_reply 里 Reason 的取值。
+const (
+	DrainBusy          = "busy"           // 还有运行中的会话或模型命令：没有进入排空，一切照旧
+	DrainAlready       = "already"        // 守护进程本来就在排空（别人请求的）：这次没有改变任何状态
+	DrainNotDraining   = "not_draining"   // 撤销时守护进程并不在排空
+	DrainNotPersistent = "not_persistent" // 内嵌的守护进程不响应关停与排空
+	DrainUnsupported   = "unsupported"    // 这种模式与参数的组合不被支持（没有做任何事）
 )
 
 // 会话丢失原因：界面据此给出人能看懂的说明，而不是一个无解释的「会话没了」。
@@ -111,6 +130,24 @@ type IPCHello struct {
 type IPCShutdown struct {
 	T    string `json:"t"`
 	Mode string `json:"mode"`
+	// IfIdle 只对 Mode=drain 有意义，且只在管理端、守护进程声明了 CapDrainCtl 时才可以带：守护进程在同一把锁内核对
+	// 「没有运行中的会话、也没有运行中的模型命令」，满足才进入排空，否则原样不动；回应是 ipc_drain_reply。
+	// 旧守护进程不认这个字段，会无条件排空——所以客户端必须先看对方的 Caps（RequestDrainIfIdle 替调用方做了这一步）。
+	IfIdle bool `json:"if_idle,omitempty"`
+}
+
+// IPCDrainReply 是 ipc_drain_reply：条件式排空与撤销排空的结果。
+type IPCDrainReply struct {
+	T string `json:"t"`
+	// Accepted 为 true 表示请求的动作生效了（条件式排空：守护进程现在在排空；撤销：守护进程恢复正常）。
+	Accepted bool `json:"accepted"`
+	// Draining 是回应时守护进程是否处于排空状态。
+	Draining bool `json:"draining"`
+	// Sessions / Runs 是回应时仍在运行的会话数与模型命令数。
+	Sessions int `json:"sessions"`
+	Runs     int `json:"runs"`
+	// Reason 在没有生效、或没有改变任何状态时说明原因（DrainBusy 等）。
+	Reason string `json:"reason,omitempty"`
 }
 
 // IPCStatusReply 是 ipc_status 的应答。
@@ -141,7 +178,7 @@ const (
 
 // DefaultCaps 是本实现支持的全部能力位。
 func DefaultCaps() []string {
-	return []string{CapPTY, CapPolicy, CapDrain, CapLost, CapCharset, CapRecLines}
+	return []string{CapPTY, CapPolicy, CapDrain, CapLost, CapCharset, CapRecLines, CapRecEnc, CapDrainCtl}
 }
 
 // HasCap 判断能力列表里是否有 c。
@@ -260,6 +297,57 @@ func SendShutdown(ctx context.Context, conn Conn, mode string) error {
 		return err
 	}
 	return conn.Write(ctx, MsgText, raw)
+}
+
+// ErrDrainCtlUnsupported 表示对方是旧守护进程，没有声明 CapDrainCtl：它不认条件式排空，也无法撤销排空。
+var ErrDrainCtlUnsupported = errors.New("holder does not support conditional drain / cancel (no drain_ctl capability)")
+
+// RequestDrainIfIdle 请求守护进程「仅在完全空闲时」进入排空，并等它回应：回应里 Accepted 为 true 才表示它在排空
+// （它会在约半秒内、没有任何会话与命令的情况下退出，由服务管理器拉起新的）；Accepted 为 false 时它原样不动，Reason 说明原因。
+// 对方没有声明 CapDrainCtl 时返回 ErrDrainCtlUnsupported，不发任何帧（旧守护进程会无条件排空）。只能用管理端连接。
+func RequestDrainIfIdle(ctx context.Context, c *Client) (IPCDrainReply, error) {
+	return drainExchange(ctx, c, IPCShutdown{T: TIPCShutdown, Mode: ShutdownDrain, IfIdle: true})
+}
+
+// CancelDrain 撤销一次尚未完成的排空，并等守护进程回应（Accepted 为 true 表示它已恢复接受新会话与新命令）。
+// 对方没有声明 CapDrainCtl 时返回 ErrDrainCtlUnsupported。只能用管理端连接。
+func CancelDrain(ctx context.Context, c *Client) (IPCDrainReply, error) {
+	return drainExchange(ctx, c, IPCShutdown{T: TIPCShutdown, Mode: ShutdownCancelDrain})
+}
+
+func drainExchange(ctx context.Context, c *Client, req IPCShutdown) (IPCDrainReply, error) {
+	var reply IPCDrainReply
+	if !HasCap(c.Hello.Caps, CapDrainCtl) {
+		return reply, ErrDrainCtlUnsupported
+	}
+	raw, err := json.Marshal(req)
+	if err != nil {
+		return reply, err
+	}
+	if err := c.Conn.Write(ctx, MsgText, raw); err != nil {
+		return reply, err
+	}
+	for {
+		typ, data, err := c.Conn.Read(ctx)
+		if err != nil {
+			return reply, err
+		}
+		if typ != MsgText {
+			continue
+		}
+		t, _ := termproto.ParseType(data)
+		switch t {
+		case TIPCDrainReply:
+			if err := json.Unmarshal(data, &reply); err != nil {
+				return reply, fmt.Errorf("bad drain reply: %w", err)
+			}
+			return reply, nil
+		case TIPCBye:
+			var b IPCBye
+			_ = json.Unmarshal(data, &b)
+			return reply, &ByeError{Reason: b.Reason}
+		}
+	}
 }
 
 // DescribeLost 把丢失原因翻译成给人看的短句。

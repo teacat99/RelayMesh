@@ -545,8 +545,8 @@ func TestUninstallWindows(t *testing.T) {
 		seq = append(seq, strings.Fields(cmd)[1])
 	}
 	// Agent 任务：查询 → 停止 → 删除；随后还要查一次守护进程任务（单任务形态下它不存在，什么都不做），
-	// 以及远程卸载留下的一次性任务（手动卸载时同样不存在，只查询）。
-	if strings.Join(seq, ",") != "/Query,/End,/Delete,/Query,/Query" {
+	// 远程卸载留下的一次性任务，以及 Web 一键升级留下的升级器任务（手动卸载、没升级过时它们同样不存在，只查询）。
+	if strings.Join(seq, ",") != "/Query,/End,/Delete,/Query,/Query,/Query" {
 		t.Fatalf("卸载应先查询、停止、再删除: %v", f.cmds)
 	}
 	for _, p := range []string{res.BinPath, res.TaskBinPath} {
@@ -623,6 +623,103 @@ func TestUninstallWindowsSchedulesCleanupForLockedBinaries(t *testing.T) {
 	}
 	if ur2.Deferred || !strings.Contains(strings.Join(ur2.Removed, "\n"), "下次安装或卸载时清理") {
 		t.Fatalf("安排失败时应给出兜底提示: %+v", ur2)
+	}
+}
+
+func TestUninstallWindowsCleansUpWhatAnInterruptedUpgradeLeftBehind(t *testing.T) {
+	// Web 一键升级被打断时会留下：升级器的一次性任务与映像、两个映像的备份、换上之前的临时文件，以及升级器的日志。
+	// 卸载必须全部收拾干净，否则安装目录与数据目录都删不空；升级器若恰好还在运行，要先结束它。
+	f := newFakeWin(t, false)
+	env := testEnv(t)
+	c := winCfg(t, common{user: true})
+	res, err := doInstallWindows(env, c, f.w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope, err := f.w.scopeOf(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binDir := scope.binDir
+	updTask, updImg := winUpdaterTaskName(scope), winUpdaterImagePath(scope, "relaymesh-agent")
+	guiImg := filepath.Join(binDir, "relaymesh-agentw.exe")
+	if err := f.w.createTask(nil, updTask, taskSpec{Description: "升级器", User: f.w.username, OnDemand: true, Command: updImg, Start: f.w.now()}); err != nil {
+		t.Fatal(err)
+	}
+	leftovers := []string{updImg, res.BinPath + prevSuffix, guiImg + prevSuffix, guiImg + winNewImageSuffix, filepath.Join(res.DataDir, winUpdaterLogName)}
+	for _, p := range leftovers {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 升级器还在运行，而且结束任务之后要过一会儿才真正退出：映像必须等它退出之后才删。
+	ended, polls := false, 3
+	run, procs := f.w.run, f.w.procs
+	f.w.run = func(name string, args ...string) (string, error) {
+		if name == "schtasks" && len(args) >= 3 && args[0] == "/End" && args[2] == updTask {
+			ended = true
+		}
+		return run(name, args...)
+	}
+	f.w.procs = func(image string) []int {
+		if image == updImg {
+			if !ended {
+				return []int{4242}
+			}
+			if polls > 0 {
+				polls--
+				return []int{4242}
+			}
+			return nil
+		}
+		return procs(image)
+	}
+	stillRunningWhenRemoved := false
+	f.w.removeFile = func(path string) (bool, bool) {
+		if path == updImg && (!ended || polls > 0) {
+			stillRunningWhenRemoved = true
+		}
+		return removeOrMoveAside(path)
+	}
+
+	ur, err := doUninstallWindows(env, c, true, resolved{}, f.w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range leftovers {
+		if _, err := os.Stat(p); err == nil {
+			t.Errorf("卸载应删掉升级留下的 %s", p)
+		}
+	}
+	if _, err := os.Stat(binDir); err == nil {
+		t.Error("升级留下的文件清掉后，安装目录应能删空")
+	}
+	if _, err := os.Stat(res.DataDir); err == nil {
+		t.Error("--purge 之后数据目录应能删空（升级器的日志不能留下）")
+	}
+	end, del := -1, -1
+	for i, c := range f.cmds {
+		switch c {
+		case "schtasks /End /TN " + updTask:
+			end = i
+		case "schtasks /Delete /TN " + updTask + " /F":
+			del = i
+		}
+	}
+	if end < 0 || del < 0 || end > del {
+		t.Fatalf("应先结束再删除升级器的任务: end=%d delete=%d cmds=%v", end, del, f.cmds)
+	}
+	if !strings.Contains(strings.Join(ur.Removed, "\n"), "计划任务 "+updTask) {
+		t.Fatalf("结果应列出删掉的升级器任务: %v", ur.Removed)
+	}
+	if _, err := f.w.run("schtasks", "/Query", "/TN", updTask); err == nil {
+		t.Fatal("升级器的任务应已被删除")
+	}
+	if stillRunningWhenRemoved {
+		t.Fatal("删升级器映像时它的进程还在运行：应先结束任务并等进程退出")
 	}
 }
 

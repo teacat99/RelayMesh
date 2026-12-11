@@ -37,7 +37,7 @@ const (
 type workOp int
 
 const (
-	workOpMeta     workOp = iota // 改标题 / 类型 / 标签 / 描述 / 模块 / 父任务
+	workOpMeta     workOp = iota // 改标题 / 类型 / 标签 / 描述 / 模块 / 父任务 / 截止 / 不早于 / 前置
 	workOpProgress               // 改进展（阶段 / 进度 / 完成度 / 引用 / 结论 / 备注）与 todo / doing / review / shelved 之间的状态变化
 	workOpDone                   // 置 done，或从 done 重开
 	workOpAssign                 // 指派 / 改派 / 撤销指派 / 创建时带承接者
@@ -104,7 +104,7 @@ func workWho(wf string) string {
 func denyMessage(op workOp, it *model.WorkItem) string {
 	switch op {
 	case workOpMeta:
-		return "这条任务不是你的工作流创建的：标题 / 类型 / 标签 / 描述 / 模块 / 父任务只有创建者或管理 Agent 能改。需要改动请联系创建者（" + workWho(it.WorkflowID) + "）或管理 Agent"
+		return "这条任务不是你的工作流创建的：标题 / 类型 / 标签 / 描述 / 模块 / 父任务 / 截止 / 不早于 / 前置只有创建者或管理 Agent 能改。需要改动请联系创建者（" + workWho(it.WorkflowID) + "）或管理 Agent；被什么卡住、要改期可以用备注（note）说清楚"
 	case workOpProgress:
 		if it.AssigneeWorkflowID != "" {
 			return "这条任务不是你的工作流创建的，也不由你承接（承接者：" + it.AssigneeWorkflowID + "，" + ClaimStateLabel(it.ClaimState) + "）：只能读，不能改进展或状态"
@@ -337,6 +337,9 @@ func standaloneBoardMessage(ctx context.Context, tx *gorm.DB, boardKey string) s
 			"；要派单需要用户决定：清空这个工作流名下的任务和规划节点后重建（旧编号作废），或等「并入项目板」功能上线"
 	case w.Code == BoardWhyProjectDir:
 		return generic
+	case w.Code == BoardWhyOwnBoard:
+		// 用户显式选的独立板（#379）：不是目录登记的问题，登记也不会共板。
+		return "这条任务在分支自己的独立任务板上，没有可指派的对象：" + w.Text("它所在的工作流")
 	default:
 		return "这条任务在独立任务板上（" + w.Text("它所在的工作流") + "），没有可指派的对象；先把工作流的目录登记进项目，" +
 			"并且在登记完成之前不要先建任务或规划节点——已有任务会把它钉在独立板上，之后登记目录也不会自动换板"
@@ -565,8 +568,10 @@ func implicitWorkEvent(before *model.WorkItem, next string, roles workRoles, pro
 	return nil, false
 }
 
-// workFieldsDiff 对比改动前后：改了「元信息」类字段（标题 / 类型 / 标签 / 描述 / 模块 / 父任务），
+// workFieldsDiff 对比改动前后：改了「元信息」类字段（标题 / 类型 / 标签 / 描述 / 模块 / 父任务 / 截止 / 不早于 / 前置），
 // 还是「进展」类字段（阶段 / 引用 / 进度 / 结论 / 完成度）。字段值没变不算涉及。
+// 计划字段（截止 / 不早于 / 前置，#330 R2）算元信息：它们是任务本身的设定，由创建者或管理者定；
+// 承接者发现被什么卡住、要改期，用备注（备注算进展）说清楚，由有权的人落到字段上。
 func workFieldsDiff(before, after *model.WorkItem) (meta, progress bool) {
 	ptrEq := func(a, b *uint) bool {
 		if a == nil || b == nil {
@@ -575,7 +580,8 @@ func workFieldsDiff(before, after *model.WorkItem) (meta, progress bool) {
 		return *a == *b
 	}
 	meta = before.Title != after.Title || before.Kind != after.Kind || before.Description != after.Description ||
-		!sameStrings(before.Labels, after.Labels) || !ptrEq(before.ModuleID, after.ModuleID) || !ptrEq(before.ParentID, after.ParentID)
+		!sameStrings(before.Labels, after.Labels) || !ptrEq(before.ModuleID, after.ModuleID) || !ptrEq(before.ParentID, after.ParentID) ||
+		workScheduleChanged(before, after)
 	pctEq := (before.Percent == nil && after.Percent == nil) ||
 		(before.Percent != nil && after.Percent != nil && *before.Percent == *after.Percent)
 	progress = before.Stage != after.Stage || !sameStrings(before.Refs, after.Refs) || before.Progress != after.Progress ||

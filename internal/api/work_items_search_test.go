@@ -127,8 +127,8 @@ func TestWorkItemSearchREST(t *testing.T) {
 	if num(r.Body["total"]) != 3 || num(r.Body["scope_total"]) != 4 {
 		t.Fatalf("total / scope_total 应为 3 / 4（共享板上一共 4 个任务）: %s", r.Raw)
 	}
-	if got := searchFacetCounts(t, r); !reflect.DeepEqual(got, map[string]int{"todo": 3, "doing": 0, "review": 0, "done": 0, "shelved": 0}) {
-		t.Fatalf("状态数量应五个状态都有: %v", got)
+	if got := searchFacetCounts(t, r); !reflect.DeepEqual(got, map[string]int{"todo": 3, "user_review": 0, "doing": 0, "review": 0, "done": 0, "shelved": 0, "abandoned": 0}) {
+		t.Fatalf("状态数量应七个状态都有（含评审、已废弃）: %v", got)
 	}
 	if terms, _ := r.Body["terms"].([]any); len(terms) != 1 || terms[0] != "归档" {
 		t.Fatalf("terms 应是归一后的检索词: %s", r.Raw)
@@ -177,13 +177,13 @@ func TestWorkItemSearchREST(t *testing.T) {
 		t.Fatalf("不存在的工作流应得到空结果: %d %s", r.Code, r.Raw)
 	}
 
-	// ③ 没有命中：hits 是 []、不是 null，状态数量仍是五个状态
+	// ③ 没有命中：hits 是 []、不是 null，状态数量仍是七个状态（含评审、已废弃）
 	none := search("workflow_id=wf-a&q=" + enc("根本不存在的词"))
 	if none.Code != http.StatusOK || len(searchHits(t, none)) != 0 || num(none.Body["total"]) != 0 || num(none.Body["scope_total"]) != 4 {
 		t.Fatalf("没有命中应 200 与空数组: %d %s", none.Code, none.Raw)
 	}
-	if got := searchFacetCounts(t, none); len(got) != 5 {
-		t.Fatalf("没有命中时状态数量也应有五个状态: %v", got)
+	if got := searchFacetCounts(t, none); len(got) != 7 {
+		t.Fatalf("没有命中时状态数量也应有七个状态（含评审、已废弃）: %v", got)
 	}
 
 	// ④ 筛选：状态数量不受状态筛选影响，但受类型筛选影响
@@ -294,8 +294,8 @@ func TestWorkItemSearchRESTResponseShape(t *testing.T) {
 	if got, want := keysOf(r.Body["facets"].(map[string]any)), []string{"states"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("facets 的字段不符: %v", got)
 	}
-	if got, want := keysOf(r.Body["facets"].(map[string]any)["states"].(map[string]any)), []string{"doing", "done", "review", "shelved", "todo"}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("facets.states 应是五个状态: %v", got)
+	if got, want := keysOf(r.Body["facets"].(map[string]any)["states"].(map[string]any)), []string{"abandoned", "doing", "done", "review", "shelved", "todo", "user_review"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("facets.states 应是七个状态（含评审、已废弃）: %v", got)
 	}
 	if got, want := keysOf(r.Body["search"].(map[string]any)), []string{"mode"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("走索引时 search 只有 mode（reason 为空时省略）: %v\n%s", got, r.Raw)

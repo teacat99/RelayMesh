@@ -377,6 +377,51 @@ func TestLauncherSourceNewStayRefusesALiveAgent(t *testing.T) {
 	}
 }
 
+// 残留的「工作中」会话（子代理会话从不发 stop，Cursor 窗口异常关闭也会留下）不该挡住新会话预设的运行：
+// 它们的状态判定曾被同一个工作流里别的会话的 MCP 调用续命，一直是「工作中」，于是「已经有智能体在运行」的检查
+// 每次都拒绝（#384：残留 37 天的两个会话，让 SDK 试用被 409 拦了五次）。真正在工作的会话仍然要拦。
+func TestLauncherSourceNewIgnoresResidualSessionsKeptAliveByMCP(t *testing.T) {
+	f, id := sourceFixture(t, map[string]any{"source": "new", "after_new": "stay", "new_conversation": false})
+	f.completeWith(newConvOut)
+	ctx := context.Background()
+	now := time.Now()
+	ingest := func(conv string, at time.Time, name, status string) {
+		t.Helper()
+		if _, err := f.env.store.IngestAgentEvent(ctx, store.AgentIngestInput{
+			WorkflowID: newConvWF, CredentialID: 7, HostName: "exec-host", ProjectDirectory: "/work/app", ConversationID: conv, ClientKind: "ide",
+			Event: agentstate.Event{Source: agentstate.SourceHook, Name: name, Status: status, At: at, Received: at},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 残留：两天前的一个 prompt，之后再没有任何事件。
+	ingest("task-toolu_residual", now.Add(-48*time.Hour), agentstate.EvPrompt, "")
+	// 当前的对话刚刚跑完一轮：空闲。
+	ingest("chat-cur", now.Add(-10*time.Minute), agentstate.EvPrompt, "")
+	ingest("chat-cur", now.Add(-9*time.Minute), agentstate.EvStop, agentstate.StopCompleted)
+	// 这个工作流刚刚有 MCP 调用（身份层与工作流层都记）。
+	f.env.store.RecordAgentActivity(newConvWF, now.Add(-time.Minute))
+	if err := f.env.store.TouchAgentIdentity(ctx, store.AgentTouchInput{
+		WorkflowID: newConvWF, CredentialID: 7, HostName: "exec-host", ProjectDirectory: "/work/app",
+	}, now.Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+
+	plan, err := f.runLauncher(id)
+	if err != nil {
+		t.Fatalf("只有残留会话「工作中」时应放行: %v", err)
+	}
+	f.waitRunFinal(t, plan.RunID)
+
+	// 当前的对话又开始工作：仍然拒绝，闸门没有被拆掉。
+	ingest("chat-cur", time.Now(), agentstate.EvPrompt, "")
+	_, err = f.runLauncher(id)
+	we, ok := err.(*wakeError)
+	if !ok || we.Code != "conversation_live" || !strings.Contains(we.Message, "已经有智能体在运行") {
+		t.Fatalf("有智能体真的在工作时应拒绝新开: %v", err)
+	}
+}
+
 // 失败识别：--continue 的运行在目录里没有旧对话时，CLI 只打 `No previous chats found.`——认成「需要你处理」，不自动续跑；
 // 同样的字样出现在不带 --continue 的运行里，分类不变（仍是「未知」）。
 func TestClassifyRunExitNoPreviousChatsOnlyForContinue(t *testing.T) {

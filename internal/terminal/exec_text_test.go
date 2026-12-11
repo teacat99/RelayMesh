@@ -44,6 +44,29 @@ func TestRedactSecrets(t *testing.T) {
 	}
 }
 
+// 下载镜像的前缀常带路径令牌：存档的命令只留到域名；没有路径的、别的参数都原样保留。
+func TestRedactSecretsMasksMirrorPathsButKeepsTheHost(t *testing.T) {
+	for _, c := range []struct{ name, in, want string }{
+		{"引号 + 路径令牌", `x bridge install --json --mirror 'fast=https://mirror.example.com/s3cr3t-abc/gh/' </dev/null`, `x bridge install --json --mirror 'fast=https://mirror.example.com/…' </dev/null`},
+		{"无引号", `x --mirror fast=https://m.example.com/tok/ y`, `x --mirror fast=https://m.example.com/… y`},
+		{"等号写法 + 查询参数", `x --mirror=fast=https://m.example.com/?k=v y`, `x --mirror=fast=https://m.example.com/… y`},
+		{"双引号 + 端口", `--mirror "a=http://127.0.0.1:8080/p/q"`, `--mirror "a=http://127.0.0.1:8080/…"`},
+		{"两个镜像各自处理", `--mirror 'a=https://a.example.com/t1/' --mirror 'b=https://b.example.com/t2/'`, `--mirror 'a=https://a.example.com/…' --mirror 'b=https://b.example.com/…'`},
+		{"没有路径原样保留（域名不被截断）", `--mirror 'fast=https://mirror.example.com'`, `--mirror 'fast=https://mirror.example.com'`},
+		{"只有根路径原样保留", `--mirror 'fast=https://mirror.example.com/'`, `--mirror 'fast=https://mirror.example.com/'`},
+		{"别的参数不受影响", `ls --mirror-of x --source github`, `ls --mirror-of x --source github`},
+		{"不是镜像的 URL 不动", `curl -fsSL https://example.com/a/b -o x`, `curl -fsSL https://example.com/a/b -o x`},
+	} {
+		if got := redactSecrets(c.in); got != c.want {
+			t.Errorf("%s：\n  得到 %q\n  期望 %q", c.name, got, c.want)
+		}
+	}
+	// 镜像前缀里夹着口令形式时，口令照旧被遮住，域名保留。
+	if got := redactSecrets(`--mirror 'a=https://bob:pa55w0rd@m.example.com/tok/'`); strings.Contains(got, "pa55w0rd") || strings.Contains(got, "tok") || !strings.Contains(got, "m.example.com") {
+		t.Errorf("口令与路径都应被遮住：%q", got)
+	}
+}
+
 func TestCleanOutput(t *testing.T) {
 	cases := []struct{ name, in, want string }{
 		{"ansi color", "\x1b[31mred\x1b[0m ok", "red ok"},

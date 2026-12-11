@@ -33,7 +33,7 @@ function statsOf(g: TaskGroup, unassigned?: WorkModuleStats | null): WorkModuleS
 
 /** 行上是否要标出所属模块：平铺（没有分组头）时总要；分组里只有当任务和分组头的模块不一致时才要（批次里的子任务）。 */
 function showModule(sort: TaskSort, g: TaskGroup, row: TaskRow): boolean {
-  if (sort === 'recent') return true
+  if (sort === 'recent' || sort === 'queue') return true
   return (row.item.module_id ?? null) !== g.moduleId
 }
 
@@ -69,12 +69,24 @@ const rowFx = computed(() => (animated.value ? 'work-row' : 'work-off'))
           <WorkProgressBar class="ml-auto w-20 sm:ml-0 sm:w-28" :percent="statsOf(g, unassigned)!.percent" tone="emerald" thin show-label />
         </template>
       </header>
+      <!-- 队列视图（#378）：每个分段一个分组头，写明这一段是什么；名次与理由在行上 -->
+      <header
+        v-else-if="sort === 'queue'"
+        class="sticky top-0 z-10 flex items-center gap-2 border-b border-border/60 bg-muted/60 px-3 py-1.5 backdrop-blur-xs"
+        :data-seg="g.queueSeg"
+        data-testid="work-queue-header"
+      >
+        <h3 class="shrink-0 text-xs font-semibold text-foreground" data-testid="work-group-title">{{ g.name }}</h3>
+        <span class="font-mono text-[10px] tabular-nums text-muted-foreground" data-testid="work-queue-count">{{ g.rows.length }}</span>
+        <span v-if="g.hint" class="min-w-0 truncate text-[11px] text-muted-foreground" :title="g.hint" data-testid="work-queue-hint">{{ g.hint }}</span>
+      </header>
       <TransitionGroup tag="div" class="relative" :name="rowFx">
         <WorkTaskRow
           v-for="r in g.rows"
           :key="r.item.id"
           :row="r"
           :show-module="showModule(sort, g, r)"
+          :queue-view="sort === 'queue'"
           :selected="selectedId === r.item.id"
           :busy="busyId === r.item.id"
           :known="known"

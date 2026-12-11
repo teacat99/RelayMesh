@@ -1,18 +1,39 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
-import { History, Loader2, Pin, Play, Sparkles } from 'lucide-vue-next'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { useDebounceFn } from '@vueuse/core'
+import { Cpu, History, Loader2, Pin, Play, Sparkles, SquareTerminal } from 'lucide-vue-next'
 import Button from '../../ui/button/Button.vue'
 import WakePreview from '../../feedback/WakePreview.vue'
-import type { HostView, LauncherAfterNew, LauncherSource, TerminalLauncher } from '../../../api/terminal'
+import type { HostView, LauncherAfterNew, LauncherEngine, LauncherSource, SdkKeySource, SdkMcp, SdkMode, TerminalLauncher } from '../../../api/terminal'
+import { wakePromptsApi, type WakeSessionInfo } from '../../../api/wakePrompts'
 import { hostTitle, runLimitText, shortCode } from '../../../lib/terminal/format'
+import { wakeLayerHint, wakeLayerLabel, wakeSessionNote } from '../../../lib/wakePrompts'
+import {
+  applyPrefillValues,
+  clearPrefill,
+  prefillBanner,
+  prefillNote,
+  prefillValuesOf,
+  reconcilePrefill,
+  visibleMarks,
+  type Prefill,
+  type PrefillField,
+  type PrefillSession,
+} from '../../../lib/terminal/launcherPrefill'
 import {
   AUTO_RESUME_OK_DEFAULT_MINUTES,
   AUTO_RESUME_OK_MAX_MINUTES,
   RUN_LIMIT_UNITS,
+  SDK_DEFAULT_BIN,
+  SDK_NAME_MAX,
+  SDK_PARAMS_MAX,
+  SDK_RSS_DEFAULT_MB,
+  SDK_RSS_MIN_MB,
   charCount,
   collapseSpaces,
   dirAdvice,
   dirPlaceholder,
+  draftEngine,
   draftSource,
   hasErrors,
   hostPlatformOf,
@@ -20,6 +41,10 @@ import {
   isMacHost,
   isWindowsHost,
   launcherHosts,
+  parseSdkParams,
+  sdkKeySourceHint as sdkKeySourceHintFor,
+  sdkMcpHint as sdkMcpHintFor,
+  setDraftEngine,
   toLauncher,
   validateDraft,
   type DraftField,
@@ -36,10 +61,16 @@ import {
 const props = defineProps<{
   draft: LauncherDraft
   isNew: boolean
+  /** 新建时按来源预填过的记录（#393 A）：用来显示来源、在换主机 / 换引擎时重算没动过的字段；编辑已有预设时不给。 */
+  prefill?: Prefill | null
+  /** 从会话页进入时这个会话在哪台主机、哪个目录；重算预填时要用。 */
+  prefillSession?: PrefillSession | null
   hosts: HostView[]
   /** 已保存的其他预设（用来查重名；不含正在编辑的这一条）。 */
   others: TerminalLauncher[]
   limits: LauncherLimits
+  /** 自动续跑 24 小时内最多几次（Hub 设置里可调，默认 3）；只用来写在说明里。 */
+  autoResumeMax: number
   saving: boolean
   serverError: string
 }>()
@@ -57,7 +88,7 @@ watch(
 
 const touched = reactive<Record<DraftField, boolean>>({
   name: false, host: false, dir: false, bin: false, model: false, workflow: false, conversation: false, prompt: false, maxRun: false,
-  autoResumeOk: false,
+  autoResumeOk: false, sdkName: false, sdkParams: false, sdkRss: false,
 })
 const submitted = ref(false)
 
@@ -68,14 +99,51 @@ const runPromptCount = computed(() => charCount(collapseSpaces(form.run.prompt ?
 const runSource = computed<LauncherSource>(() => draftSource(form.run))
 // 「新会话」（#176）用另一份默认提示词：它要让新开的智能体先接进这个工作流，而不是「恢复现场」；最近会话是续聊，用续聊的那份
 const runPromptDefault = computed(() => (runSource.value === 'new' ? props.limits.runNewPromptDefault : props.limits.runPromptDefault))
-const useDefaultRunPrompt = () => {
-  if (!form.run) return
-  form.run.prompt = runPromptDefault.value
-  touched.prompt = true
-}
 // 预览这段正文发出去会是什么样（#232 D3）：续聊 / 新开对话是两类唤醒词；旧版 Hub 没有预览接口时不显示
 const runWakeKind = computed(() => (runSource.value === 'new' ? 'new' : 'resume'))
-const runWakeNote = '预设里自己写的正文原样发出；内置默认之后，运行时还会自动补一句本次的最长运行时间（想把它放在正文里的某个位置，写 %limit）。'
+
+// 提示词留空时实际生效的那一层（#393 B，Q337）：留空 = 跟随下一层，不是「复制一份」——所以输入框的占位、「以…为起点改写」的底稿
+// 都要是 Hub 此刻真正会用的那份（会话「唤醒词」页签 → 设置里的全局覆盖 → 内置默认），并标明它来自哪一层；改了常驻里的唤醒词，这里跟着变。
+// 读法与下面的「预览」同一个接口（留空 = 不带模板）；旧版 Hub 没有它时退回内置默认，和以前一样。
+const wakeNow = ref<{ layer: string; template: string; kind: string; session?: WakeSessionInfo } | null>(null)
+let wakeSeq = 0
+async function loadWakeNow() {
+  const mine = ++wakeSeq
+  const kind = runWakeKind.value
+  try {
+    const res = await wakePromptsApi.preview({ kind, workflow_id: form.run?.workflow?.trim() || undefined })
+    if (mine === wakeSeq) wakeNow.value = { layer: String(res.layer), template: res.template, kind, session: res.session }
+  } catch {
+    if (mine === wakeSeq) wakeNow.value = null
+  }
+}
+const loadWakeNowSoon = useDebounceFn(() => void loadWakeNow(), 300)
+watch([runWakeKind, () => form.run?.workflow], () => void loadWakeNowSoon())
+onMounted(() => void loadWakeNow())
+onBeforeUnmount(() => {
+  wakeSeq++
+})
+const effectiveWake = computed(() => wakeNow.value ?? (runPromptDefault.value ? { layer: 'builtin', template: runPromptDefault.value } : null))
+const effectiveWakeLabel = computed(() => (effectiveWake.value ? wakeLayerLabel(effectiveWake.value.layer) : ''))
+const effectiveWakeHint = computed(() => (effectiveWake.value ? wakeLayerHint(effectiveWake.value.layer) : ''))
+// 留空时跟随的是哪个会话（#410，Q360）：预设按它绑定的工作流编号找会话模板，编号对应的会话和你在常驻页里写唤醒词的那个
+// 不是同一个时，光看到「内置默认」很难看出原因——这里写明会话的标题与编号、它有没有写这一格。
+// 只有预览是针对当前这个编号、当前这一类（续聊 / 新开对话）算出来的才显示：刚改完编号或切了类型、预览还没回来的那一小段时间，
+// 旧结果不能挂在新编号 / 新类型下面（否则会短暂地说出错误的「写了 / 没写」）；旧版 Hub 没有 session 就不显示。
+const wakeSessionLine = computed(() => {
+  const wf = form.run?.workflow?.trim() ?? ''
+  const now = wakeNow.value
+  const s = now?.session
+  if (!wf || !now || !s || s.workflow_id !== wf || now.kind !== runWakeKind.value) return null
+  return wakeSessionNote(runWakeKind.value, now.layer, s)
+})
+const useDefaultRunPrompt = () => {
+  if (!form.run || !effectiveWake.value) return
+  form.run.prompt = collapseSpaces(effectiveWake.value.template)
+  touched.prompt = true
+}
+const runWakeNote =
+  '预设里自己写的正文原样发出；内置默认之后，只有预设自己设了「最长运行时间」时，运行才会自动补一句本次的最长运行时间（想把它放在正文里的某个位置，写 %limit）。'
 // 只有 Hub 认识「新会话」，或者这条预设本来就不是指定会话（回滚到旧版 Hub 后编辑，不能悄悄把它改掉）才显示三选一；
 // 另外两种来源下对话编号输入框是藏起来的，藏着的内容不会被保存（见 lib/terminal/launcher.ts 的 toRun）
 const showSourcePicker = computed(() => !!props.limits.runNewPromptDefault || runSource.value !== 'resume')
@@ -85,6 +153,11 @@ const SOURCE_OPTIONS: readonly SourceOption[] = [
   { value: 'continue', label: '最近会话', hint: '接着目录里最近的对话（--continue）', icon: History },
   { value: 'resume', label: '指定会话', hint: '固定编号，或跟随工作流最近的对话', icon: Pin },
 ]
+// SDK 引擎只认自己建的对话（#396）：「指定会话」没固定编号时接着的是这个工作流里 SDK 记着的对话，不是编辑器 / CLI 汇报的最近对话。
+const SDK_RESUME_HINT = '固定编号，或接着工作流里 SDK 记着的对话'
+const sourceOptions = computed<readonly SourceOption[]>(() =>
+  isSdk.value ? SOURCE_OPTIONS.map(o => (o.value === 'resume' ? { ...o, hint: SDK_RESUME_HINT } : o)) : SOURCE_OPTIONS,
+)
 function setSource(v: LauncherSource) {
   if (!form.run || form.run.source === v) return
   form.run.source = v
@@ -102,6 +175,83 @@ function setAfterNew(v: LauncherAfterNew) {
 }
 const runAfterNew = computed<LauncherAfterNew>(() => (form.run?.afterNew === 'stay' || form.run?.afterNew === 'continue' ? form.run.afterNew : 'remember'))
 const createdByEnable = computed(() => form.run?.origin === 'enable_agent')
+
+// ---------- 引擎：Cursor CLI / Cursor SDK（#384） ----------
+// 预设可以选 Cursor SDK 做引擎：命令由主机上的垫片 relaymesh-sdk-agent 执行（命令行与 CLI 兼容），多出一组 SDK 专属开关。
+// SDK 会话与 CLI 会话互不通用：换引擎时固定的对话编号接不上，所以清空它并说明（lib 里的 setDraftEngine）。
+interface EngineOption { value: LauncherEngine; label: string; hint: string; icon: typeof Cpu }
+const ENGINE_OPTIONS: readonly EngineOption[] = [
+  { value: 'cli', label: 'Cursor CLI', hint: '主机上的 agent 命令（默认）', icon: SquareTerminal },
+  { value: 'sdk', label: 'Cursor SDK', hint: '官方桥 + relaymesh-sdk-agent 垫片，命令行与 CLI 兼容', icon: Cpu },
+]
+const engine = computed<LauncherEngine>(() => (form.run ? draftEngine(form.run) : 'cli'))
+const isSdk = computed(() => engine.value === 'sdk')
+const product = computed(() => (isSdk.value ? 'Cursor SDK' : 'Cursor CLI'))
+const decider = computed(() => (isSdk.value ? 'SDK 垫片' : 'Cursor CLI'))
+const engineNote = ref('')
+function setEngine(v: LauncherEngine) {
+  if (!form.run || props.saving) return
+  const { cleared } = setDraftEngine(form.run, v)
+  engineNote.value = cleared ? '已清空「对话编号」：SDK 会话与 CLI 会话互不通用，原来的编号在另一个引擎里接不上。' : ''
+}
+// ---------- 首次创建的预填（#393 A，Q337） ----------
+// 新建时主机、目录、工作流编号、模型、模型参数已经按来源预填好（lib/terminal/launcherPrefill.ts）；这里负责三件事：
+// 在字段旁写明来源；表单里换主机 / 换引擎时，把「没动过的」字段按新条件重算（改过的一个字不覆盖）；一键清除。编辑已有预设时 applied 为空，什么都不做。
+const applied = ref<Prefill | null>(props.isNew ? (props.prefill ?? null) : null)
+watch(
+  () => props.prefill,
+  p => {
+    applied.value = props.isNew ? (p ?? null) : null
+  },
+)
+const prefillMarks = computed(() => visibleMarks(prefillValuesOf(form), applied.value))
+const prefillNoteOf = (f: PrefillField) => {
+  const m = prefillMarks.value[f]
+  return m ? prefillNote(m) : ''
+}
+const prefillText = computed(() => prefillBanner(prefillMarks.value))
+function reconcileForm() {
+  if (!applied.value) return
+  const r = reconcilePrefill(prefillValuesOf(form), applied.value, { engine: engine.value, launchers: props.others, hosts: props.hosts, session: props.prefillSession })
+  applyPrefillValues(form, r.next)
+  applied.value = r.applied
+}
+watch(() => form.host, reconcileForm)
+watch(engine, reconcileForm)
+function undoPrefill() {
+  if (!applied.value || props.saving) return
+  const first = launcherHosts(props.hosts)[0]?.machine_code ?? ''
+  applyPrefillValues(form, clearPrefill(prefillValuesOf(form), applied.value, first))
+  applied.value = null
+}
+
+const modelPlaceholder = computed(() =>
+  isSdk.value ? '例如：claude-sonnet-5-5；档位写在下面的「模型参数」里；留空沿用对话原来的模型' : '例如：claude-sonnet-5-5-max；留空沿用对话原来的模型',
+)
+interface SdkOption<T extends string> { value: T; label: string; hint: string }
+const SDK_MODE_OPTIONS: readonly SdkOption<SdkMode>[] = [
+  { value: 'agent', label: '正常干活（agent）', hint: '默认：可以读写文件、运行命令。' },
+  { value: 'plan', label: '规划模式（plan）', hint: '只出方案、不改文件；每次续聊都会带上这个模式。方案正文在运行输出的 createPlan 工具调用里，不一定是最后一句话。' },
+]
+// MCP 的说明不写死在选项里：它随下面的「设置层」开关变——设置层开着时 MCP 由设置层决定（垫片不再转发，下拉框置灰），见 lib/terminal/launcher.ts 的 sdkMcpHint。
+// 新建预设默认「一个都不转」（#392：设置层默认开着，MCP 本来就由它决定）；旧预设里没写这一项的按「全部转发」显示（老行为不变）。
+const SDK_MCP_OPTIONS: readonly { value: SdkMcp; label: string }[] = [
+  { value: 'all', label: '全部转发' },
+  { value: 'workflow', label: '只转 RelayMesh' },
+  { value: 'off', label: '一个都不转（默认）' },
+]
+const sdkModeHint = computed(() => SDK_MODE_OPTIONS.find(o => o.value === (form.run?.sdk?.mode ?? 'agent'))?.hint ?? '')
+// Cursor API Key 的来源（#384 二期）：默认「主机上的 Key」（新建与旧预设都是它，提交内容与存档一个字节都不变）；选「Hub 保管」才在命令里放一次性票据。
+const SDK_KEY_SOURCE_OPTIONS: readonly { value: SdkKeySource; label: string }[] = [
+  { value: 'host', label: '主机上的 Key（默认）' },
+  { value: 'hub', label: 'Hub 保管的 Key' },
+]
+const sdkKeySourceHint = computed(() => sdkKeySourceHintFor(form.run?.sdk?.keySource))
+// 设置层开着（默认）时 MCP 完全由设置层决定，「MCP 转发」不起作用：下拉框置灰、标签旁写「由设置层决定」（#384 Q331 a）。
+const sdkSettingsOn = computed(() => form.run?.sdk?.settings !== false)
+const sdkMcpHint = computed(() => sdkMcpHintFor(form.run?.sdk?.mcp, sdkSettingsOn.value))
+const sdkParamsCount = computed(() => parseSdkParams(form.run?.sdk?.params).length)
+const sdkNameCount = computed(() => charCount((form.run?.sdk?.name ?? '').trim()))
 
 const errors = computed(() => validateDraft(form, { limits: props.limits, others: props.others }))
 const shown = (f: DraftField) => (touched[f] || submitted.value ? errors.value[f] : undefined)
@@ -127,6 +277,9 @@ const runBinInput = ref<HTMLInputElement | null>(null)
 const runPromptInput = ref<HTMLTextAreaElement | null>(null)
 const runMaxRunInput = ref<HTMLInputElement | null>(null)
 const runAutoResumeOkInput = ref<HTMLInputElement | null>(null)
+const sdkNameInput = ref<HTMLInputElement | null>(null)
+const sdkParamsInput = ref<HTMLTextAreaElement | null>(null)
+const sdkRssInput = ref<HTMLInputElement | null>(null)
 const fieldRefs: Record<DraftField, () => HTMLElement | null> = {
   name: () => nameInput.value,
   host: () => hostSelect.value,
@@ -138,6 +291,9 @@ const fieldRefs: Record<DraftField, () => HTMLElement | null> = {
   prompt: () => runPromptInput.value,
   maxRun: () => runMaxRunInput.value,
   autoResumeOk: () => runAutoResumeOkInput.value,
+  sdkName: () => sdkNameInput.value,
+  sdkParams: () => sdkParamsInput.value,
+  sdkRss: () => sdkRssInput.value,
 }
 
 // 最长运行时间（#141）：数字 + 单位；留空 = 平台上限。旧版 Hub 不认识它（上限为 0）时不显示。
@@ -150,7 +306,7 @@ function submit(thenStart: boolean) {
   submitted.value = true
   const e = errors.value
   if (hasErrors(e)) {
-    const order: DraftField[] = ['name', 'host', 'dir', 'workflow', 'conversation', 'model', 'maxRun', 'autoResumeOk', 'bin', 'prompt']
+    const order: DraftField[] = ['name', 'host', 'dir', 'workflow', 'conversation', 'model', 'sdkParams', 'sdkName', 'sdkRss', 'maxRun', 'autoResumeOk', 'bin', 'prompt']
     const first = order.find(f => e[f])
     if (first) fieldRefs[first]()?.focus()
     return
@@ -167,6 +323,25 @@ const nameCount = computed(() => charCount(form.name))
 
 <template>
   <form class="space-y-3" data-testid="launcher-form" data-kind="headless" @submit.prevent="submit(false)">
+    <!-- 首次创建的预填（#393 A）：来源写在各字段下面；这里只说预填了几项，并给一个一键清除 -->
+    <div
+      v-if="prefillText"
+      class="flex items-start justify-between gap-2 rounded-sm border border-primary/30 bg-primary/5 px-2.5 py-1.5 text-[11px] leading-relaxed text-foreground/80"
+      role="note"
+      data-testid="launcher-prefill"
+    >
+      <span data-testid="launcher-prefill-text">{{ prefillText }}</span>
+      <button
+        type="button"
+        class="shrink-0 cursor-pointer text-primary underline-offset-2 hover:underline disabled:cursor-not-allowed disabled:opacity-60"
+        :disabled="saving"
+        data-testid="launcher-prefill-clear"
+        @click="undoPrefill"
+      >
+        清除预填
+      </button>
+    </div>
+
     <label class="block space-y-1">
       <span class="flex items-center justify-between text-[11px] font-medium text-foreground">
         <span>名字</span>
@@ -203,6 +378,7 @@ const nameCount = computed(() => charCount(form.name))
         <option v-for="h in hostOptions" :key="h.machine_code" :value="h.machine_code">{{ hostTitle(h) }}{{ h.online ? '' : '（离线）' }}</option>
         <option v-if="orphanHost" :value="orphanHost">{{ shortCode(orphanHost) }}（不可用：已停用、被删除或不是 Agent 主机）</option>
       </select>
+      <span v-if="prefillNoteOf('host')" class="block text-[11px] leading-relaxed text-primary/80" data-testid="prefill-host">已预填：{{ prefillNoteOf('host') }}</span>
       <span v-if="shown('host')" class="block text-[11px] text-destructive" role="alert" data-testid="launcher-error-host">{{ shown('host') }}</span>
       <span v-else-if="!hostOptions.length" class="block text-[11px] leading-relaxed text-amber-600 dark:text-amber-400" data-testid="launcher-no-hosts">
         还没有可用的主机：先到 ExecMesh 的「主机」页启用一台装了 Agent 的主机。
@@ -224,6 +400,7 @@ const nameCount = computed(() => charCount(form.name))
         data-testid="launcher-dir"
         @blur="touched.dir = true"
       />
+      <span v-if="prefillNoteOf('dir')" class="block text-[11px] leading-relaxed text-primary/80" data-testid="prefill-dir">已预填：{{ prefillNoteOf('dir') }}</span>
       <span v-if="shown('dir')" class="block text-[11px] text-destructive" role="alert" data-testid="launcher-error-dir">{{ shown('dir') }}</span>
       <span v-else-if="hostIsWindows" class="block text-[11px] leading-relaxed text-muted-foreground" data-testid="launcher-dir-help-run-win">
         必须是主机上的绝对路径（盘符开头，如 <code class="font-mono">C:\work\项目</code>，或 <code class="font-mono">\\服务器\共享\…</code>）：续聊在这个目录里运行（<code class="font-mono">--workspace</code>），要和原对话所在的工作区一致。
@@ -240,15 +417,60 @@ const nameCount = computed(() => charCount(form.name))
       v-if="form.run"
       class="space-y-3 rounded-md border border-border/70 bg-muted/10 px-3 py-3"
       data-testid="run-section"
+      :data-engine="engine"
     >
-      <p v-if="hostIsWindows" class="text-[11px] leading-relaxed text-muted-foreground" role="status" data-testid="run-windows-note">
+      <!-- 引擎（#384）：Cursor CLI（默认）/ Cursor SDK；换引擎时固定的对话编号会被清掉（两种会话互不通用） -->
+      <div class="space-y-1.5" data-testid="run-engine">
+        <span id="run-engine-label" class="text-[11px] font-medium text-foreground">引擎</span>
+        <div class="grid grid-cols-2 gap-1.5" role="radiogroup" aria-labelledby="run-engine-label">
+          <button
+            v-for="o in ENGINE_OPTIONS"
+            :key="o.value"
+            type="button"
+            role="radio"
+            :aria-checked="engine === o.value"
+            class="flex cursor-pointer items-start gap-1.5 rounded-md border px-2 py-1.5 text-left transition-colors"
+            :class="engine === o.value ? 'border-primary/60 bg-primary/5' : 'border-border/70 hover:bg-muted/30'"
+            :disabled="saving"
+            :data-testid="`run-engine-${o.value}`"
+            @click="setEngine(o.value)"
+          >
+            <component :is="o.icon" class="mt-0.5 size-3.5 shrink-0" :class="engine === o.value ? 'text-primary' : 'text-muted-foreground'" aria-hidden="true" />
+            <span class="min-w-0 space-y-0.5">
+              <span class="block text-[11px] font-medium text-foreground">{{ o.label }}</span>
+              <span class="block text-[11px] leading-snug text-muted-foreground">{{ o.hint }}</span>
+            </span>
+          </button>
+        </div>
+        <p v-if="isSdk" class="text-[11px] leading-relaxed text-muted-foreground" data-testid="run-engine-note">
+          SDK 会话与 CLI 会话互不通用：对话编号、「最近会话」都只认同一个引擎自己的；换引擎之后原来固定的编号会被清空。
+        </p>
+        <p v-if="engineNote" class="text-[11px] leading-relaxed text-amber-700 dark:text-amber-400" role="status" data-testid="run-engine-switched">{{ engineNote }}</p>
+      </div>
+
+      <p
+        v-if="isSdk && hostIsWindows"
+        class="rounded-sm border border-amber-500/40 bg-amber-500/5 px-2.5 py-1.5 text-[11px] leading-relaxed text-amber-700 dark:text-amber-400"
+        role="alert"
+        data-testid="run-sdk-windows-note"
+      >
+        Cursor SDK 引擎只在 Linux 主机上实测过。Windows 主机现在不支持：Hub 还没有 SDK 命令的 PowerShell 写法，垫片与桥在 Windows 上也没有实测过，所以点「运行」会被 Hub 拒绝——请改用 Cursor CLI 引擎，或选一台 Linux / macOS 主机（macOS 只做了交叉编译与静态检查，没有运行验证）。
+      </p>
+      <p v-if="hostIsWindows && !isSdk" class="text-[11px] leading-relaxed text-muted-foreground" role="status" data-testid="run-windows-note">
         这台主机是 Windows：续聊命令由 Hub 按 PowerShell 的写法拼好，经这台主机的 PowerShell 运行（不是 bash）。agent 常是 <code class="font-mono">agent.cmd</code> 这样的批处理，
         所以提示词里的双引号会换成单引号，<code class="font-mono">% ^ &amp; | &lt; &gt; !</code> 会换成全角字符（否则 cmd.exe 会当成命令语法）——真正运行时，确认框 / 预览与运行回执里会写明换了几处。
       </p>
-      <p class="text-[11px] leading-relaxed text-muted-foreground">
+      <p v-if="!isSdk" class="text-[11px] leading-relaxed text-muted-foreground">
         点「运行」后，Hub 经这台主机的执行通道在上面的目录里运行一次
         <code class="font-mono">agent -p --resume &lt;对话&gt; …</code>：不打开终端，结果显示在清单里，聊天里也会有记录。只在你点了之后才做，
         并且受主机的「模型访问」与执行模式（含「需批准」）约束。
+      </p>
+      <p v-else class="text-[11px] leading-relaxed text-muted-foreground" data-testid="run-sdk-intro">
+        点「运行」后，Hub 经这台主机的执行通道在上面的目录里运行一次
+        <code class="font-mono">relaymesh-sdk-agent -p --resume &lt;对话&gt; …</code>（Cursor SDK 垫片，命令行与 CLI 兼容）：不打开终端，结果显示在清单里，聊天里也会有记录。
+        主机上要先装好垫片与官方桥，并放好 Cursor API Key：写进 <code class="font-mono">~/.config/relaymesh-sdk-agent/api-key</code>（权限 0600）或设环境变量
+        <code class="font-mono">CURSOR_API_KEY</code>（Key 只留在那台主机上，Hub 不经手）；
+        运行同样只在你点了之后才发生，并且受主机的「模型访问」与执行模式（含「需批准」）约束。
       </p>
 
       <label class="block space-y-1">
@@ -266,9 +488,10 @@ const nameCount = computed(() => charCount(form.name))
           data-testid="run-workflow"
           @blur="touched.workflow = true"
         />
+        <span v-if="prefillNoteOf('workflow')" class="block text-[11px] leading-relaxed text-primary/80" data-testid="prefill-workflow">已预填：{{ prefillNoteOf('workflow') }}</span>
         <span v-if="shown('workflow')" class="block text-[11px] text-destructive" role="alert" data-testid="run-error-workflow">{{ shown('workflow') }}</span>
         <span v-else class="block text-[11px] leading-relaxed text-muted-foreground">
-          智能体使用的 RelayMesh 工作流：用它找到智能体最近一次汇报的对话来续聊，运行记录与聊天里的系统行也归到这个工作流，并据此判断这次运行有没有向 RelayMesh 汇报。
+          智能体使用的 RelayMesh 工作流：用它{{ isSdk ? '找到这个工作流里 SDK 记着的对话' : '找到智能体最近一次汇报的对话' }}来续聊，运行记录与聊天里的系统行也归到这个工作流，并据此判断这次运行有没有向 RelayMesh 汇报。
         </span>
       </label>
 
@@ -277,7 +500,7 @@ const nameCount = computed(() => charCount(form.name))
         <span id="run-source-label" class="text-[11px] font-medium text-foreground">对话来源</span>
         <div class="grid grid-cols-3 gap-1.5" role="radiogroup" aria-labelledby="run-source-label">
           <button
-            v-for="o in SOURCE_OPTIONS"
+            v-for="o in sourceOptions"
             :key="o.value"
             type="button"
             role="radio"
@@ -299,7 +522,7 @@ const nameCount = computed(() => charCount(form.name))
         <!-- 新会话：命令里没有 --resume，新开的智能体按提示词带着上面的工作流编号接入；运行之后的去向三选一（#559） -->
         <div v-if="runSource === 'new'" class="space-y-1.5 rounded-md border border-border/60 bg-muted/20 p-2.5" data-testid="run-source-new-detail">
           <p class="text-[11px] leading-relaxed text-muted-foreground">
-            命令里不带 <code class="font-mono">--resume</code>，在主机上无人值守地新开一个 Cursor CLI 对话，它按提示词带着上面的工作流编号接入 RelayMesh；
+            命令里不带 <code class="font-mono">--resume</code>，在主机上无人值守地新开一个 {{ product }} 对话，它按提示词带着上面的工作流编号接入 RelayMesh；
             Hub 从运行输出里读到新对话的编号。工作流里已经有智能体在工作、或上一次运行还没结束时会拒绝，不会开出第二个。
           </p>
           <div class="space-y-1" role="radiogroup" aria-label="新会话运行成功之后" data-testid="run-after-new">
@@ -330,7 +553,7 @@ const nameCount = computed(() => charCount(form.name))
           data-testid="run-source-continue-detail"
         >
           <p>
-            <b class="font-medium text-foreground">接着这个目录里最近动过的对话，由 Cursor CLI 决定，可能不是这个会话的。</b>
+            <b class="font-medium text-foreground">接着这个目录里最近动过的对话，由 {{ decider }} 决定，可能不是这个会话的。</b>
             命令里用 <code class="font-mono">--continue</code> 代替 <code class="font-mono">--resume</code>。
           </p>
           <p>
@@ -340,7 +563,7 @@ const nameCount = computed(() => charCount(form.name))
         </div>
       </div>
 
-      <!-- 指定会话：固定一个对话编号，或留空跟随工作流里最近汇报的对话 -->
+      <!-- 指定会话：固定一个对话编号，或留空跟随工作流里最近汇报的对话（SDK 引擎：留空 = 这个工作流里 SDK 记着的对话，#396） -->
       <label v-if="runSource === 'resume'" class="block space-y-1">
         <span class="text-[11px] font-medium text-foreground">对话编号（可选）</span>
         <input
@@ -349,7 +572,7 @@ const nameCount = computed(() => charCount(form.name))
           type="text"
           autocomplete="off"
           spellcheck="false"
-          placeholder="留空 = 工作流里最近一次汇报的对话"
+          :placeholder="isSdk ? '留空 = 这个工作流里 SDK 记着的对话' : '留空 = 工作流里最近一次汇报的对话'"
           :disabled="saving"
           :aria-invalid="!!shown('conversation')"
           :class="[fieldClass, border('conversation'), 'h-8 font-mono']"
@@ -358,7 +581,11 @@ const nameCount = computed(() => charCount(form.name))
         />
         <span v-if="shown('conversation')" class="block text-[11px] text-destructive" role="alert" data-testid="run-error-conversation">{{ shown('conversation') }}</span>
         <span v-else class="block text-[11px] leading-relaxed text-muted-foreground">
-          固定要续的对话（<code class="font-mono">agent --resume</code> 用的编号）。填了就不再找最近的对话；不填则必须填上面的工作流编号，且装好编辑器 hook 让它汇报过对话编号。
+          固定要续的对话（<code class="font-mono">{{ isSdk ? 'relaymesh-sdk-agent' : 'agent' }} --resume</code> 用的编号{{ isSdk ? '，即 SDK 的 agentId' : '' }}）。
+          <template v-if="isSdk">
+            填了就用它；不填则必须填上面的工作流编号，接着这个工作流里 SDK 运行记下的对话（先用「新会话」跑一次让它记下）。编辑器 / CLI 里的对话 SDK 认不得，不会去接。
+          </template>
+          <template v-else>填了就不再找最近的对话；不填则必须填上面的工作流编号，且装好编辑器 hook 让它汇报过对话编号。</template>
         </span>
       </label>
       <p v-if="createdByEnable" class="text-[11px] leading-relaxed text-foreground/80" data-testid="run-origin-note">这条预设由会话页的「启用 Agent」创建；保存时来源标记会原样保留。</p>
@@ -371,17 +598,18 @@ const nameCount = computed(() => charCount(form.name))
           type="text"
           autocomplete="off"
           spellcheck="false"
-          placeholder="例如：claude-sonnet-5-5-max；留空沿用对话原来的模型"
+          :placeholder="modelPlaceholder"
           :disabled="saving"
           :aria-invalid="!!shown('model')"
           :class="[fieldClass, border('model'), 'h-8 font-mono']"
           data-testid="run-model"
           @blur="touched.model = true"
         />
+        <span v-if="prefillNoteOf('model')" class="block text-[11px] leading-relaxed text-primary/80" data-testid="prefill-model">已预填：{{ prefillNoteOf('model') }}</span>
         <span v-if="shown('model')" class="block text-[11px] text-destructive" role="alert" data-testid="run-error-model">{{ shown('model') }}</span>
       </label>
 
-      <div class="space-y-1.5" data-testid="run-posture">
+      <div v-if="!isSdk" class="space-y-1.5" data-testid="run-posture">
         <span class="text-[11px] font-medium text-foreground">权限姿态</span>
         <label class="flex cursor-pointer items-start gap-2">
           <input v-model="form.run.posture" type="radio" value="allowlist" class="mt-0.5 size-3.5 cursor-pointer accent-primary" :disabled="saving" data-testid="run-posture-allowlist" />
@@ -396,6 +624,155 @@ const nameCount = computed(() => charCount(form.name))
           <span class="text-[11px] leading-relaxed text-muted-foreground">
             <b class="font-medium text-amber-700 dark:text-amber-400">放开全部命令</b>：带 <code class="font-mono">--force</code>，它可以不经询问地运行任何命令。只在你完全信任这个工作区时使用。
           </span>
+        </label>
+      </div>
+
+      <!-- SDK 不用权限姿态：垫片接受并忽略 --force / 白名单（SDK 没有这套权限）；这是安全相关的事实，写在明处 -->
+      <p
+        v-if="isSdk"
+        class="rounded-sm border border-amber-500/40 bg-amber-500/5 px-2.5 py-1.5 text-[11px] leading-relaxed text-muted-foreground"
+        role="note"
+        data-testid="run-posture-sdk-note"
+      >
+        <b class="font-medium text-amber-700 dark:text-amber-400">SDK 运行没有权限姿态：</b>垫片接受并忽略 <code class="font-mono">--force</code> 与白名单，SDK 里没有命令审批与沙箱，
+        智能体可以不经询问地运行命令。只在你完全信任这个工作区时使用。
+      </p>
+
+      <!-- Cursor SDK 引擎的专属开关（#384）：每个预设自己带一份；与默认相同的值保存时不写进存档 -->
+      <div v-if="isSdk && form.run.sdk" class="space-y-3 rounded-md border border-violet-500/30 bg-violet-500/5 p-2.5" data-testid="run-sdk">
+        <p class="text-[11px] font-medium text-foreground">Cursor SDK 设置</p>
+
+        <div class="grid gap-3 sm:grid-cols-2">
+          <label class="block space-y-1">
+            <span class="text-[11px] font-medium text-foreground">智能体模式</span>
+            <select v-model="form.run.sdk.mode" :disabled="saving" :class="[fieldClass, 'h-8 cursor-pointer']" data-testid="run-sdk-mode">
+              <option v-for="o in SDK_MODE_OPTIONS" :key="o.value" :value="o.value">{{ o.label }}</option>
+            </select>
+            <span class="block text-[11px] leading-relaxed text-muted-foreground" data-testid="run-sdk-mode-hint">{{ sdkModeHint }}</span>
+          </label>
+          <label class="block space-y-1">
+            <span class="flex items-center gap-1.5 text-[11px] font-medium text-foreground">
+              MCP 转发
+              <span v-if="sdkSettingsOn" class="rounded-sm bg-muted px-1 py-px text-[10px] font-normal text-muted-foreground" data-testid="run-sdk-mcp-locked">由设置层决定</span>
+            </span>
+            <select
+              v-model="form.run.sdk.mcp"
+              :disabled="saving || sdkSettingsOn"
+              :class="[fieldClass, 'h-8', sdkSettingsOn ? 'cursor-not-allowed opacity-60' : 'cursor-pointer']"
+              data-testid="run-sdk-mcp"
+            >
+              <option v-for="o in SDK_MCP_OPTIONS" :key="o.value" :value="o.value">{{ o.label }}</option>
+            </select>
+            <span class="block text-[11px] leading-relaxed text-muted-foreground" data-testid="run-sdk-mcp-hint">{{ sdkMcpHint }}</span>
+          </label>
+        </div>
+
+        <label class="flex cursor-pointer items-start gap-2" data-testid="run-sdk-settings-field">
+          <input v-model="form.run.sdk.settings" type="checkbox" class="mt-0.5 size-3.5 cursor-pointer accent-primary" :disabled="saving" data-testid="run-sdk-settings" />
+          <span class="text-[11px] leading-relaxed text-muted-foreground">
+            <b class="font-medium text-foreground">加载 Cursor 设置层</b>（默认开）：让 SDK 同时读主机上项目级与用户级的 Cursor 设置，hook、rules、skills 与 mcp.json 里的 MCP 服务器随之加载；开着时 MCP 完全由设置层决定，上面的「MCP 转发」不起作用（垫片不再转发，同一个服务器只会启动一次）。
+            已知缺口：hook 返回的打断消息传不到模型，<code class="font-mono">afterAgent*</code> 类 hook 不触发。关掉后只用桥自己的默认配置，MCP 只剩垫片转发的那一份，「MCP 转发」才起作用。
+          </span>
+        </label>
+        <label class="flex cursor-pointer items-start gap-2" data-testid="run-sdk-subagents-field">
+          <input v-model="form.run.sdk.subAgents" type="checkbox" class="mt-0.5 size-3.5 cursor-pointer accent-primary" :disabled="saving" data-testid="run-sdk-subagents" />
+          <span class="text-[11px] leading-relaxed text-muted-foreground">
+            <b class="font-medium text-foreground">允许子 Agent</b>（默认关）：开了才让模型使用 <code class="font-mono">task</code> 子 Agent 工具；关着时垫片会禁用它。
+          </span>
+        </label>
+        <label class="flex cursor-pointer items-start gap-2" data-testid="run-sdk-max-field">
+          <input v-model="form.run.sdk.max" type="checkbox" class="mt-0.5 size-3.5 cursor-pointer accent-primary" :disabled="saving" data-testid="run-sdk-max" />
+          <span class="text-[11px] leading-relaxed text-muted-foreground">
+            <b class="font-medium text-foreground">选 Max 变体</b>（默认关）：Max 只是模型变体的属性，不是 Cursor 的 Max Mode 开关，也不改上下文档位（档位用下面的「模型参数」写）；
+            选了才会挑目录里标明 Max 的变体，日常使用不用开。
+          </span>
+        </label>
+
+        <div class="space-y-1">
+          <div class="flex items-center justify-between text-[11px] font-medium text-foreground">
+            <label for="run-sdk-params">模型参数（可选）</label>
+            <span class="font-mono font-normal" :class="sdkParamsCount > SDK_PARAMS_MAX ? 'text-destructive' : 'text-muted-foreground'">{{ sdkParamsCount }}/{{ SDK_PARAMS_MAX }}</span>
+          </div>
+          <textarea
+            id="run-sdk-params"
+            ref="sdkParamsInput"
+            v-model="form.run.sdk.params"
+            rows="2"
+            spellcheck="false"
+            autocomplete="off"
+            placeholder="每行一个 id=值，例如：&#10;reasoning_effort=max&#10;context=300k"
+            :disabled="saving"
+            :aria-invalid="!!shown('sdkParams')"
+            :class="[fieldClass, border('sdkParams'), 'resize-y py-1.5 font-mono leading-relaxed']"
+            data-testid="run-sdk-params"
+            @blur="touched.sdkParams = true"
+          />
+          <span v-if="prefillNoteOf('params')" class="block text-[11px] leading-relaxed text-primary/80" data-testid="prefill-params">已预填：{{ prefillNoteOf('params') }}</span>
+          <span v-if="shown('sdkParams')" class="block text-[11px] text-destructive" role="alert" data-testid="run-error-sdkparams">{{ shown('sdkParams') }}</span>
+          <span v-else class="block text-[11px] leading-relaxed text-muted-foreground">
+            直接写进模型的参数（每个模型各有自己的档位，例如 <code class="font-mono">reasoning_effort</code>、<code class="font-mono">context</code>）；最多 {{ SDK_PARAMS_MAX }} 个，
+            换行、逗号或空格都能分隔。写错的参数桥会拒绝，原因会出现在运行记录里。
+          </span>
+        </div>
+
+        <label class="block space-y-1">
+          <span class="flex items-center justify-between text-[11px] font-medium text-foreground">
+            <span>智能体名（可选）</span>
+            <span class="font-mono font-normal" :class="sdkNameCount > SDK_NAME_MAX ? 'text-destructive' : 'text-muted-foreground'">{{ sdkNameCount }}/{{ SDK_NAME_MAX }}</span>
+          </span>
+          <input
+            ref="sdkNameInput"
+            v-model="form.run.sdk.name"
+            type="text"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="留空 = 按工作流派生：RelayMesh <工作流编号>"
+            :disabled="saving"
+            :aria-invalid="!!shown('sdkName')"
+            :class="[fieldClass, border('sdkName'), 'h-8']"
+            data-testid="run-sdk-name"
+            @blur="touched.sdkName = true"
+          />
+          <span v-if="shown('sdkName')" class="block text-[11px] text-destructive" role="alert" data-testid="run-error-sdkname">{{ shown('sdkName') }}</span>
+          <span v-else class="block text-[11px] leading-relaxed text-muted-foreground">SDK 的会话列表里靠它认出这是哪个工作流的智能体。</span>
+        </label>
+
+        <!-- 桥内存上限（#400）：默认放得宽，只图保证运行；具体数值按后面的实际占用观测再调 -->
+        <label class="block space-y-1" data-testid="run-sdk-rss-field">
+          <span class="text-[11px] font-medium text-foreground">桥内存上限（MB，可选）</span>
+          <input
+            ref="sdkRssInput"
+            v-model="form.run.sdk.rssLimit"
+            type="text"
+            inputmode="numeric"
+            autocomplete="off"
+            spellcheck="false"
+            :placeholder="`留空 = ${SDK_RSS_DEFAULT_MB}`"
+            :disabled="saving"
+            :aria-invalid="!!shown('sdkRss')"
+            :class="[fieldClass, border('sdkRss'), 'h-8 w-40 font-mono']"
+            data-testid="run-sdk-rss"
+            @blur="touched.sdkRss = true"
+          />
+          <span v-if="shown('sdkRss')" class="block text-[11px] text-destructive" role="alert" data-testid="run-error-sdkrss">{{ shown('sdkRss') }}</span>
+          <span v-else class="block text-[11px] leading-relaxed text-muted-foreground">
+            SDK 桥进程组的常驻内存超过它时，垫片会取消这次运行。默认 {{ SDK_RSS_DEFAULT_MB }} MB，放得宽是为了先保证运行；填 <code class="font-mono">0</code> = 不限，
+            其余至少 {{ SDK_RSS_MIN_MB }}。被它取消的运行算「可重试」：打开下面的「异常退出时自动续跑」后会接着原对话重试，桥重新启动后内存会回到正常值；
+            一直超再把它调大，或排查是哪次任务吃内存。只在 Linux 主机上生效。
+          </span>
+        </label>
+
+        <!-- Cursor API Key 的来源（#384 二期）：默认主机上的 Key；选 Hub 保管时，取舍写在明处（不写成「限定本机」：票据在存活期内谁拿到谁能用） -->
+        <label class="block space-y-1" data-testid="run-sdk-keysource-field">
+          <span class="text-[11px] font-medium text-foreground">Cursor API Key 的来源</span>
+          <select v-model="form.run.sdk.keySource" :disabled="saving" :class="[fieldClass, 'h-8 cursor-pointer']" data-testid="run-sdk-keysource">
+            <option v-for="o in SDK_KEY_SOURCE_OPTIONS" :key="o.value" :value="o.value">{{ o.label }}</option>
+          </select>
+          <span
+            class="block text-[11px] leading-relaxed"
+            :class="form.run.sdk.keySource === 'hub' ? 'text-amber-700 dark:text-amber-400' : 'text-muted-foreground'"
+            data-testid="run-sdk-keysource-hint"
+          >{{ sdkKeySourceHint }}</span>
         </label>
       </div>
 
@@ -439,9 +816,9 @@ const nameCount = computed(() => charCount(form.name))
       <label class="flex cursor-pointer items-start gap-2" data-testid="run-autoresume-field">
         <input v-model="form.run.autoResume" type="checkbox" class="mt-0.5 size-3.5 cursor-pointer accent-primary" :disabled="saving" data-testid="run-autoresume" />
         <span class="text-[11px] leading-relaxed text-muted-foreground">
-          <b class="font-medium text-foreground">异常退出时自动续跑</b>（默认关闭）：运行以 Cursor CLI 标为「可重试」的错误（例如服务端限流
+          <b class="font-medium text-foreground">异常退出时自动续跑</b>（默认关闭）：运行以 {{ product }} 标为「可重试」的错误（例如服务端限流
           <code class="font-mono">resource_exhausted</code>、连接失败）或进程崩溃退出时，等一会儿自动再续聊一次——退避 5 分钟、20 分钟、1 小时，
-          24 小时内最多 3 次；续跑出来的运行连续跑满下面的判定时长就算续跑成功，次数与退避从头算；连续 2 次没跑满就又失败，则停下来通知你。
+          24 小时内最多 {{ autoResumeMax }} 次（设置 → ExecMesh → 终端偏好 →「运行频率限额」里可调）；续跑出来的运行连续跑满下面的判定时长就算续跑成功，次数与退避从头算；连续 2 次没跑满就又失败，则停下来通知你。
           你取消的、到了运行时长上限的、需要你处理或认不出原因的失败不会重试。这是无人值守的模型调用，会产生用量。
         </span>
       </label>
@@ -470,6 +847,29 @@ const nameCount = computed(() => charCount(form.name))
         </span>
       </div>
 
+      <!-- 记录资源占用（#407）：CLI 预设的资源曲线开关；SDK 引擎由垫片采样，没有这个开关 -->
+      <div v-if="!isSdk" class="space-y-1" data-testid="run-resourcestats-field">
+        <label class="flex cursor-pointer items-start gap-2">
+          <input v-model="form.run.resourceStats" type="checkbox" class="mt-0.5 size-3.5 cursor-pointer accent-primary" :disabled="saving" data-testid="run-resourcestats" />
+          <span class="text-[11px] leading-relaxed text-muted-foreground">
+            <b class="font-medium text-foreground">记录资源占用</b>（默认关闭）：这个预设发起的每次运行，主机上的守护进程每隔几秒量一次 Cursor CLI 进程树的内存、进程数与 CPU，
+            Hub 按分钟存 7 天、画成资源曲线（清单里卡片上的曲线图标），并记下运行开始时这个对话的存储大小——想知道「一个会话最长能续多久、内存涨到多少」就打开它。
+          </span>
+        </label>
+        <div v-if="form.run.resourceStats" class="space-y-1 pl-5 text-[11px] leading-relaxed text-muted-foreground" data-testid="run-resourcestats-notes">
+          <p>
+            只有 <b class="font-medium text-foreground">Linux 主机</b>采样，主机上的 Agent 要升级到带这个功能的版本才生效（旧版本会忽略这个开关，预设照常运行，只是没有曲线）。
+            打开之后运行输出里会多出几行 <code class="font-mono">system/rm_stats</code> 资源行；Cursor CLI 自己的输出一个字都不改。
+          </p>
+          <p v-if="hostIsWindows || hostIsMac" class="text-amber-700 dark:text-amber-400" role="status" data-testid="run-resourcestats-os">
+            所选主机不是 Linux：不会采样，这个预设照常运行，只是没有曲线。
+          </p>
+          <p v-if="!form.run.workflow.trim()" class="text-amber-700 dark:text-amber-400" role="status" data-testid="run-resourcestats-workflow">
+            还没填工作流编号：Hub 不会读这次运行的输出，也就没有曲线——请在上面填写工作流编号。
+          </p>
+        </div>
+      </div>
+
       <div class="space-y-1">
         <div class="flex items-center justify-between text-[11px] font-medium text-foreground">
           <label for="run-prompt">提示词（可选）</label>
@@ -481,7 +881,7 @@ const nameCount = computed(() => charCount(form.name))
           v-model="form.run.prompt"
           rows="4"
           spellcheck="false"
-          :placeholder="runPromptDefault || '留空使用内置的默认提示词'"
+          :placeholder="effectiveWake?.template || '留空使用内置的默认提示词'"
           :disabled="saving"
           :aria-invalid="!!shown('prompt')"
           :class="[fieldClass, border('prompt'), 'resize-y py-1.5 leading-relaxed']"
@@ -491,18 +891,38 @@ const nameCount = computed(() => charCount(form.name))
         <span v-if="shown('prompt')" class="block text-[11px] text-destructive" role="alert" data-testid="run-error-prompt">{{ shown('prompt') }}</span>
         <span v-else class="block text-[11px] leading-relaxed text-muted-foreground">
           单行文本（换行会折成空格），可以用 <code class="font-mono">%workflow</code>（上面的工作流编号）等变量：未读追加、任务清单、下一步……
-          发出那一刻由 Hub 换成这个会话当时的真实情况，全部变量见「设置 › 会话提示词」。留空 = 用下一层：这个会话的「唤醒词」模板 → 设置里的全局覆盖 → 内置默认；
-          内置默认会让智能体先恢复现场，并要求它无论如何都向 RelayMesh 发一条消息说明结果——非交互运行结束后没有人在终端里看输出；
-          运行时还会自动补一句本次的最长运行时间，让它在到点之前先汇报进度（自己写的正文不会被加东西）。
+          发出那一刻由 Hub 换成这个会话当时的真实情况，全部变量见「设置 › 会话规范 › 唤醒词」。留空 = 用下一层：这个会话的「唤醒词」模板 → 设置里的全局覆盖 → 内置默认；
+          内置默认不带「现状」（上下文被压缩后重新拉回也无害）：续聊就是「继续」；新开对话是一段接手说明——无人值守、结果必须发到 RelayMesh，先看检查点、收件箱和任务板再接着做；
+          预设自己设了「最长运行时间」的话，运行时还会在内置默认之后自动补一句本次的最长运行时间，让它在到点之前先向 RelayMesh 汇报进度（没设就不补；自己写的正文不会被加东西）。
+        </span>
+        <!-- 留空 = 跟随下一层（#393 B）：写明此刻实际会用的是哪一层，不是「复制一份」；常驻里的唤醒词改了，这里跟着变 -->
+        <span
+          v-if="effectiveWake && !form.run.prompt.trim()"
+          class="block text-[11px] leading-relaxed text-foreground/80"
+          data-testid="run-wake-effective"
+          :data-layer="effectiveWake.layer"
+        >
+          留空时发出的是「{{ effectiveWakeLabel }}」：{{ effectiveWakeHint }}。
+          <template v-if="!form.run.workflow.trim()">还没填工作流编号，所以只看得到全局覆盖或内置默认；填了之后会按这个会话的「唤醒词」模板显示。</template>
+        </span>
+        <!-- 留空 = 跟随这个预设绑定的会话（#410，Q360）：写明是哪个会话、它有没有写这一格；没写的话提醒核对编号 -->
+        <span
+          v-if="wakeSessionLine && !form.run.prompt.trim()"
+          class="block text-[11px] leading-relaxed"
+          :class="wakeSessionLine.state === 'unknown' ? 'text-amber-700 dark:text-amber-400' : 'text-foreground/80'"
+          data-testid="run-wake-session"
+          :data-state="wakeSessionLine.state"
+        >
+          {{ wakeSessionLine.text }}
         </span>
         <button
-          v-if="runPromptDefault && !form.run.prompt.trim()"
+          v-if="effectiveWake && !form.run.prompt.trim()"
           type="button"
           class="cursor-pointer text-[11px] text-primary underline-offset-2 hover:underline"
           data-testid="run-use-default"
           @click="useDefaultRunPrompt"
         >
-          以内置的默认提示词为起点改写
+          以当前生效的提示词为起点改写
         </button>
         <WakePreview
           :kind="runWakeKind"
@@ -510,7 +930,7 @@ const nameCount = computed(() => charCount(form.name))
           preset
           :workflow-id="form.run.workflow"
           testid="run-wake"
-          :open-by-default="false"
+          :open-by-default="true"
           :note="runWakeNote"
         />
       </div>
@@ -523,7 +943,7 @@ const nameCount = computed(() => charCount(form.name))
           type="text"
           autocomplete="off"
           spellcheck="false"
-          placeholder="agent"
+          :placeholder="isSdk ? SDK_DEFAULT_BIN : 'agent'"
           :disabled="saving"
           :aria-invalid="!!shown('bin')"
           :class="[fieldClass, border('bin'), 'h-8 w-60 font-mono']"
@@ -531,6 +951,10 @@ const nameCount = computed(() => charCount(form.name))
           @blur="touched.bin = true"
         />
         <span v-if="shown('bin')" class="block text-[11px] text-destructive" role="alert" data-testid="run-error-bin">{{ shown('bin') }}</span>
+        <span v-else-if="isSdk" class="block text-[11px] leading-relaxed text-muted-foreground" data-testid="run-bin-help-sdk">
+          垫片的路径；留空是 <code class="font-mono">{{ SDK_DEFAULT_BIN }}</code>（垫片的约定位置，<code class="font-mono">~</code> 由主机的登录 shell 展开）。垫片不在那里时填完整路径。
+          运行时由登录 shell（bash）执行，只读 <code class="font-mono">.bash_profile</code> / <code class="font-mono">.profile</code>，不读 <code class="font-mono">.zshrc</code>。
+        </span>
         <span v-else-if="hostIsWindows" class="block text-[11px] leading-relaxed text-muted-foreground" data-testid="run-bin-help-win">
           命令名或路径；留空是 <code class="font-mono">agent</code>，旧版叫 <code class="font-mono">cursor-agent</code>，按那台主机上装的写。
           运行时由 PowerShell 执行，按 <code class="font-mono">PATH</code> 找命令；找不到时这里写完整路径，例如 <code class="font-mono">C:\tools\agent.cmd</code>

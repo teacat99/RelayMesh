@@ -154,9 +154,10 @@ export function boardLabel(
 }
 
 /** 一张板的数字：没有任务时写「还没有任务」。 */
-export function boardCountText(b: Pick<ProjectBoard, 'total' | 'active' | 'doing' | 'review'>): string {
+export function boardCountText(b: Pick<ProjectBoard, 'total' | 'active' | 'doing' | 'review' | 'user_review'>): string {
   if (b.total <= 0) return '还没有任务'
   const parts = [`未完成 ${b.active}`]
+  if ((b.user_review ?? 0) > 0) parts.push(`评审 ${b.user_review}`)
   if (b.doing > 0) parts.push(`进行中 ${b.doing}`)
   if (b.review > 0) parts.push(`验证中 ${b.review}`)
   return `${parts.join(' · ')} · 共 ${b.total}`

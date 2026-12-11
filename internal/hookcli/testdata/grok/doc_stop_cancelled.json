@@ -1,0 +1,21 @@
+{
+ "backgroundTasks": [],
+ "cancelTrigger": "ctrl_c",
+ "cancelledBy": "user",
+ "cwd": "/work/proj",
+ "hookEventName": "stop_cancelled",
+ "hook_event_name": "StopCancelled",
+ "lastAssistantMessage": "DONE",
+ "last_assistant_message": "DONE",
+ "permissionMode": "bypassPermissions",
+ "permission_mode": "bypassPermissions",
+ "promptId": "1fb9420d-243a-426f-af5b-13dec7fad6aa",
+ "reason": "user_interrupt",
+ "sessionCrons": [],
+ "sessionId": "7f3c2a10-5b6d-4e8f-9a01-2b3c4d5e6f70",
+ "session_id": "7f3c2a10-5b6d-4e8f-9a01-2b3c4d5e6f70",
+ "timestamp": "2026-12-09T09:47:33.599842278+00:00",
+ "transcriptPath": "/home/dev/.grok/agent-host/projects/work-proj/agent-transcripts/7f3c2a10-5b6d-4e8f-9a01-2b3c4d5e6f70/7f3c2a10-5b6d-4e8f-9a01-2b3c4d5e6f70.jsonl",
+ "transcript_path": "/home/dev/.grok/agent-host/projects/work-proj/agent-transcripts/7f3c2a10-5b6d-4e8f-9a01-2b3c4d5e6f70/7f3c2a10-5b6d-4e8f-9a01-2b3c4d5e6f70.jsonl",
+ "workspaceRoot": "/work/proj"
+}

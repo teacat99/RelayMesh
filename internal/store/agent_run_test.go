@@ -227,3 +227,187 @@ func TestSetAgentRunAuthorityIgnoresBlankKeys(t *testing.T) {
 		t.Fatalf("blank keys must not be stored, got %d", n)
 	}
 }
+
+// ---------- 挂靠（#409）：对话没有会话时，运行输出挂到运行所在位置上已有的身份 ----------
+
+// adoptRunIn 造一条带挂靠位置的运行输出事件。
+func adoptRunIn(ms int, conv, name string) AgentIngestInput {
+	in := runIn(ms, conv, name, "", "")
+	in.Adopt = &AgentAdopt{Dir: "/home/user/RelayMesh/", Hosts: []string{"devhost"}}
+	in.ClientKind = "cli"
+	return in
+}
+
+func TestAdoptCreatesTheSessionOnTheExistingIdentityAtTheRunLocation(t *testing.T) {
+	st := newMemStore(t)
+	ctx := context.Background()
+	seeded := seedConversation(t, st, "conv-other") // 这个位置上已经有一个 hook 汇报过的身份
+	ids := countRows(t, st, &model.AgentIdentity{})
+
+	res := mustIngest(t, st, adoptRunIn(20_000, "conv-new", agentstate.EvPrompt))
+	if res.IdentityID != seeded.IdentityID || res.SessionID == 0 || !res.NewSession {
+		t.Fatalf("adopted event must create the session on the existing identity: %+v (identity %d)", res, seeded.IdentityID)
+	}
+	if res.Snapshot.State != agentstate.StateWorking || res.Snapshot.Source != agentstate.SourceRun {
+		t.Fatalf("snapshot = %+v", res.Snapshot)
+	}
+	if n := countRows(t, st, &model.AgentIdentity{}); n != ids {
+		t.Fatalf("adoption must never create an identity: %d -> %d", ids, n)
+	}
+
+	// 会话建好之后，运行输出的后续事件按普通路径找到它（不再需要挂靠位置）。
+	next := mustIngest(t, st, runIn(21_000, "conv-new", agentstate.EvToolStart, "Shell", ""))
+	if next.NewSession || next.SessionID != res.SessionID || next.Snapshot.Sub != "tool:Shell" {
+		t.Fatalf("follow-up event must reuse the adopted session: %+v", next)
+	}
+	list, err := st.ListAgentSessions(ctx, AgentSessionFilter{WorkflowID: "wf-a"}, at(22_000))
+	if err != nil || len(list) != 2 {
+		t.Fatalf("list = %+v, %v", list, err)
+	}
+	for _, v := range list {
+		switch v.ConversationID {
+		case "conv-new":
+			if v.State != "working" || v.StateSource != "run" || v.ClientKind != "cli" || v.HostName != "devhost" {
+				t.Fatalf("adopted view = %+v", v)
+			}
+		case "conv-other":
+			if v.State != "idle" {
+				t.Fatalf("the other conversation must be untouched: %+v", v)
+			}
+		}
+	}
+}
+
+func TestAdoptNeverCreatesIdentitiesAndNeedsAnExactLocation(t *testing.T) {
+	st := newMemStore(t)
+	seedConversation(t, st, "conv-other")
+	identities, sessions := countRows(t, st, &model.AgentIdentity{}), countRows(t, st, &model.AgentSession{})
+
+	cases := map[string]*AgentAdopt{
+		"unknown directory": {Dir: "/home/user/elsewhere", Hosts: []string{"devhost"}},
+		"unknown host":      {Dir: "/home/user/RelayMesh", Hosts: []string{"otherhost"}},
+		"host case differs": {Dir: "/home/user/RelayMesh", Hosts: []string{"DevHost"}}, // 候选名由调用方按主机清单解析，这里只做精确匹配
+		"no hosts":          {Dir: "/home/user/RelayMesh"},
+		"blank hosts":       {Dir: "/home/user/RelayMesh", Hosts: []string{"", "  "}},
+		"no directory":      {Hosts: []string{"devhost"}},
+	}
+	for name, a := range cases {
+		in := runIn(30_000, "conv-new", agentstate.EvPrompt, "", "")
+		in.Adopt = a
+		if r := mustIngest(t, st, in); r.IdentityID != 0 || r.SessionID != 0 || r.NewSession {
+			t.Errorf("%s: must record nothing, got %+v", name, r)
+		}
+	}
+	// 没有挂靠位置时和从前一样：什么都不记。
+	if r := mustIngest(t, st, runIn(31_000, "conv-new", agentstate.EvPrompt, "", "")); r.IdentityID != 0 {
+		t.Fatalf("no Adopt must record nothing: %+v", r)
+	}
+	if n := countRows(t, st, &model.AgentIdentity{}); n != identities {
+		t.Fatalf("identities %d -> %d", identities, n)
+	}
+	if n := countRows(t, st, &model.AgentSession{}); n != sessions {
+		t.Fatalf("sessions %d -> %d", sessions, n)
+	}
+}
+
+func TestAdoptRefusesAWorkflowBoundToAnotherDirectory(t *testing.T) {
+	st := newMemStore(t)
+	seedConversation(t, st, "conv-a") // wf-a 绑定在 /home/user/RelayMesh
+	// 同一台主机上另一个目录里有别的工作流的身份。
+	elsewhere := hookIn(100, "conv-b", agentstate.EvSessionStart)
+	elsewhere.WorkflowID, elsewhere.ProjectDirectory = "wf-b", "/home/user/other"
+	mustIngest(t, st, elsewhere)
+	identities, sessions := countRows(t, st, &model.AgentIdentity{}), countRows(t, st, &model.AgentSession{})
+
+	// wf-a 的运行说自己在 /home/user/other：不能凭它把 wf-a 改挂到别的项目（身份决定工作流归属哪个项目）。
+	in := runIn(40_000, "conv-new", agentstate.EvPrompt, "", "")
+	in.Adopt = &AgentAdopt{Dir: "/home/user/other", Hosts: []string{"devhost"}}
+	if r := mustIngest(t, st, in); r.IdentityID != 0 || r.NewSession {
+		t.Fatalf("a workflow bound to another directory must not adopt: %+v", r)
+	}
+	if n := countRows(t, st, &model.AgentIdentity{}); n != identities {
+		t.Fatalf("identities %d -> %d", identities, n)
+	}
+	if n := countRows(t, st, &model.AgentSession{}); n != sessions {
+		t.Fatalf("sessions %d -> %d", sessions, n)
+	}
+}
+
+func TestAdoptPicksTheMostRecentlySeenIdentityAtTheLocation(t *testing.T) {
+	st := newMemStore(t)
+	old := seedConversation(t, st, "conv-old") // 凭据 7，较早
+	later := hookIn(5_000, "conv-later", agentstate.EvSessionStart)
+	later.CredentialID = 8 // 同一主机、同一目录、另一个凭据 = 另一个身份，更近有动静
+	laterRes := mustIngest(t, st, later)
+	if laterRes.IdentityID == old.IdentityID {
+		t.Fatalf("setup: expected two identities, got %d for both", old.IdentityID)
+	}
+	res := mustIngest(t, st, adoptRunIn(20_000, "conv-new", agentstate.EvPrompt))
+	if res.IdentityID != laterRes.IdentityID {
+		t.Fatalf("must adopt the most recently seen identity %d, got %d", laterRes.IdentityID, res.IdentityID)
+	}
+}
+
+func TestLateHookReportFoldsIntoTheAdoptedSessionWhileTheRunLives(t *testing.T) {
+	st := newMemStore(t)
+	old := seedConversation(t, st, "conv-other")
+	res := mustIngest(t, st, adoptRunIn(20_000, "conv-new", agentstate.EvPrompt))
+	st.SetAgentRunAuthority("wf-a", "conv-new", at(80_000))
+	sessions := countRows(t, st, &model.AgentSession{})
+
+	// hook 补报了同一个对话，但落在另一个身份上（凭据不同）：不能再建第二行——第二行会停在 hook 第一次汇报的状态上。
+	late := hookIn(21_000, "conv-new", agentstate.EvSessionStart)
+	late.CredentialID = 9
+	r := mustIngest(t, st, late)
+	if r.IdentityID != old.IdentityID || r.SessionID != res.SessionID || r.NewSession {
+		t.Fatalf("late hook must fold into the adopted session: %+v (adopted %+v)", r, res)
+	}
+	if r.Change.Note != agentstate.NoteRunAuthority || r.Change.StateChanged || r.Snapshot.State != agentstate.StateWorking {
+		t.Fatalf("hook under the run authority only leaves a record: %+v / %+v", r.Change, r.Snapshot)
+	}
+	if n := countRows(t, st, &model.AgentSession{}); n != sessions {
+		t.Fatalf("a late hook report must not add a session row: %d -> %d", sessions, n)
+	}
+}
+
+func TestHookReportOfAnUnknownConversationStillCreatesItsOwnSession(t *testing.T) {
+	// 折进挂靠会话只在「别处已经有这个对话的会话」时发生：对话没有任何会话时，运行权威期间的第一次 hook 汇报照常建会话。
+	st := newMemStore(t)
+	seedConversation(t, st, "conv-other")
+	st.SetAgentRunAuthority("wf-a", "conv-new", at(80_000))
+	late := hookIn(21_000, "conv-new", agentstate.EvSessionStart)
+	late.CredentialID = 9
+	r := mustIngest(t, st, late)
+	if !r.NewSession || r.SessionID == 0 {
+		t.Fatalf("first report of an unknown conversation must create its session: %+v", r)
+	}
+}
+
+func TestListAgentSessionsKeepsALongRunToolNeutralWhileTheRunLives(t *testing.T) {
+	st := newMemStore(t)
+	ctx := context.Background()
+	seedConversation(t, st, "conv-1")
+	mustIngest(t, st, runIn(1_000, "conv-1", agentstate.EvPrompt, "", ""))
+	mustIngest(t, st, runIn(2_000, "conv-1", agentstate.EvToolStart, "Shell", ""))
+	three := int((3*time.Hour + 2*time.Second) / time.Millisecond)
+	st.SetAgentRunAuthority("wf-a", "conv-1", at(three+60_000))
+
+	find := func(now time.Time) AgentSessionView {
+		t.Helper()
+		list, err := st.ListAgentSessions(ctx, AgentSessionFilter{WorkflowID: "wf-a"}, now)
+		if err != nil || len(list) != 1 {
+			t.Fatalf("list = %+v, %v", list, err)
+		}
+		return list[0]
+	}
+	// 运行还活着：工具跑了 3 小时也只是在跑，不报卡住、也不被当成离线。
+	v := find(at(three))
+	if v.State != "working" || v.Stalled || v.StalledSoft || v.ApprovalSuspected || v.Reason != agentstate.ReasonToolLong {
+		t.Fatalf("long run tool while the run lives = %+v", v)
+	}
+	// 运行权威过期（监视协程没了、没有人再续期）：回到只看沉默时长的老规则。
+	v = find(at(three + 2*60_000))
+	if v.State != "offline" {
+		t.Fatalf("without a live run the quiet session goes offline: %+v", v)
+	}
+}

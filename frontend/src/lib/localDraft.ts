@@ -176,13 +176,26 @@ export function listDrafts(store: DraftStorage): DraftInfo[] {
   return out
 }
 
+/**
+ * 这个前缀的作用域不参与「按条数 / 总大小淘汰」：点了发送、还没确认的内容（lib/sendOutbox.ts 的发送队列）
+ * 不能因为别的草稿写不下、或启动时清理，就被当成「最久没动过的草稿」清掉。
+ * 过期与损坏照常清；它们自己的总量由发送队列自己限（sendOutbox.outboxTrim）。
+ */
+export const UNEVICTABLE_SCOPE_PREFIX = 'outbox:'
+
+/**
+ * 不参与淘汰的全部作用域前缀：发送队列（outbox:）之外，还有「撤回待确认」队列（retract:，lib/retractPending.ts，#382）——
+ * 点了撤回、还没拿到确定答复的内容，同样不能被当成「最久没动过的草稿」清掉。各自的总量由各自的队列限。
+ */
+export const UNEVICTABLE_SCOPE_PREFIXES: readonly string[] = [UNEVICTABLE_SCOPE_PREFIX, 'retract:']
+
 export interface PruneOptions {
   ttlMs?: number
   maxEntries?: number
   maxTotalChars?: number
 }
 
-/** 清理：损坏的、过期的先删；再按「最久没动过」淘汰到条数 / 总大小的上限内。返回删掉了几条。 */
+/** 清理：损坏的、过期的先删；再按「最久没动过」淘汰到条数 / 总大小的上限内（不淘汰 UNEVICTABLE_SCOPE_PREFIXES 里前缀开头的，也不把它们算进总量）。返回删掉了几条。 */
 export function pruneDrafts(store: DraftStorage, now: number, opts: PruneOptions = {}): number {
   const ttl = opts.ttlMs ?? DRAFT_TTL_MS
   const maxEntries = opts.maxEntries ?? DRAFT_MAX_ENTRIES
@@ -193,7 +206,7 @@ export function pruneDrafts(store: DraftStorage, now: number, opts: PruneOptions
     if (!info.valid || now - info.t > ttl) {
       safeRemove(store, info.key)
       removed++
-    } else {
+    } else if (!UNEVICTABLE_SCOPE_PREFIXES.some(p => info.scope.startsWith(p))) {
       keep.push(info)
     }
   }

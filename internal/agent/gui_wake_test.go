@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -273,5 +274,71 @@ func TestAgentRefusesAGuiRequestWhenTheOwnerVetoedModelAccess(t *testing.T) {
 	}
 	if cur.hits.Load() != 0 {
 		t.Fatal("被否决的请求不该碰调试端点")
+	}
+}
+
+// countingProcSource 数读了多少次进程表（只读进程表的那条路径，不依赖本机开没开 Cursor）。
+type countingProcSource struct{ n atomic.Int64 }
+
+func (c *countingProcSource) List(context.Context) ([]guiwake.RawProc, error) {
+	c.n.Add(1)
+	return []guiwake.RawProc{{PID: 100, PPID: 1, DebugPort: 9222, Start: time.Now().Add(-time.Hour), CPU: time.Second, RSS: 1 << 20}}, nil
+}
+
+// Agent.Run 在后台起维护循环（#320 阶段 1）：同意文件里 maintain=observe 才读进程表，默认 off 与没有同意文件时一个进程都不读，
+// 改了文件（不必重启服务）几个采样间隔之内就跟上，Run 结束时循环一并退出。
+func TestAgentRunsTheMaintainLoopOnlyWhenObserving(t *testing.T) {
+	dir := t.TempDir()
+	src := &countingProcSource{}
+	target := guiHub(t, func(termproto.Hello) {}, nil)
+	a := newAgentFor(t, target, func(o *Options) {
+		o.Identity = persistentIdentity(t)
+		o.GuiWake = &GuiWakeOptions{DataDir: dir, Procs: src, ProcInterval: 10 * time.Millisecond}
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- a.Run(ctx) }()
+	defer func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Error("Run 未在 ctx 取消后及时返回")
+		}
+	}()
+	waitCalls := func(what string, atLeast int64) {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); src.n.Load() < atLeast; time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("等待超时：%s（读了 %d 次）", what, src.n.Load())
+			}
+		}
+	}
+
+	// 没有同意文件 / 启用了但档位是缺省：不读
+	time.Sleep(100 * time.Millisecond)
+	enableGuiWake(t, dir, "http://127.0.0.1:9222", "probe")
+	time.Sleep(100 * time.Millisecond)
+	if n := src.n.Load(); n != 0 {
+		t.Fatalf("没有 observe 时不该读进程表：%d", n)
+	}
+
+	// 所有者打开 observe（`gui-wake enable --maintain observe`）：开始采样
+	observe := guiwake.Consent{Enabled: true, Endpoint: "http://127.0.0.1:9222", Allow: []string{termproto.GuiOpProbe}, Maintain: guiwake.MaintainObserve}
+	if err := guiwake.WriteConsent(dir, observe); err != nil {
+		t.Fatal(err)
+	}
+	waitCalls("observe 之后开始采样", 3)
+
+	// 改回 off：停止
+	observe.Maintain = guiwake.MaintainOff
+	if err := guiwake.WriteConsent(dir, observe); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(80 * time.Millisecond)
+	n1 := src.n.Load()
+	time.Sleep(150 * time.Millisecond)
+	if n2 := src.n.Load(); n2 != n1 {
+		t.Errorf("改回 off 之后应停止读进程表：%d → %d", n1, n2)
 	}
 }

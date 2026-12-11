@@ -13,7 +13,7 @@ import (
 	"github.com/teacat99/RelayMesh/v2/internal/termproto"
 )
 
-// gui-wake enable|disable|status|probe：主机所有者决定「是否允许 Hub 经这个 Agent 唤醒这台主机上的 Cursor 客户端」（#295）。
+// gui-wake enable|disable|status|probe|check|survey：主机所有者决定「是否允许 Hub 经这个 Agent 唤醒这台主机上的 Cursor 客户端」（#295）。
 //
 // 唤醒是这样工作的：所有者用 --remote-debugging-port 启动 Cursor 客户端，再在本机执行 `gui-wake enable`，把「端点」与
 // 「允许的动作」写进数据目录里的同意文件 gui-wake.json。之后 Hub 发来的唤醒请求（新建会话 / 在旧会话里发一句唤醒词）由 Agent
@@ -25,10 +25,13 @@ const defaultGuiWakeEndpoint = "http://127.0.0.1:9222"
 
 // guiWakeFlags 列出每个动作接受的选项：给了不属于这个动作的选项一律报错，免得「以为生效了」。
 var guiWakeFlags = map[string][]string{
-	"enable":  {"data-dir", "endpoint", "allow", "restore-after-resume", "restore-after-new"},
+	"enable":  {"data-dir", "endpoint", "allow", "restore-after-resume", "restore-after-new", "maintain"},
 	"disable": {"data-dir"},
 	"status":  {"data-dir", "json"},
 	"probe":   {"data-dir", "conv", "json"},
+	"check":   {"data-dir", "repo", "json"},
+	// survey 不接受 --data-dir：它不读也不写 Agent 的数据目录与同意文件（#324）。
+	"survey": {"endpoint", "repo", "yes", "expand", "also-expand", "probe-add-entry", "redact", "out", "page-title", "timeout"},
 }
 
 func cmdGuiWake(ctx context.Context, args []string, env Env) int {
@@ -38,18 +41,29 @@ func cmdGuiWake(ctx context.Context, args []string, env Env) int {
 		action, rest = args[0], args[1:]
 	}
 	var (
-		dataDir, endpoint, allow, conv string
-		restoreResume, restoreNew      bool
-		asJSON                         bool
+		dataDir, endpoint, allow, conv, maintain, repo string
+		restoreResume, restoreNew                      bool
+		asJSON                                         bool
+		sv                                             surveyArgs
 	)
 	fs := newFlagSet("gui-wake", env)
 	fs.StringVar(&dataDir, "data-dir", env.Getenv(envDataDir), "Agent 的数据目录（默认按用户 / 系统区分，与服务使用的一致）")
-	fs.StringVar(&endpoint, "endpoint", "", "enable：Cursor 的调试端点，必须是 "+defaultGuiWakeEndpoint+" 这种回环地址（默认值即此；已有同意文件时沿用其中的值）")
+	fs.StringVar(&endpoint, "endpoint", "", "enable / survey：Cursor 的调试端点，必须是 "+defaultGuiWakeEndpoint+" 这种回环地址（默认值即此；enable 时已有同意文件则沿用其中的值）")
 	fs.StringVar(&allow, "allow", "", "enable：允许 Hub 请求的动作，逗号分隔：probe（只读）、resume（在旧会话里发唤醒词）、new（新建会话并发送）")
 	fs.BoolVar(&restoreResume, "restore-after-resume", true, "enable：在旧会话里发完唤醒词后，把你原来选中的会话选回来")
 	fs.BoolVar(&restoreNew, "restore-after-new", false, "enable：新建会话发送后，把你原来选中的会话选回来（默认不选回：新会话留在眼前）")
+	fs.StringVar(&maintain, "maintain", "", "enable：维护档位（实验）。off（默认）：不读进程信息；observe：Agent 在后台低频读 Cursor 进程树的 CPU / 内存 / 运行时长（只读，不执行任何动作），随 probe 返回。已有同意文件时沿用其中的值")
 	fs.StringVar(&conv, "conv", "", "probe：只看这个会话（编号）的状态")
-	fs.BoolVar(&asJSON, "json", false, "status / probe：以 JSON 输出")
+	fs.StringVar(&repo, "repo", "", "check / survey：目标仓库分组编号（Cursor 侧栏分组的 data-agent-drop-section-id，形如 repo:github.com/owner/name）")
+	fs.BoolVar(&sv.yes, "yes", false, "survey：预检通过后不再询问，直接点「New Agent」（没有交互终端时必须加才会点，否则只做预检）")
+	fs.StringVar(&sv.expand, "expand", "", "survey：展开控件的方式 ask（每个都问）/ auto（自动展开所有非排除项）/ none（只记骨架不展开）；默认交互终端 ask、否则 none")
+	fs.StringVar(&sv.also, "also-expand", "", "survey：额外展开 aria-label / 文字匹配这个正则的控件（附件 / 发送 / 关闭 / 删除一类默认不展开，匹配才例外）")
+	fs.BoolVar(&sv.probeAdd, "probe-add-entry", false, "survey：展开弹层后点其中「添加 / 打开文件夹」一类的入口，看有没有新的调试目标（可能弹出系统对话框，要人手动取消；默认关闭）")
+	fs.StringVar(&sv.redact, "redact", "", "survey：报告里文字的遮盖程度 normal（默认；遮盖路径 / 网址 / 邮箱形态 / 含长数字的 / 较长的文字）/ all（全部文字只留长度）/ none（原文）")
+	fs.StringVar(&sv.out, "out", "", "survey：报告路径（默认当前目录下的 gui-survey-report-<时间>.json）")
+	fs.StringVar(&sv.pageTitle, "page-title", "", "survey：「Agents」页面标题里要包含的文字（默认 Cursor Agents）")
+	fs.DurationVar(&sv.timeout, "timeout", 0, "survey：单项等待上限（默认 8s）")
+	fs.BoolVar(&asJSON, "json", false, "status / probe / check：以 JSON 输出")
 	if err := fs.Parse(rest); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			usage(env)
@@ -69,7 +83,7 @@ func cmdGuiWake(ctx context.Context, args []string, env Env) int {
 	}
 	accepted, known := guiWakeFlags[action]
 	if !known {
-		env.errorf("参数错误: 不认识的动作 %q，应为 enable / disable / status / probe\n", action)
+		env.errorf("参数错误: 不认识的动作 %q，应为 enable / disable / status / probe / check / survey\n", action)
 		return 2
 	}
 	set := map[string]bool{}
@@ -86,13 +100,19 @@ func cmdGuiWake(ctx context.Context, args []string, env Env) int {
 
 	switch action {
 	case "enable":
-		o := guiEnable{allow: allow, endpoint: endpoint, restoreResume: restoreResume, restoreNew: restoreNew}
+		o := guiEnable{allow: allow, endpoint: endpoint, restoreResume: restoreResume, restoreNew: restoreNew, maintain: maintain}
 		o.setEndpoint, o.setRestoreResume, o.setRestoreNew = set["endpoint"], set["restore-after-resume"], set["restore-after-new"]
+		o.setMaintain = set["maintain"]
 		return guiWakeEnable(env, dataDir, o)
 	case "disable":
 		return guiWakeDisable(env, dataDir)
 	case "probe":
 		return guiWakeProbe(ctx, env, dataDir, conv, asJSON)
+	case "check":
+		return guiWakeCheck(ctx, env, dataDir, repo, asJSON)
+	case "survey":
+		sv.endpoint, sv.repo = endpoint, repo
+		return guiWakeSurvey(ctx, env, sv)
 	default:
 		return guiWakeStatus(env, dataDir, asJSON)
 	}
@@ -133,9 +153,10 @@ func parseGuiOps(s string) ([]string, error) {
 }
 
 type guiEnable struct {
-	allow, endpoint                              string
+	allow, endpoint, maintain                    string
 	restoreResume, restoreNew                    bool
 	setEndpoint, setRestoreResume, setRestoreNew bool
+	setMaintain                                  bool
 }
 
 // guiWakeEnable 写同意文件。--allow 每次都必须明确给出：开启与授权是同一个动作，不留「默认放开」的余地。
@@ -151,6 +172,10 @@ func guiWakeEnable(env Env, dataDir string, o guiEnable) int {
 		env.errorf("参数错误: --allow：%v\n", err)
 		return 2
 	}
+	if o.setMaintain && (o.maintain == "" || !guiwake.ValidMaintain(o.maintain)) {
+		env.errorf("参数错误: --maintain 只能是 %s 或 %s\n", guiwake.MaintainOff, guiwake.MaintainObserve)
+		return 2
+	}
 
 	cfg := guiwake.Consent{Enabled: true, Endpoint: defaultGuiWakeEndpoint, Allow: ops}
 	kept := false
@@ -163,6 +188,11 @@ func guiWakeEnable(env Env, dataDir string, o guiEnable) int {
 		cfg.Selectors, cfg.Page = prev.Selectors, prev.Page
 		cfg.RestoreAfterResume, cfg.RestoreAfterNew = prev.RestoreAfterResume, prev.RestoreAfterNew
 		kept = len(prev.Selectors) > 0 || prev.Page != nil
+		if guiwake.ValidMaintain(prev.Maintain) {
+			cfg.Maintain = prev.Maintain
+		} else {
+			env.printf("⚠ 已有的同意文件里 maintain=%q 不合法，已重置为 %s（要打开请加 --maintain %s）。\n", prev.Maintain, guiwake.MaintainOff, guiwake.MaintainObserve)
+		}
 	case errors.Is(perr, guiwake.ErrConsentMissing):
 	default:
 		env.printf("⚠ 已有的 %s 读不了（%v），将用这次的内容覆盖它；里面原来的选择器覆盖不会保留。\n", guiwake.ConsentPath(dataDir), perr)
@@ -177,6 +207,9 @@ func guiWakeEnable(env Env, dataDir string, o guiEnable) int {
 	if o.setRestoreNew {
 		v := o.restoreNew
 		cfg.RestoreAfterNew = &v
+	}
+	if o.setMaintain {
+		cfg.Maintain = o.maintain
 	}
 
 	port, epErr := guiwake.ParseEndpoint(cfg.Endpoint)
@@ -193,6 +226,7 @@ func guiWakeEnable(env Env, dataDir string, o guiEnable) int {
 	env.printf("  同意文件   : %s\n", guiwake.ConsentPath(dataDir))
 	env.printf("  端点       : %s\n", cfg.Endpoint)
 	env.printf("  允许的动作 : %s\n", strings.Join(ops, ", "))
+	env.printf("  维护档位   : %s\n", maintainLabel(cfg.Maintain))
 	if kept {
 		env.printf("  （已保留同意文件里原有的选择器覆盖 / 页面规则）\n")
 	}
@@ -208,6 +242,9 @@ func guiWakeEnable(env Env, dataDir string, o guiEnable) int {
 	env.printf("  · Agent 只连 127.0.0.1 上的这个端口，只做你允许的动作；Hub 只能传「动作类型、目标会话 / 仓库、唤醒词」，不能执行任意脚本。\n")
 	env.printf("  · 每次动作都在 %s 记一行（只记长度与指纹，不记内容）。\n", guiwake.AuditPath(dataDir))
 	env.printf("  · 本机的 --deny-model-exec 一票否决对它同样有效。\n")
+	if cfg.Maintain == guiwake.MaintainObserve {
+		env.printf("  · 维护档位 observe（实验）：Agent 在后台低频读本机进程表，只留下 Cursor 进程树的进程数、CPU、内存与运行时长，不记录命令行、路径与其它参数，也不执行任何动作；随 probe 返回给 Hub。随时可以用 --maintain off 关掉。\n")
+	}
 	env.printf("  · 提醒：Cursor 的调试端口没有认证，本机上的任何进程都能连它——这是 --remote-debugging-port 本身的性质，与本功能无关。\n")
 	env.printf("随时可以收回：%s gui-wake disable（立刻生效，不需要重启服务）。\n", env.Prog)
 	return 0
@@ -238,6 +275,7 @@ type guiWakeReport struct {
 	Code               string   `json:"code,omitempty"`
 	Endpoint           string   `json:"endpoint,omitempty"`
 	Allow              []string `json:"allow,omitempty"`
+	Maintain           string   `json:"maintain,omitempty"` // 维护档位 off | observe（实验）；只在 state=on 时有
 	SelectorOverrides  int      `json:"selector_overrides,omitempty"`
 	CustomPage         bool     `json:"custom_page,omitempty"`
 	RestoreAfterResume bool     `json:"restore_after_resume"`
@@ -253,7 +291,7 @@ func buildGuiWakeReport(dataDir string) guiWakeReport {
 	switch {
 	case err == nil:
 		rep.State = "on"
-		rep.Endpoint, rep.Allow = cfg.Endpoint, strings.Split(cfg.AllowList(), ",")
+		rep.Endpoint, rep.Allow, rep.Maintain = cfg.Endpoint, strings.Split(cfg.AllowList(), ","), cfg.Maintain
 		rep.RestoreAfterResume, rep.RestoreAfterNew = cfg.RestoreAfterResume, cfg.RestoreAfterNew
 		if raw, rerr := guiwake.ReadConsent(dataDir); rerr == nil {
 			rep.SelectorOverrides, rep.CustomPage = len(raw.Selectors), raw.Page != nil
@@ -281,6 +319,7 @@ func guiWakeStatus(env Env, dataDir string, asJSON bool) int {
 		env.printf("  同意文件   : %s\n", rep.Path)
 		env.printf("  端点       : %s\n", rep.Endpoint)
 		env.printf("  允许的动作 : %s\n", strings.Join(rep.Allow, ", "))
+		env.printf("  维护档位   : %s\n", maintainLabel(rep.Maintain))
 		if rep.SelectorOverrides > 0 || rep.CustomPage {
 			page := ""
 			if rep.CustomPage {
@@ -312,6 +351,14 @@ func guiWakeStatus(env Env, dataDir string, asJSON bool) int {
 		}
 	}
 	return 0
+}
+
+// maintainLabel 把维护档位写成给人看的一句话（空串等同 off）。
+func maintainLabel(m string) string {
+	if m == guiwake.MaintainObserve {
+		return "observe（实验：后台只读 Cursor 进程树的 CPU / 内存 / 运行时长，随 probe 返回）"
+	}
+	return "off（默认：不读进程信息）"
 }
 
 func yesNo(b bool) string {
@@ -359,8 +406,8 @@ func printGuiProbe(env Env, res termproto.GuiRes) {
 		env.printf("✅ 探测成功（%d ms）\n", res.Ms)
 	} else {
 		env.printf("❌ 探测失败：%s —— %s\n", res.Code, res.Msg)
-		if res.Code == termproto.GuiErrDisabled {
-			env.printf("  先开启：%s gui-wake enable --allow probe,resume\n", env.Prog)
+		if advice := termproto.GuiAdvice(res.Code); advice != "" {
+			env.printf("  → %s\n", advice) // 「你要做什么」：与网页、check 共用 termproto 里的同一份文字
 		}
 	}
 	p := res.Probe
@@ -431,6 +478,9 @@ func printGuiProbe(env Env, res termproto.GuiRes) {
 			}
 		}
 		env.printf("  输入框     : %d 个，其中有草稿的 %d 个\n", len(p.Composers), drafts)
+	}
+	if p.Proc != nil {
+		env.printf("  进程指标   : %s\n", guiProcLine(p.Proc))
 	}
 	if len(res.Evidence) > 0 {
 		env.printf("  记录       : %s\n", strings.Join(res.Evidence, " "))

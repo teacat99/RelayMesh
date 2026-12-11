@@ -10,8 +10,6 @@ import {
   formatRevisionTime,
   isTemplateOverridden,
   normalizeResidentText,
-  residentChipText,
-  residentChipTitle,
   residentLength,
   residentReadState,
   residentStateLabel,
@@ -102,7 +100,7 @@ describe('模板覆盖', () => {
   })
 })
 
-describe('小标签与弹窗里的状态文字', () => {
+describe('常驻规则的状态文字', () => {
   it('residentReadState：没配置 / 已清空 = unset；有文字看有没有被读到', () => {
     assert.equal(residentReadState(null), 'unset')
     assert.equal(residentReadState(view()), 'unset')
@@ -110,25 +108,11 @@ describe('小标签与弹窗里的状态文字', () => {
     assert.equal(residentReadState(view({ resident: '规则', resident_rev: 1, told: false })), 'unread')
     assert.equal(residentReadState(view({ resident: '规则', resident_rev: 1, told: true })), 'read')
   })
-  it('residentChipText：未设置 / 待读 / 已读', () => {
-    assert.equal(residentChipText(null), '常驻 · 未设置')
-    assert.equal(residentChipText(view({ resident: '规则', resident_rev: 2, told: false })), '常驻 · v2 · 待读')
-    assert.equal(residentChipText(view({ resident: '规则', resident_rev: 2, told: true })), '常驻 · v2')
-  })
   it('residentStateLabel（手机页头「⋯」菜单里的状态）：未设置 / 待读 / 已读', () => {
     assert.equal(residentStateLabel(null), '未设置')
     assert.equal(residentStateLabel(view({ resident: '', resident_rev: 3 })), '未设置')
     assert.equal(residentStateLabel(view({ resident: '规则', resident_rev: 2, told: false })), 'v2 · 待读')
     assert.equal(residentStateLabel(view({ resident: '规则', resident_rev: 2, told: true })), 'v2 · 已读')
-  })
-  it('residentChipTitle：写明版本、字数、读到没有；清空未告知时说明下一次回执会告知', () => {
-    assert.ok(residentChipTitle(null).includes('每次回执'))
-    assert.ok(residentChipTitle(view()).includes('还没有常驻规则'))
-    assert.ok(residentChipTitle(view({ resident: '', resident_rev: 2, told: false })).includes('已清除'))
-    const unread = residentChipTitle(view({ resident: '一二三', resident_rev: 2, told: false }))
-    assert.ok(unread.includes('v2') && unread.includes('3 字') && unread.includes('还没读到'))
-    const read = residentChipTitle(view({ resident: '一二三', resident_rev: 2, told: true }))
-    assert.ok(read.includes('已读到'))
   })
   it('residentToldLine：四种状态各有一句话', () => {
     assert.ok(residentToldLine(view()).includes('还没有保存过'))
@@ -154,30 +138,55 @@ describe('历史版本的显示', () => {
   })
 })
 
-// 手机上输入区工具条是横向滑动的条，「常驻」小标签排在最右边、不滑就看不到（信息架构套件 ia-reach 在手机档案上抓到的）：
+// 手机上输入区工具条是横向滑动的条，「会话规范」按钮排在最右边、不滑就看不到（信息架构套件 ia-reach 在手机档案上抓到的）：
 // 页头「⋯」菜单里再放一个入口，点开的是同一个弹窗。这里钉住「靠它们成立」的写法。
-describe('手机入口：页头「⋯」菜单里的「常驻规则」', () => {
+// #422：原来的「授权规则」「常驻规则」两个条目、胶囊的两个半边，统一成一个叫「会话规范」的入口。
+describe('手机入口：页头「⋯」菜单里的「会话规范」', () => {
   const MORE = readFileSync(join(srcDir(), 'components/feedback/SessionHeaderMore.vue'), 'utf8')
-  const CHIP = readFileSync(join(srcDir(), 'components/feedback/ResidentPromptChip.vue'), 'utf8')
+  const CHIP = readFileSync(join(srcDir(), 'components/feedback/SessionRulesChip.vue'), 'utf8')
   const STORE = readFileSync(join(srcDir(), 'stores/workflowPrompts.ts'), 'utf8')
   const tpl = MORE.slice(MORE.indexOf('\n<template>')).replace(/\s+/g, ' ')
 
-  it('条目在「提醒」与「工作表」之间，点它通过 store 打开弹窗（不新增 emit，页头原有的事件签名不变）', () => {
+  it('只有一个条目，在「提醒」与「工作表」之间，点它通过 store 打开弹窗（不新增 emit，页头原有的事件签名不变）', () => {
     const notify = tpl.indexOf('<ConversationNotifyItems')
-    const entry = tpl.indexOf('data-testid="session-resident-entry"')
+    const entry = tpl.indexOf('data-testid="session-rules-entry"')
     const sheet = tpl.indexOf('data-testid="session-sheet-entry"')
-    assert.ok(notify > 0 && notify < entry && entry < sheet, '顺序应是 提醒 → 常驻规则 → 工作表')
-    assert.match(tpl, /data-testid="session-resident-entry"[^>]*@select="prompts\.openDialog\(props\.workflowId\)"/)
-    assert.match(tpl, /data-testid="session-resident-state"[^>]*>\{\{ residentStateLabel\(residentView\) \}\}/)
+    assert.ok(notify > 0 && notify < entry && entry < sheet, '顺序应是 提醒 → 会话规范 → 工作表')
+    assert.match(tpl, /data-testid="session-rules-entry"[^>]*@select="prompts\.openDialog\(props\.workflowId\)"/)
+    assert.match(tpl, /data-testid="session-rules-state"[^>]*>\{\{ rulesEntryStateLabel\(residentView\) \}\}/)
+    assert.match(tpl, /\{\{ RULES_ENTRY_TITLE \}\}/, '条目上写的是统一的标题')
     assert.match(MORE, /\(e: 'open-sheet'\): void; \(e: 'open-project'\): void/)
   })
 
-  it('弹窗只有一个：小标签与菜单条目共用 store.dialogFor，换会话时关掉别人的弹窗', () => {
+  it('旧的两个条目没了：不再有「授权规则」「常驻规则」各一条，也不再按异步是否生效（authLive）决定有没有授权入口（#421 / #422）', () => {
+    assert.ok(!/session-auth-entry|session-resident-entry|session-auth-state|session-resident-state/.test(MORE), '旧条目的测试标识不该留下')
+    assert.ok(!/authLive|authIsLive|authStateLabel|authSegmentTitle/.test(MORE), '菜单不该再读 authIsLive 之类的旧判断')
+    assert.ok(!/>授权规则</.test(tpl) && !/>常驻规则</.test(tpl), '条目文字只有「会话规范」')
+  })
+
+  it('弹窗只有一个：按钮与菜单条目共用 store.dialogFor，换会话时关掉别人的弹窗；页签由 store.dialogTab 带过去', () => {
     assert.match(STORE, /const dialogFor = ref\(''\)/)
-    assert.match(STORE, /return \{[^}]*\bdialogFor\b[^}]*\bopenDialog\b[^}]*\bcloseDialog\b/)
+    assert.match(STORE, /return \{[^}]*\bdialogFor\b[^}]*\bdialogTab\b[^}]*\bopenDialog\b[^}]*\bcloseDialog\b/)
+    assert.match(STORE, /function openDialog\(workflowId: string, tab: RulesDialogTab = 'resident'\)/)
     assert.match(CHIP, /get: \(\) => store\.dialogFor === props\.workflowId/)
     assert.match(CHIP, /@click="store\.openDialog\(workflowId\)"/)
+    assert.ok(!/openDialog\(workflowId, 'auth'\)/.test(CHIP), '按钮只有一个，不再有直达「授权」页签的另一半')
     assert.match(CHIP, /store\.dialogFor !== id\) store\.closeDialog\(\)/)
-    assert.ok(!/const open = ref\(/.test(CHIP), '小标签里不该再有自己的 open 状态')
+    // 页签真的由 store.dialogTab 带过去：弹窗用它作初始页签，openDialog 把参数存进去
+    const DIALOG = readFileSync(join(srcDir(), 'components/feedback/SessionRulesDialog.vue'), 'utf8')
+    assert.match(DIALOG, /tab\.value = store\.dialogTab\b/)
+    assert.match(STORE, /dialogTab\.value = tab\b/)
+    assert.ok(!/const open = ref\(/.test(CHIP), '按钮里不该再有自己的 open 状态')
+  })
+
+  it('输入区只有一个「会话规范」按钮（#422）：固定出现、不随异步是否生效变形；弹窗标题固定', () => {
+    assert.match(CHIP, /<button\s+type="button"\s+data-testid="session-rules-chip"/)
+    assert.match(CHIP, /data-testid="session-rules-chip-text"/)
+    assert.match(CHIP, /data-testid="session-rules-chip-dot"/)
+    assert.ok(!/v-if="authLive"|auth-profile-chip|resident-chip/.test(CHIP), '没有授权半边、也没有常驻半边')
+    assert.ok(!/authIsLive|authSegment/.test(CHIP), '按钮文字不再读授权状态（授权现状只在悬停说明里，由 rulesEntryTitle 按开关给出）')
+    const DIALOG = readFileSync(join(srcDir(), 'components/feedback/SessionRulesDialog.vue'), 'utf8')
+    assert.match(DIALOG, /data-testid="resident-title">\{\{ TITLE \}\}</)
+    assert.ok(!/titles\[tab\]/.test(DIALOG), '标题不再随页签变')
   })
 })

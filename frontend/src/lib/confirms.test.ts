@@ -15,6 +15,7 @@ import {
   decisionAdoptPreview,
   decisionAnswerText,
   decisionAnswerable,
+  decisionNoteAllowed,
   escalationText,
   groupByRisk,
   matchDecisionViews,
@@ -113,6 +114,24 @@ describe('checkSelection', () => {
     assert.equal(checkSelection(multi, ['a'], '想说两句').ok, true)
     assert.equal(checkSelection(multi, ['a'], '字'.repeat(2001)).ok, false)
     assert.equal(checkSelection(multi, ['a'], '字'.repeat(2000)).ok, true)
+  })
+})
+
+// 备注默认允许（#342，Q251 选 b）：智能体建卡时不写 allow_note 就是允许，只有显式写 false 才关；服务端把生效值存进确认项，
+// 界面一律照确认项上的 allow_note 画备注框（见 ConfirmChoice 的 allowNote）。文档决策卡的围栏同理：不写 note = 允许，写 false 才关；
+// 有对应确认项时以服务端报告的值为准（老卡库里是 false，下一次保存文档才同步），免得界面有备注框、提交却被服务端拒绝。
+describe('decisionNoteAllowed：文档决策卡的备注框', () => {
+  it('没有对应确认项（编辑预览 / 尚未同步）：按围栏自己的 note，不写 = 允许，写 false 才关', () => {
+    assert.equal(decisionNoteAllowed(undefined, {}), true, '没写 note 就是允许')
+    assert.equal(decisionNoteAllowed(undefined, { note: true }), true)
+    assert.equal(decisionNoteAllowed(undefined, { note: false }), false, '显式 false 才关')
+    assert.equal(decisionNoteAllowed({}, { note: false }), false, '视图里还没有 allow_note 时同样按围栏')
+  })
+  it('有对应确认项：以服务端报告的 allow_note 为准，不被围栏的默认盖过', () => {
+    assert.equal(decisionNoteAllowed({ allow_note: true }, {}), true)
+    assert.equal(decisionNoteAllowed({ allow_note: false }, {}), false, '升级前建的老卡库里是 false：围栏没写 note 也不能显示提交会被拒的备注框')
+    assert.equal(decisionNoteAllowed({ allow_note: false }, { note: true }), false)
+    assert.equal(decisionNoteAllowed({ allow_note: true }, { note: false }), true, '服务端已同步成允许，就按服务端')
   })
 })
 

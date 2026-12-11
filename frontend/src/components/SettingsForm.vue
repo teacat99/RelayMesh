@@ -5,8 +5,7 @@ import WaitingSettings from './settings/WaitingSettings.vue'
 import FlowPromptsTab from './settings/FlowPromptsTab.vue'
 import AsrSettings from './settings/AsrSettings.vue'
 import PresetSettings from './settings/PresetSettings.vue'
-import AuthProfileSettings from './settings/AuthProfileSettings.vue'
-import SessionPromptSettings from './settings/SessionPromptSettings.vue'
+import SessionRulesSettings from './settings/SessionRulesSettings.vue'
 import SearchSettings from './settings/SearchSettings.vue'
 import AppearanceSettings from './settings/AppearanceSettings.vue'
 import SecurityMcpTab from './settings/SecurityMcpTab.vue'
@@ -73,8 +72,7 @@ watch(
         <FlowPromptsTab v-else-if="ui.category === 'prompts'" />
         <AsrSettings v-else-if="ui.category === 'speech'" />
         <PresetSettings v-else-if="ui.category === 'presets'" />
-        <AuthProfileSettings v-else-if="ui.category === 'authProfiles'" />
-        <SessionPromptSettings v-else-if="ui.category === 'sessionPrompts'" />
+        <SessionRulesSettings v-else-if="ui.category === 'sessionRules'" />
         <SearchSettings v-else-if="ui.category === 'search'" />
         <DataSettings v-else-if="ui.category === 'sessionData'" scope="sessionData" />
         <ExecTerminalPrefs v-else-if="ui.category === 'termPrefs'" />

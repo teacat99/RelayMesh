@@ -10,6 +10,7 @@ import (
 	neturl "net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -226,7 +227,15 @@ func mergeZips(t *testing.T, zips ...[]byte) map[string][]byte {
 	return files
 }
 
-// assertMergeEqualsFull：合并出的目录与新做的完整导出，除 manifest.json 之外逐字节相同（清单带导出时刻，不可能相同）。
+// docs/INDEX.md 里写着「生成时间：2026-11-10 18:01」（精确到分钟，取的是墙钟，不是上面那只可拨动的时钟）。合并结果里的那一份来自增量，
+// 完整导出是之后新做的：两次生成恰好跨过整分钟时会差一分钟（2026-11-10 18:02:00 的全量回归里出现过一次），与合并是否正确无关，所以比较前把这个时间抹平。
+var indexGeneratedAt = regexp.MustCompile(`生成时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2}`)
+
+func normalizeIndexStamp(b []byte) []byte {
+	return indexGeneratedAt.ReplaceAll(b, []byte("生成时间：<时间>"))
+}
+
+// assertMergeEqualsFull：合并出的目录与新做的完整导出，除 manifest.json 之外逐字节相同（清单带导出时刻，不可能相同；索引里的生成时间见上）。
 func assertMergeEqualsFull(t *testing.T, merged map[string][]byte, full []byte) {
 	t.Helper()
 	want := readZipEntries(t, full)
@@ -247,7 +256,7 @@ func assertMergeEqualsFull(t *testing.T, merged map[string][]byte, full []byte) 
 		t.Fatalf("文件集合不同：\n合并 %v\n完整 %v", got, wantNames)
 	}
 	for _, n := range got {
-		if !bytes.Equal(merged[n], want[n]) {
+		if !bytes.Equal(normalizeIndexStamp(merged[n]), normalizeIndexStamp(want[n])) {
 			t.Errorf("%s 与新做的完整导出不是逐字节相同\n合并：%.300q\n完整：%.300q", n, merged[n], want[n])
 		}
 	}

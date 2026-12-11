@@ -76,8 +76,9 @@ func TestEventSpecs_RegistryIsConsistent(t *testing.T) {
 	if specForCursor("postToolUse").Wire != "tool" || specForCursor("stop").Wire != "stop" {
 		t.Fatal("postToolUse / stop 必须沿用旧上报名 tool / stop")
 	}
-	if specForCursor("stop").Extra["loop_limit"] != float64(1) {
-		t.Fatal("stop 要保留 loop_limit: 1")
+	// #376：Hub 最多追问两次（第二次是最后一次提醒），所以 stop 登记 loop_limit: 2；只有收件箱未读时仍只追问一次由 Hub 控制。
+	if specForCursor("stop").Extra["loop_limit"] != float64(2) {
+		t.Fatal("stop 要登记 loop_limit: 2")
 	}
 	if out := specForCursor("beforeSubmitPrompt").Output; out["continue"] != true {
 		t.Fatalf("beforeSubmitPrompt 必须明确放行: %v", out)

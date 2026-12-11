@@ -268,6 +268,58 @@ func TestReadCursor_MonotonicAndUnread(t *testing.T) {
 	}
 }
 
+// 轻量摘要 UnreadSummaries（侧栏只要徽标数字）必须与完整的 Summaries 给出同一个未读数，并且不带预览（#346）。
+func TestUnreadSummariesMatchSummaries(t *testing.T) {
+	svc, st := newService(t)
+	ctx := context.Background()
+	if _, err := svc.List(ctx, testWF, ListParams{}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	seed(t, st, 6)
+
+	check := func(stage string, wantAtLeast int) {
+		t.Helper()
+		ids := []string{testWF, "  ", "wf-no-data"}
+		full, err := svc.Summaries(ctx, ids)
+		if err != nil {
+			t.Fatal(err)
+		}
+		light, err := svc.UnreadSummaries(ctx, ids)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(full) != 2 || len(light) != 2 {
+			t.Fatalf("%s：空白编号应被跳过，完整 %d 条、轻量 %d 条", stage, len(full), len(light))
+		}
+		for i := range full {
+			if light[i].ID != full[i].ID || light[i].WorkflowID != full[i].WorkflowID || light[i].Unread != full[i].Unread {
+				t.Fatalf("%s：轻量摘要与完整摘要不一致：轻 %+v / 完整 %+v", stage, light[i], full[i])
+			}
+			if light[i].Last != nil || light[i].Preview != "" {
+				t.Fatalf("%s：轻量摘要不应带预览: %+v", stage, light[i])
+			}
+		}
+		if light[0].Unread < wantAtLeast {
+			t.Fatalf("%s：未读数应至少是 %d，实际 %d", stage, wantAtLeast, light[0].Unread)
+		}
+		if light[1].Unread != 0 {
+			t.Fatalf("%s：没有数据的工作流未读应为 0，实际 %d", stage, light[1].Unread)
+		}
+	}
+
+	check("有历史未读", 6)
+	if _, err := svc.MarkRead(ctx, testWF, ""); err != nil {
+		t.Fatal(err)
+	}
+	check("标已读之后", 0)
+	time.Sleep(3 * time.Millisecond)
+	if _, err := st.CreateFeedbackSession(ctx, store.CreateSessionInput{WorkflowID: testWF, ProjectDirectory: "/tmp/p", Summary: "新汇报", TimeoutSeconds: 600}); err != nil {
+		t.Fatal(err)
+	}
+	check("新汇报之后", 1)
+}
+
 func TestList_BadCursor(t *testing.T) {
 	svc, _ := newService(t)
 	if _, err := svc.List(context.Background(), testWF, ListParams{Before: "###"}); err == nil {

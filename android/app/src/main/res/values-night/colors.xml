@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="state_online">#81C784</color>
+    <color name="state_pending">#FFB74D</color>
+    <color name="state_error">#EF9A9A</color>
+    <color name="state_idle">#BDBDBD</color>
+
+    <color name="log_background">#1B1B1D</color>
+    <color name="log_border">#3F3F46</color>
+</resources>
