@@ -295,11 +295,14 @@ func TestExecTimeoutKillsWholeProcessGroup(t *testing.T) {
 func TestExecCancel(t *testing.T) {
 	m, sink := newTestExec(t, nil)
 	id := testRunID(31)
-	if f := m.StartRun(termproto.Run{ID: id, Cmd: "echo begin; sleep 60"}); f != nil {
+	// 先 echo、再写 marker：marker 一出现就说明 begin 已经写进管道，之后取消不会把它丢掉。
+	// 不能靠固定的 sleep 等 echo：CI 上 CPU 被抢占时，登录 shell 启动可能要好几百毫秒。
+	marker := filepath.Join(t.TempDir(), "ready")
+	if f := m.StartRun(termproto.Run{ID: id, Cmd: fmt.Sprintf("echo begin; touch %q; sleep 60", marker)}); f != nil {
 		t.Fatal(f)
 	}
 	sink.wait(t, "run_started", func(typ string, _ json.RawMessage) bool { return typ == termproto.TRunStarted })
-	time.Sleep(300 * time.Millisecond) // 让 echo 先跑出来
+	waitMarker(t, marker)
 	m.Cancel(id, "user")
 	m.Cancel(id, "user") // 重复取消无害
 	end := sink.waitEnd(t, id)

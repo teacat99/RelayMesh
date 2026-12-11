@@ -9,6 +9,7 @@ package terminal
 import (
 	"context"
 	"os"
+	"regexp"
 	"strings"
 	"syscall"
 	"testing"
@@ -153,8 +154,9 @@ func TestLiveHolder_SessionsSurviveAgentRestart(t *testing.T) {
 	sid := e.openLiveSession(la.code, hdr, "survivor")
 	c := e.attachLive(la.code, sid, hdr, 0, true)
 	c.send("KEEP=still-here-$((6*7)); echo PID-$$-END\r")
-	c.waitFor("PID-")
-	c.waitFor("-END")
+	// 终端会先把键入的那一行回显出来（里面是字面的 PID-$$-END），shell 真正的输出稍后才到：
+	// 只认「PID- 加数字 加 -END」的形态，免得在慢机器上把回显当成输出、取到字面的 $$。
+	eventually(t, liveWait, "shell 输出自己的 PID", func() bool { return realPIDOutput.MatchString(c.text()) })
 	pid := extractPID(t, c.text())
 	c.send("echo BEFORE-$((1+1))\r")
 	c.waitFor("BEFORE-2")
@@ -164,12 +166,15 @@ func TestLiveHolder_SessionsSurviveAgentRestart(t *testing.T) {
 	la.stop()
 
 	// 守护进程里的会话与 shell 进程都还在。
-	st := lh.status()
+	// 「有没有控制端」是守护进程在读到连接断开之后才清掉的，隔着一条本地套接字、天然是异步的：
+	// 紧跟着 la.stop() 去查，在慢机器 / 竞态检测下会撞在清理之前。所以轮询等它变成「没有控制端」，而不是立刻断言。
+	var st holder.IPCStatusReply
+	eventually(t, liveWait, "Agent 退出后守护进程不应还认为有控制端", func() bool {
+		st = lh.status()
+		return !st.Controller
+	})
 	if len(st.Sessions) != 1 || st.Sessions[0].SID != sid || st.Sessions[0].State != termproto.SessionRunning {
 		t.Fatalf("Agent 退出后会话应继续运行: %+v", st.Sessions)
-	}
-	if st.Controller {
-		t.Fatal("Agent 退出后守护进程不应还认为有控制端")
 	}
 	if err := syscall.Kill(pid, 0); err != nil {
 		t.Fatalf("shell 进程 %d 应仍然存活: %v", pid, err)
@@ -195,6 +200,9 @@ func TestLiveHolder_SessionsSurviveAgentRestart(t *testing.T) {
 	c2.send("echo $KEEP\r")
 	c2.waitFor("still-here-42")
 }
+
+// realPIDOutput 是 shell 真正输出的那一行（回显出来的命令里是字面的 $$，不匹配）。
+var realPIDOutput = regexp.MustCompile(`PID-[0-9]+-END`)
 
 func extractPID(t *testing.T, text string) int {
 	t.Helper()
