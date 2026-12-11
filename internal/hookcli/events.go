@@ -33,8 +33,11 @@ type eventSpec struct {
 var eventSpecs = []eventSpec{
 	{Cursor: "postToolUse", Sub: "post-tool-use", Wire: "tool", Core: true,
 		Extra: map[string]any{"timeout": float64(5)}},
+	// stop 的 loop_limit 是 2（#376 之前是 1）：Hub 按收尾判定最多追问两次——第一次提醒，第二次是最后一次提醒；
+	// 只有收件箱未读时仍只追问一次（由 Hub 回复里的 stop_followup 决定，不靠这个数）。
+	// 已安装的旧配置仍是 1（第二次提醒不会触发），重跑一次安装命令（幂等）即可更新。
 	{Cursor: "stop", Sub: "stop", Wire: "stop", Core: true,
-		Extra: map[string]any{"timeout": float64(5), "loop_limit": float64(1)}},
+		Extra: map[string]any{"timeout": float64(5), "loop_limit": float64(2)}},
 	{Cursor: "sessionStart", Sub: "session-start", Wire: "session_start", Async: true,
 		Extra: map[string]any{"timeout": float64(5)}},
 	{Cursor: "sessionEnd", Sub: "session-end", Wire: "session_end", Async: true,
@@ -148,6 +151,18 @@ func cursorVersion(payload map[string]any, getenv func(string) string) string {
 		}
 	}
 	return cleanVersion(getenv("CURSOR_VERSION"))
+}
+
+// payloadClientKind 是翻译层（目前只有 Grok 方言，见 grok.go）写进载荷的「这是哪种客户端」，优先于环境变量探测。
+// 键名带前缀，真实的 Cursor 载荷里不会有；Cursor 路径还会在读入载荷时把它删掉（runHook），不接受 stdin 里带来的这个键。
+const payloadClientKind = "relaymesh_client_kind"
+
+// clientKindFor 先看翻译层写进载荷的客户端类型，没有再按环境变量探测。
+func clientKindFor(payload map[string]any, getenv func(string) string) string {
+	if k, _ := payload[payloadClientKind].(string); k == "cli" || k == "ide" {
+		return k
+	}
+	return detectClientKind(getenv)
 }
 
 // detectClientKind 判断 hook 跑在哪种 Cursor 客户端里：
@@ -273,7 +288,7 @@ func buildEventReport(spec eventSpec, payload map[string]any, cfgPath string, no
 			report["agent_status"] = s
 		}
 	}
-	if k := detectClientKind(os.Getenv); k != "" {
+	if k := clientKindFor(payload, os.Getenv); k != "" {
 		report["client_kind"] = k
 	}
 	if v := cursorVersion(payload, os.Getenv); v != "" {

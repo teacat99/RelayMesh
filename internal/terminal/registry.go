@@ -316,6 +316,9 @@ type tempHost struct {
 	EnabledAt time.Time
 	LastSeen  time.Time
 	Online    bool
+	// Model 是这台临时主机的模型访问设置与「哪些令牌可以用它」（#352）：同样只在内存里，随这个条目一起消失。
+	// 它是指针：lookup / snapshot 返回的条目副本与注册表里的原件共享同一份，副本上读到的永远是最新的。add 会保证它非空。
+	Model *tempModel
 }
 
 type tempHosts struct {
@@ -330,7 +333,37 @@ func newTempHosts() *tempHosts {
 func (t *tempHosts) add(h *tempHost) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if h.Model == nil {
+		h.Model = &tempModel{}
+	}
 	t.items[h.Code] = h
+}
+
+// get 按机器码返回仍然存活的临时主机（不核对公钥：供模型访问的设置与授权用，调用方已是登录的管理员或已认证的令牌）。
+// 它是只读的：过期的条目只是读不到，清除留给 gc——gc 要靠看到它才能断开仍在线的连接、取消它名下进行中的模型运行，
+// 在这里顺手删掉，gc 就再也看不见这台主机了。
+func (t *tempHosts) get(code string, now time.Time) (tempHost, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	h, ok := t.items[code]
+	if !ok || t.expiredLocked(h, now) {
+		return tempHost{}, false
+	}
+	return *h, true
+}
+
+// grantedCodes 返回授予了这把令牌（凭据 ID）的、仍然存活的临时主机机器码，按机器码排序。
+func (t *tempHosts) grantedCodes(credentialID uint, now time.Time) []string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var out []string
+	for code, h := range t.items {
+		if !t.expiredLocked(h, now) && h.Model.has(credentialID) {
+			out = append(out, code)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // lookup 返回仍有效的临时主机（公钥需一致）。过期的条目会被顺手清除。

@@ -32,6 +32,15 @@ func DefaultDataDir() string {
 	return defaultDataDir(runtime.GOOS, IsElevated(), onOpenWrt())
 }
 
+// DataDirFor 返回「以管理员（elevated 为 true）或普通用户身份运行」时 DefaultDataDir 会给出的目录（当前系统，OpenWrt 照常识别）。
+// 同一份服务清单可能被不同身份启动，命令行核对身份时要能同时看到两个位置（#370）；它不创建任何目录。
+func DataDirFor(elevated bool) string { return defaultDataDir(runtime.GOOS, elevated, onOpenWrt()) }
+
+// WindowsUserDataDir 返回 Windows 用户级安装的默认数据目录（%LocalAppData%\RelayMesh\Agent），与当前进程是否提权无关。
+// 管理员窗口里的 DefaultDataDir 是系统级的 %ProgramData% 那个，而「用户级 + 最高权限」安装的守护进程与身份放在这里：
+// 不区分这两处，管理员窗口里不带选项的 holder 命令就会去连错套接字（#367）。
+func WindowsUserDataDir() string { return defaultDataDir("windows", false, false) }
+
 // defaultDataDir 是 DefaultDataDir 的纯函数形式：系统、权限与是否 OpenWrt 都由参数给出，便于测试。
 func defaultDataDir(goos string, elevated, openWrt bool) string {
 	switch goos {

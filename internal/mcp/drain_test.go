@@ -47,7 +47,7 @@ func mustResult(t *testing.T, ch <-chan holdResult, within time.Duration) (strin
 }
 
 func TestDrain_WakesHeldWaitWithRestartReceipt(t *testing.T) {
-	srv := setupTestMCPServer(t)
+	srv := setupRealTimeMCPServer(t)
 	const wf = "wf-drain-wake"
 	sess := newKeepaliveSession(t, srv, wf)
 	res := startHold(t, srv, sess.ID, 30)
@@ -94,7 +94,7 @@ func TestDrain_WakesHeldWaitWithRestartReceipt(t *testing.T) {
 
 // 回复恰好和排空撞在一起（回复已经入库、等待者还没来得及被通知）：交付的是回复，不是回执。
 func TestDrain_DeliversAReplyThatRacesTheDrain(t *testing.T) {
-	srv := setupTestMCPServer(t)
+	srv := setupRealTimeMCPServer(t)
 	sess := newKeepaliveSession(t, srv, "wf-drain-race")
 	res := startHold(t, srv, sess.ID, 30)
 
@@ -119,7 +119,7 @@ func TestDrain_DeliversAReplyThatRacesTheDrain(t *testing.T) {
 
 // 用户取消了会话：同样交付取消，不发重启回执。
 func TestDrain_DeliversACancellation(t *testing.T) {
-	srv := setupTestMCPServer(t)
+	srv := setupRealTimeMCPServer(t)
 	sess := newKeepaliveSession(t, srv, "wf-drain-cancel")
 	res := startHold(t, srv, sess.ID, 30)
 
@@ -136,7 +136,7 @@ func TestDrain_DeliversACancellation(t *testing.T) {
 
 // 排空开始之后才进来的等待：不挂，直接拿到回执；闸打开后不会有新的等待者留下。
 func TestDrain_NewWaitsAfterTheDrainStartedGetTheReceiptAtOnce(t *testing.T) {
-	srv := setupTestMCPServer(t)
+	srv := setupRealTimeMCPServer(t)
 	sess := newKeepaliveSession(t, srv, "wf-drain-late")
 	if !srv.BeginDrain() || !srv.Draining() {
 		t.Fatal("第一次 BeginDrain 应打开闸")
@@ -163,7 +163,7 @@ func TestDrain_NewWaitsAfterTheDrainStartedGetTheReceiptAtOnce(t *testing.T) {
 
 // continue_feedback_session 在挂起前已经记了一次空等（次数 +1、时长累加）：被排空提前叫醒就要退掉，一次重启不能白白用掉一次收尾宽限。
 func TestDrain_ContinueRefundsTheCountedKeepalive(t *testing.T) {
-	srv := setupTestMCPServer(t)
+	srv := setupRealTimeMCPServer(t)
 	srv.cfg.FeedbackTimeoutSeconds = 5 // 测试覆盖：这次挂 5 秒（排空要在它自然结束之前叫醒）
 	const wf = "wf-drain-continue"
 	sess := newKeepaliveSession(t, srv, wf)
@@ -205,7 +205,7 @@ func TestDrain_ContinueRefundsTheCountedKeepalive(t *testing.T) {
 
 // 排空开始之后才到的 continue：记一次、退一次，净值为零，并且立刻拿到回执。
 func TestDrain_ContinueDuringDrainNetsToZero(t *testing.T) {
-	srv := setupTestMCPServer(t)
+	srv := setupRealTimeMCPServer(t)
 	srv.cfg.FeedbackTimeoutSeconds = 5
 	const wf = "wf-drain-continue-late"
 	sess := newKeepaliveSession(t, srv, wf)
@@ -232,7 +232,7 @@ func TestDrain_ContinueDuringDrainNetsToZero(t *testing.T) {
 
 // 多个等待同时挂着：全部醒来、各自拿到回执，排空等到它们都收尾才返回。
 func TestDrain_WakesEveryHeldWait(t *testing.T) {
-	srv := setupTestMCPServer(t)
+	srv := setupRealTimeMCPServer(t)
 	const n = 6
 	chans := make([]<-chan holdResult, 0, n)
 	for i := 0; i < n; i++ {
@@ -255,7 +255,7 @@ func TestDrain_WakesEveryHeldWait(t *testing.T) {
 
 // 没有等待时排空立刻完成；可重复调用。
 func TestDrain_WithoutHeldWaitsReturnsAtOnce(t *testing.T) {
-	srv := setupTestMCPServer(t)
+	srv := setupRealTimeMCPServer(t)
 	start := time.Now()
 	for i := 0; i < 2; i++ {
 		rep := srv.Drain(context.Background(), DefaultDrainWait)
@@ -270,7 +270,7 @@ func TestDrain_WithoutHeldWaitsReturnsAtOnce(t *testing.T) {
 
 // 等不到收尾的（模拟一个卡住不返回的等待）：到上限就放弃，把剩下的个数报出来；ctx 取消同理。
 func TestDrain_GivesUpAtTheLimit(t *testing.T) {
-	srv := setupTestMCPServer(t)
+	srv := setupRealTimeMCPServer(t)
 	ch := srv.registerSessionWaiter("sess-stuck", 30) // 只登记、永不注销
 	defer srv.unregisterSessionWaiter("sess-stuck", ch)
 

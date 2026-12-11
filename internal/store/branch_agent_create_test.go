@@ -91,10 +91,10 @@ func TestAgentBranchCreate_CustomIDAndConflict(t *testing.T) {
 	}
 	// 编号已存在：冲突，且不动已有那个分支
 	_, err = st.CreateWebWorkflow(ctx, CreateWebWorkflowInput{Title: "又一个", WorkflowID: "pay-refactor", Branch: spec})
-	wantBranchErr(t, err, ErrConflict, "already exists")
+	wantBranchErr(t, err, ErrConflict, "已存在")
 	// 编号与主会话同名也是「已存在」
 	_, err = st.CreateWebWorkflow(ctx, CreateWebWorkflowInput{Title: "撞主会话", WorkflowID: "wf-main", Branch: spec})
-	wantBranchErr(t, err, ErrConflict, "already exists")
+	wantBranchErr(t, err, ErrConflict, "已存在")
 	// 编号不合规
 	_, err = st.CreateWebWorkflow(ctx, CreateWebWorkflowInput{Title: "坏编号", WorkflowID: "a b", Branch: spec})
 	wantBranchErr(t, err, ErrInvalidInput, "workflow_id")

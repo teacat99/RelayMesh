@@ -1,6 +1,7 @@
 package asyncmode
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -56,9 +57,27 @@ func TestContractFitsBudgetAndKeepsIrreversibleRule(t *testing.T) {
 	}
 }
 
+// #373：契约是异步智能体在异步模式下唯一的行为说明，里面不能出现只属于同步 1:1 的回执标记与步骤
+// （同步回执的 === 等待回执 === 等标记、阶段提示词、continue_feedback_session 轮询、【收尾宽限】）；
+// 阶段这一条必须是「无需切换阶段、只按 auth: 行的授权做事」，与连接指引第 4 条的异步分支一致。
+func TestContractHasNoSyncOnlyVocabulary(t *testing.T) {
+	for _, w := range []string{
+		"=== 等待回执 ===", "=== 用户反馈 ===", "=== 反馈超时 ===", "phase_prompt", "continue_feedback_session", "【收尾宽限】",
+	} {
+		if strings.Contains(Contract, w) {
+			t.Errorf("异步契约里不该出现同步专属的 %q", w)
+		}
+	}
+	for _, must := range []string{"无需切换阶段", "phase 可不传", "auth: 行的授权"} {
+		if !strings.Contains(Contract, must) {
+			t.Errorf("异步契约的阶段一条缺少 %q（要与连接指引第 4 条的异步分支一致）", must)
+		}
+	}
+}
+
 // #221（用户 #859 / #834，Q73 选 a）：两条工作方式写进内置契约，改文案时不能被悄悄删掉——
 // (1) 等用户答复或拍板的事一律发成确认卡，不只写在汇报里（汇报里的等待项容易被漏看）；
-// (7) 长耗时命令默认后台启动、等待时先做不依赖结果的事、等待只用计时器分片并在片间读收件箱。
+// (7) 长耗时命令默认后台启动、等待时先做不依赖结果的事、等待只用计时器分片，片间用 inbox_peek 看未读（#389：inbox 每次都带整段常驻规则，不拿它当轮询）。
 func TestContractKeepsConfirmCardAndLongCommandPractices(t *testing.T) {
 	item := func(from, to string) string {
 		i := strings.Index(Contract, from)
@@ -81,7 +100,7 @@ func TestContractKeepsConfirmCardAndLongCommandPractices(t *testing.T) {
 		}
 	}
 	item7 := item("(7)", "")
-	for _, must := range []string{"长耗时命令", "构建、测试、e2e、部署", "默认后台启动", "先做不依赖结果的事", "计时器分片", "每片 ≤2 分钟", "片间读收件箱"} {
+	for _, must := range []string{"长耗时命令", "构建、测试、e2e、部署", "默认后台启动", "先做不依赖结果的事", "计时器分片", "每片 ≤2 分钟", "片间用 inbox_peek", "unread>0 才用 inbox 读全文"} {
 		if !strings.Contains(item7, must) {
 			t.Errorf("(7) 缺少 %q：%s", must, item7)
 		}
@@ -107,13 +126,13 @@ func TestContractNoLongerTellsAgentToBlockOnL2(t *testing.T) {
 			t.Errorf("契约还留着旧的阻塞说法 %q", stale)
 		}
 	}
-	// L2 的条目要在 (4) 里讲完整：发卡、不执行、没批准置暂缓并写明等的编号
+	// L2 的条目要在 (4) 里讲完整：发卡、不执行、没批准置评审（#325 起；原为暂缓）并写明等的编号
 	i, j := strings.Index(Contract, "(4)"), strings.Index(Contract, "(5)")
 	if i < 0 || j < i {
 		t.Fatalf("契约里找不到 (4)(5) 条目")
 	}
 	item4 := Contract[i:j]
-	for _, must := range []string{"（L2）", `risk:"L2"`, "批准前绝不执行", "没有答复就是不批准", "「暂缓」", "Q<N>"} {
+	for _, must := range []string{"（L2）", `risk:"L2"`, "批准前绝不执行", "没有答复就是不批准", "「评审」", "Q<N>"} {
 		if !strings.Contains(item4, must) {
 			t.Errorf("(4) 缺少 %q：%s", must, item4)
 		}
@@ -121,10 +140,23 @@ func TestContractNoLongerTellsAgentToBlockOnL2(t *testing.T) {
 }
 
 // #124：收尾规则「非阻断任务做完才能结束会话」与对档位已授权交付动作的让路，改文案时不能被悄悄删掉。
+// #376：回复窗口退役，收尾口径交给回执的 wrapup: 行；契约只留「看 wrapup: 行、能收尾就不再等用户、评审与暂缓不挡收尾」。
+// #389（Q357 选 5，S6）：契约不再复述出路的定义——评审与暂缓各是什么、什么时候用，只在 wrapup: 行里写一遍
+// （审计里「暂缓」被定义了 8 次、只有 2 次完整，复述会漂移）；契约里只点出三种出路的名字与「后两者不挡收尾」，并指向那一行。
 func TestContractKeepsClosingRuleAndAuthCarveOut(t *testing.T) {
-	for _, must := range []string{"收尾：", "不用等用户答复的任务", "暂缓", "不挡收尾", "window: 行", "收件箱为空才收尾"} {
+	for _, must := range []string{"收尾看 wrapup: 行", "可以收尾", "不必再等用户", "还不能", "出路（完成 / 评审 / 暂缓，后两者不挡收尾）以那一行为准"} {
 		if !strings.Contains(Contract, must) {
 			t.Errorf("契约缺少收尾规则关键词 %q", must)
+		}
+	}
+	for _, redefined := range []string{"决定先不做", "外部等待条件", "恢复条件", "先发确认卡（async_ask）再置"} {
+		if strings.Contains(Contract, redefined) {
+			t.Errorf("契约不该再复述评审 / 暂缓的定义（%q）：完整说法只在 wrapup: 行里", redefined)
+		}
+	}
+	for _, stale := range []string{"window: 行", "等窗口走完", "收件箱为空才收尾"} {
+		if strings.Contains(Contract, stale) {
+			t.Errorf("回复窗口已退役，契约不该再留着 %q", stale)
 		}
 	}
 	// (4) 的让路只给 auth: 行已授权的可回滚交付动作；删数据、改凭据、不可逆迁移仍在必须阻塞的清单里
@@ -157,6 +189,26 @@ func TestReasonTextCoversEveryReason(t *testing.T) {
 	}
 }
 
+// 排查提示只在与 hook 有关的两种原因下出现，并且两种可能（没装 / 主机换成了 Grok）都要写明（#411）；回执文案不受影响。
+func TestReasonHintOnlyForHookReasons(t *testing.T) {
+	for _, r := range []Reason{ReasonNoHook, ReasonHookStale} {
+		hint := ReasonHint(r)
+		for _, want := range []string{"relaymesh-hook status", "agent --version", "install --grok"} {
+			if !strings.Contains(hint, want) {
+				t.Errorf("原因 %q 的排查提示缺少 %q: %s", r, want, hint)
+			}
+		}
+	}
+	for _, r := range []Reason{ReasonNone, ReasonDisabled} {
+		if got := ReasonHint(r); got != "" {
+			t.Errorf("原因 %q 不该有排查提示: %s", r, got)
+		}
+	}
+	if strings.Contains(ReasonText(ReasonNoHook), "--grok") || strings.Contains(ReasonText(ReasonHookStale), "--grok") {
+		t.Error("排查提示只给界面，不进回执用的原因文案")
+	}
+}
+
 func TestAuthLine(t *testing.T) {
 	p := Profile{Name: "标准授权", Level: "L1", Rules: "读与分析直接做；部署先问。"}
 	if got, want := AuthLine(p), "auth: 标准授权 [L1] 读与分析直接做；部署先问。"; got != want {
@@ -179,6 +231,32 @@ func TestAuthLine(t *testing.T) {
 	huge := Profile{Name: strings.Repeat("名", 400), Level: "L1", Rules: "规则"}
 	if n := utf8.RuneCountInString(AuthLine(huge)); n < 1 {
 		t.Fatalf("不应为空")
+	}
+}
+
+// AuthLineWithCut 与 AuthLine 是同一个实现：行逐字相同，并如实说出规则有没有被截断（会话授权对话框的预览用它标「太长会被截断」，#388）。
+func TestAuthLineWithCut(t *testing.T) {
+	short := Profile{Name: "标准授权·自定义", Level: "L0", Rules: "只做分析。"}
+	if line, cut := AuthLineWithCut(short); line != AuthLine(short) || cut {
+		t.Fatalf("没超长不该标截断，行也应与 AuthLine 相同: %q %v", line, cut)
+	}
+	long := Profile{Name: "标准授权", Level: "L1", Rules: strings.Repeat("规", 1000)}
+	if line, cut := AuthLineWithCut(long); line != AuthLine(long) || !cut || utf8.RuneCountInString(line) != AuthLineMax {
+		t.Fatalf("超长应标截断、整行恰好 %d 字、与 AuthLine 相同: %d 字 cut=%v", AuthLineMax, utf8.RuneCountInString(line), cut)
+	}
+	// 规则本来就以省略号结尾、而且没被截断：行尾是省略号不等于被截断，不能误报
+	if _, cut := AuthLineWithCut(Profile{Name: "x", Level: "L1", Rules: "只做分析…"}); cut {
+		t.Fatalf("规则自带的省略号不是截断")
+	}
+	// 恰好填满整行：不算截断；多一个字才截断
+	head := utf8.RuneCountInString("auth: x [L1] ")
+	exact := Profile{Name: "x", Level: "L1", Rules: strings.Repeat("规", AuthLineMax-head)}
+	if _, cut := AuthLineWithCut(exact); cut {
+		t.Fatalf("恰好填满整行不算截断")
+	}
+	over := Profile{Name: "x", Level: "L1", Rules: strings.Repeat("规", AuthLineMax-head+1)}
+	if _, cut := AuthLineWithCut(over); !cut {
+		t.Fatalf("多一个字就该截断")
 	}
 }
 
@@ -246,66 +324,6 @@ func TestSignatureTracksModeReasonAndProfile(t *testing.T) {
 	}
 }
 
-func TestExtendWindow(t *testing.T) {
-	now := time.Date(2026, 10, 15, 10, 0, 0, 0, time.UTC)
-	a := ExtendWindow(nil, now, 5*time.Minute)
-	if !a.Equal(now.Add(5 * time.Minute)) {
-		t.Fatalf("无窗口应从 now 起算: %v", a)
-	}
-	b := ExtendWindow(&a, now, 5*time.Minute)
-	if !b.Equal(now.Add(10 * time.Minute)) {
-		t.Fatalf("应累加: %v", b)
-	}
-	past := now.Add(-time.Hour)
-	c := ExtendWindow(&past, now, 5*time.Minute)
-	if !c.Equal(now.Add(5 * time.Minute)) {
-		t.Fatalf("已过期应从 now 起算: %v", c)
-	}
-	far := now.Add(29 * time.Minute)
-	d := ExtendWindow(&far, now, 5*time.Minute)
-	if !d.Equal(now.Add(WindowMax)) {
-		t.Fatalf("应封顶 30 分钟: %v", d)
-	}
-}
-
-func TestWindowLine(t *testing.T) {
-	now := time.Date(2026, 10, 15, 10, 0, 0, 0, time.UTC)
-	if WindowLine(WindowState{}, now, 0) != "" {
-		t.Fatal("没有窗口不该有 window 行")
-	}
-	u := now.Add(25 * time.Minute)
-	line := WindowLine(WindowState{Until: &u}, now, 10*time.Minute)
-	for _, want := range []string{"剩余 25:00", "等待 10:00", "block_until_ms: 600000", "窗口到期仍无消息则走收尾"} {
-		if !strings.Contains(line, want) {
-			t.Fatalf("缺少 %q: %s", want, line)
-		}
-	}
-	u2 := now.Add(3*time.Minute + 20*time.Second)
-	if l := WindowLine(WindowState{Until: &u2}, now, 10*time.Minute); !strings.Contains(l, "block_until_ms: 200000") {
-		t.Fatalf("剩余小于单次上限时应等剩余: %s", l)
-	}
-	exp := now.Add(-time.Second)
-	if l := WindowLine(WindowState{Until: &exp}, now, 0); !strings.Contains(l, "已到期") || strings.Contains(l, "AwaitShell") {
-		t.Fatalf("到期文案不对: %s", l)
-	}
-}
-
-func TestWindowLinePausedWhileTasksActive(t *testing.T) {
-	now := time.Date(2026, 10, 15, 10, 0, 0, 0, time.UTC)
-	line := WindowLine(WindowState{BankSec: 300, ActiveTasks: 2}, now, 0)
-	for _, want := range []string{"已暂停", "2 个进行中", "05:00", "不要为了等回复而停下来", "暂缓", "不挡收尾"} {
-		if !strings.Contains(line, want) {
-			t.Fatalf("缺少 %q: %s", want, line)
-		}
-	}
-	if strings.Contains(line, "AwaitShell") {
-		t.Fatalf("暂停时不该让智能体去等: %s", line)
-	}
-	if got := WindowLine(WindowState{ActiveTasks: 3}, now, 0); got != "" {
-		t.Fatalf("没有窗口时即使有任务也不该有行: %s", got)
-	}
-}
-
 // ---- 严格收尾门（#232 D2）----
 
 func gateTasksN(seqs ...int) []GateTask {
@@ -330,78 +348,15 @@ func TestGateNames(t *testing.T) {
 	}
 }
 
-func TestGateMarker(t *testing.T) {
-	if GateMarker(nil, 0) != "" || GateMarker(gateTasksN(1), 0) != "" || GateMarker(nil, 3) != "" {
-		t.Fatal("没有任务时不该有提示")
-	}
-	m := GateMarker(gateTasksN(4, 9), 2)
-	for _, want := range []string{" ｜ 收尾门：2 个未完成任务挡着收尾（#4 #9）", "做完置完成", "确认卡", "暂缓"} {
-		if !strings.Contains(m, want) {
-			t.Fatalf("缺少 %q: %s", want, m)
-		}
-	}
-	if !strings.HasPrefix(m, " ｜ ") || strings.Contains(m, "\n") {
-		t.Fatalf("要能直接接在 tasks: 行后面，且不换行: %q", m)
-	}
-}
-
 func TestShelveMarker(t *testing.T) {
 	if ShelveMarker(nil, 0) != "" {
 		t.Fatal("没有未写缘由的暂缓就不该提醒")
 	}
 	m := ShelveMarker(gateTasksN(7), 1)
-	for _, want := range []string{"暂缓未写缘由 #7", "async_ask", "Q<N>"} {
+	for _, want := range []string{"评审 / 暂缓未写缘由 #7", "async_ask", "Q<N>"} {
 		if !strings.Contains(m, want) {
 			t.Fatalf("缺少 %q: %s", want, m)
 		}
-	}
-}
-
-// 收尾门开着、窗口因任务暂停：点名挡着的任务、说清楚两条出路；门关着的老文案一字不改（INV：旧会话回执不变）。
-func TestWindowLineStrictPausedNamesTheGate(t *testing.T) {
-	now := time.Date(2026, 10, 22, 10, 0, 0, 0, time.UTC)
-	w := WindowState{BankSec: 300, ActiveTasks: 3, Strict: true, Gate: gateTasksN(2, 5, 8), GateTotal: 3}
-	line := WindowLine(w, now, 0)
-	for _, want := range []string{"已暂停", "收尾门开着", "3 个未完成任务挡着（#2 #5 #8）", "也不能收尾", "置完成", "确认卡（async_ask）", "「暂缓」", "Q<N>", "不挡窗口也不挡收尾", "05:00", "不要为了等回复而停下来"} {
-		if !strings.Contains(line, want) {
-			t.Fatalf("缺少 %q: %s", want, line)
-		}
-	}
-	if strings.Contains(line, "AwaitShell") {
-		t.Fatalf("暂停时不该让智能体去等: %s", line)
-	}
-	// 积压很多时只点名前 8 个
-	many := WindowState{BankSec: 60, ActiveTasks: 12, Strict: true, Gate: gateTasksN(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12), GateTotal: 12}
-	if l := WindowLine(many, now, 0); !strings.Contains(l, "#8 等共 12 个") || strings.Contains(l, "#9") {
-		t.Fatalf("应只点名前 %d 个: %s", GateListMax, l)
-	}
-	// 没有名单（查名单失败）时退回只报个数，不能出现空括号
-	if l := WindowLine(WindowState{BankSec: 60, ActiveTasks: 2, Strict: true}, now, 0); !strings.Contains(l, "挡着（2 个）") {
-		t.Fatalf("名单为空时只报个数: %s", l)
-	}
-	// 门关着：保持老文案
-	legacy := WindowLine(WindowState{BankSec: 300, ActiveTasks: 2}, now, 0)
-	if strings.Contains(legacy, "收尾门") || !strings.Contains(legacy, "还有 2 个进行中 / 验证中的任务") {
-		t.Fatalf("门关着时必须是老文案: %s", legacy)
-	}
-}
-
-// 用户放行后窗口照常倒计时：回执要让智能体知道这是用户的决定（而不是任务清零了）。
-func TestWindowLineReleasedExplainsWhy(t *testing.T) {
-	now := time.Date(2026, 10, 22, 10, 0, 0, 0, time.UTC)
-	u := now.Add(4 * time.Minute)
-	line := WindowLine(WindowState{Until: &u, Strict: true, Released: true, GateTotal: 3, Gate: gateTasksN(1, 2, 3)}, now, 10*time.Minute)
-	for _, want := range []string{"剩余 04:00", "用户已「本次放行」收尾门", "还有 3 个未完成任务", "其余置「暂缓」"} {
-		if !strings.Contains(line, want) {
-			t.Fatalf("缺少 %q: %s", want, line)
-		}
-	}
-	// 没有放行、或放行了但已经没有未完成任务：不加说明
-	if l := WindowLine(WindowState{Until: &u, Strict: true, GateTotal: 3}, now, 10*time.Minute); strings.Contains(l, "放行") {
-		t.Fatalf("没放行不该提放行: %s", l)
-	}
-	if l := WindowLine(WindowState{Until: &u, Strict: true, Released: true}, now, 10*time.Minute); strings.Contains(l, "放行") {
-		t.Fatalf("任务已清零就不必再提放行: %s", l)
 	}
 }
 
@@ -431,9 +386,77 @@ func TestAnsweredMarker(t *testing.T) {
 		t.Fatal("没有这类任务时应返回空串，回执保持原样")
 	}
 	got := AnsweredMarker([]AnsweredTask{{Seq: 7, Ref: "Q3"}}, 1)
-	for _, want := range []string{" ｜ 确认卡已答复、任务还在暂缓 Q3→#7", AnsweredNote} {
+	for _, want := range []string{" ｜ 确认卡已答复、任务还在评审 / 暂缓 Q3→#7", AnsweredNote} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("缺少 %q：%s", want, got)
 		}
+	}
+}
+
+func reviewTasksN(seqs ...int) []ReviewTask {
+	out := make([]ReviewTask, 0, len(seqs))
+	for _, s := range seqs {
+		out = append(out, ReviewTask{Seq: s, Title: fmt.Sprintf("任务%d", s)})
+	}
+	return out
+}
+
+func TestFormatIdle(t *testing.T) {
+	cases := []struct {
+		d    time.Duration
+		want string
+	}{
+		{0, "不到 1 分钟"}, {59 * time.Second, "不到 1 分钟"}, {20 * time.Minute, "20 分钟"}, {59 * time.Minute, "59 分钟"},
+		{time.Hour, "1 小时"}, {7*time.Hour + 40*time.Minute, "7 小时"}, {24 * time.Hour, "1 天"}, {5*24*time.Hour + 3*time.Hour, "5 天"},
+	}
+	for _, tc := range cases {
+		if got := FormatIdle(tc.d); got != tc.want {
+			t.Errorf("FormatIdle(%v) = %q，期望 %q", tc.d, got, tc.want)
+		}
+	}
+}
+
+func TestReviewNames(t *testing.T) {
+	if ReviewNames(nil, 0) != "" {
+		t.Fatal("空列表应返回空串")
+	}
+	if got := ReviewNames(reviewTasksN(324, 69), 2); got != "#324 #69" {
+		t.Fatalf("got %q", got)
+	}
+	if got := ReviewNames(reviewTasksN(324, 69), 6); got != "#324 #69 等共 6 个" {
+		t.Fatalf("总数多于点名数时应补「等共」：%q", got)
+	}
+	got := ReviewNames(reviewTasksN(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12), 12)
+	if strings.Count(got, "#") != GateListMax || !strings.HasSuffix(got, "等共 12 个") {
+		t.Fatalf("最多点名 %d 个：%q", GateListMax, got)
+	}
+}
+
+// 评审（#325）不挡收尾，所以靠回执里一直被点名：有几项、点名前几个、最久几天没动，超过 3 天再催一句。
+func TestReviewMarker(t *testing.T) {
+	if ReviewMarker(nil, 0, 0) != "" || ReviewMarker(reviewTasksN(1), 0, time.Hour) != "" || ReviewMarker(nil, 2, time.Hour) != "" {
+		t.Fatal("没有评审任务时应返回空串，回执保持原样")
+	}
+	fresh := ReviewMarker(reviewTasksN(324), 1, 20*time.Minute)
+	if fresh != " ｜ 评审 1 项等用户（#324）" {
+		t.Fatalf("刚进评审不提闲置、不催：%q", fresh)
+	}
+	idle := ReviewMarker(reviewTasksN(324, 69), 6, 30*time.Hour)
+	for _, want := range []string{" ｜ 评审 6 项等用户（", "#324 #69 等共 6 个", "最久 1 天没动"} {
+		if !strings.Contains(idle, want) {
+			t.Fatalf("缺少 %q：%s", want, idle)
+		}
+	}
+	if strings.Contains(idle, "已超 3 天") {
+		t.Fatalf("不到 3 天不该催：%s", idle)
+	}
+	stale := ReviewMarker(reviewTasksN(324), 1, ReviewStaleAfter)
+	for _, want := range []string{"最久 3 天没动", "已超 3 天", "点名一次", "确认卡"} {
+		if !strings.Contains(stale, want) {
+			t.Fatalf("缺少 %q：%s", want, stale)
+		}
+	}
+	if !strings.HasPrefix(stale, " ｜ ") || strings.Contains(stale, "\n") {
+		t.Fatalf("要能直接接在 tasks: 行后面，且不换行: %q", stale)
 	}
 }

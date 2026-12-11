@@ -233,12 +233,12 @@ func TestKickWindowsHolderTask(t *testing.T) {
 			t.Fatal(err)
 		}
 		f.cmds = nil
-		task, err := kickWindowsHolderTask(f.w)
+		k, err := kickWindowsHolderTask(testEnv(t), f.w, false)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if task != winHolderTaskName {
-			t.Fatalf("任务名不对: %s", task)
+		if k.Task != winHolderTaskName {
+			t.Fatalf("任务名不对: %s", k.Task)
 		}
 		if runs := runsOf(f, "/Run"); len(runs) != 1 || !strings.Contains(runs[0], winHolderTaskName) {
 			t.Fatalf("应只启动守护进程任务一次: %v", f.cmds)
@@ -251,18 +251,18 @@ func TestKickWindowsHolderTask(t *testing.T) {
 			t.Fatal(err)
 		}
 		f.cmds = nil
-		task, err := kickWindowsHolderTask(f.w)
+		k, err := kickWindowsHolderTask(testEnv(t), f.w, false)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if task != "RelayMeshHolder-HOST_alice" {
-			t.Fatalf("任务名不对: %s", task)
+		if k.Task != "RelayMeshHolder-HOST_alice" {
+			t.Fatalf("任务名不对: %s", k.Task)
 		}
 	})
 
 	t.Run("没装：返回「没有找到」且不启动任何东西", func(t *testing.T) {
 		f := newFakeWin(t, true)
-		_, err := kickWindowsHolderTask(f.w)
+		_, err := kickWindowsHolderTask(testEnv(t), f.w, true)
 		if !errors.Is(err, errNoHolderTask) {
 			t.Fatalf("应返回 errNoHolderTask，实际 %v", err)
 		}
@@ -278,9 +278,9 @@ func TestKickWindowsHolderTask(t *testing.T) {
 		}
 		f.failOn["schtasks /Run"] = errors.New("exit status 1")
 		f.outOn["schtasks /Run"] = "拒绝访问"
-		task, err := kickWindowsHolderTask(f.w)
-		if err == nil || task != winHolderTaskName || !strings.Contains(err.Error(), "拒绝访问") {
-			t.Fatalf("应带任务名与原因失败: %q %v", task, err)
+		k, err := kickWindowsHolderTask(testEnv(t), f.w, false)
+		if err == nil || k.Task != winHolderTaskName || !strings.Contains(err.Error(), "拒绝访问") {
+			t.Fatalf("应带任务名与原因失败: %q %v", k.Task, err)
 		}
 	})
 }

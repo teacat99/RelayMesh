@@ -147,6 +147,66 @@ func TestResolveWakeTemplateLayers(t *testing.T) {
 	check("清除会话模板后回到全局", "", "全局续聊", WakeLayerGlobal)
 }
 
+// WakeSessionOf（#410，Q360）：表单写明「留空时跟随的是哪一个会话」要的现状——标题取最近一条会话（与 %title 同源）、
+// 续聊 / 新开对话两格各自写没写；编号为空或查不到都不报错。
+func TestWakeSessionOf(t *testing.T) {
+	st := setupTestStore(t)
+	ctx := context.Background()
+	now := time.Now()
+
+	if got := st.WakeSessionOf(ctx, "  "); got != (WakeSession{}) {
+		t.Fatalf("编号为空应是零值：%+v", got)
+	}
+	// 没有任何痕迹的编号：不认识（可能写错了），两格都是「没写」
+	if got := st.WakeSessionOf(ctx, " wf-nope "); got != (WakeSession{WorkflowID: "wf-nope"}) {
+		t.Fatalf("不认识的编号：%+v", got)
+	}
+
+	for _, s := range []model.FeedbackSession{
+		{ID: "s-a1", WorkflowID: "wf-a", Title: "旧标题", Summary: "x", CreatedAt: now.Add(-2 * time.Hour), UpdatedAt: now.Add(-2 * time.Hour)},
+		{ID: "s-a2", WorkflowID: "wf-a", Title: " 新标题 ", Summary: "x", CreatedAt: now.Add(-time.Hour), UpdatedAt: now},
+		{ID: "s-b1", WorkflowID: "wf-b", Title: "另一个会话", Summary: "x", CreatedAt: now, UpdatedAt: now},
+	} {
+		if err := st.db.Create(&s).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 有会话、两格都没写
+	if got := st.WakeSessionOf(ctx, "wf-a"); got != (WakeSession{WorkflowID: "wf-a", Title: "新标题", Known: true}) {
+		t.Fatalf("有会话没写模板：%+v", got)
+	}
+	// 只写新开对话那一格：续聊仍是「没写」；别的会话不受影响
+	if _, _, err := st.SaveWakeTemplate(ctx, "wf-a", sessionprompt.KindNew, "接班 %workflow", "a", now); err != nil {
+		t.Fatal(err)
+	}
+	if got := st.WakeSessionOf(ctx, "wf-a"); got != (WakeSession{WorkflowID: "wf-a", Title: "新标题", Known: true, OwnNew: true}) {
+		t.Fatalf("只写了新开对话：%+v", got)
+	}
+	if got := st.WakeSessionOf(ctx, "wf-b"); got != (WakeSession{WorkflowID: "wf-b", Title: "另一个会话", Known: true}) {
+		t.Fatalf("别的会话不该被牵连：%+v", got)
+	}
+	// 只是空白的不算「写了」：经保存接口写入时空白会被规整成空；库里若躺着只有空白的旧数据，同样不算（与分层选用的判断一致）
+	if _, _, err := st.SaveWakeTemplate(ctx, "wf-b", sessionprompt.KindResume, "   ", "a", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.db.Save(&model.WorkflowPrompt{WorkflowID: "wf-b", WakeResume: " \n ", WakeNew: "\t"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if got := st.WakeSessionOf(ctx, "wf-b"); got.OwnResume || got.OwnNew || !got.Known {
+		t.Fatalf("空白不算写了（会话仍认得）：%+v", got)
+	}
+	if _, layer := st.ResolveWakeTemplate(ctx, sessionprompt.KindNew, "wf-b", "", true); layer != WakeLayerBuiltin {
+		t.Fatalf("只有空白的会话模板不该被选用：%s", layer)
+	}
+	// 会话被删光、但模板还在：仍然认得它（Known），标题为空
+	if _, _, err := st.SaveWakeTemplate(ctx, "wf-orphan", sessionprompt.KindResume, "继续 %workflow", "a", now); err != nil {
+		t.Fatal(err)
+	}
+	if got := st.WakeSessionOf(ctx, "wf-orphan"); got != (WakeSession{WorkflowID: "wf-orphan", Known: true, OwnResume: true}) {
+		t.Fatalf("只有模板、没有会话：%+v", got)
+	}
+}
+
 func TestGlobalWakeTemplatesTolerant(t *testing.T) {
 	st := setupTestStore(t)
 	ctx := context.Background()

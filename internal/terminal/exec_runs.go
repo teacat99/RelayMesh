@@ -149,6 +149,12 @@ func (s *ExecService) maintain(now time.Time) {
 			delete(s.lostWatch, id)
 		}
 	}
+	// 每天一次的历史清理：名额在锁里领取（与 sshBackend.maintain 的 reapAt 同一做法）。平时只有维护循环调这里，
+	// 但测试会直接调用、循环又在同时跑，没有这把锁就是对 pruneAt 的数据竞争；领过名额的调用者才去清。
+	pruneDue := now.After(s.pruneAt)
+	if pruneDue {
+		s.pruneAt = now.Add(24 * time.Hour)
+	}
 	s.mu.Unlock()
 	for _, id := range expired {
 		if lr := s.liveRun(id); lr != nil {
@@ -158,12 +164,18 @@ func (s *ExecService) maintain(now time.Time) {
 		}
 	}
 
-	if now.After(s.pruneAt) {
-		s.pruneAt = now.Add(24 * time.Hour)
-		if n, err := s.h.store.PruneTerminalRuns(s.h.ctx, now.Add(-execRetention)); err != nil {
+	if pruneDue {
+		keepDays := s.h.runRetentionDays(s.h.ctx)
+		if n, err := s.h.store.PruneTerminalRuns(s.h.ctx, now.Add(-time.Duration(keepDays)*24*time.Hour)); err != nil {
 			log.Printf("[terminal] 模型运行历史清理失败: %v", err)
 		} else if n > 0 {
-			log.Printf("[terminal] 已清理 %d 条超过 %d 天的模型运行记录", n, int(execRetention.Hours()/24))
+			log.Printf("[terminal] 已清理 %d 条超过 %d 天的模型运行记录", n, keepDays)
+		}
+		// 条数上限：按天清理之后再兜一层，防止短时间里大量运行把库撑大（只删已结束的最旧记录）。
+		if n, err := s.h.store.PruneTerminalRunsOverCap(s.h.ctx, s.h.opts.RunMax); err != nil {
+			log.Printf("[terminal] 模型运行记录按条数上限清理失败: %v", err)
+		} else if n > 0 {
+			log.Printf("[terminal] 模型运行记录超过 %d 条上限，已清理最旧的 %d 条已结束记录", s.h.opts.RunMax, n)
 		}
 	}
 }
@@ -431,7 +443,7 @@ func (s *ExecService) onRuns(a execPeer, m termproto.Runs) {
 
 		// 断线期间管理员可能已经收回授权 / 暂停，或有人请求过取消：现在补上。
 		if cancelBy == "" {
-			if host, err := s.h.store.GetTerminalHost(s.h.ctx, target); err == nil {
+			if host, err := s.h.hostRecord(s.h.ctx, target); err == nil {
 				switch {
 				case host == nil:
 					cancelBy = cancelHostRemoved
@@ -562,7 +574,8 @@ func (s *ExecService) MCPCredentialChanged(ctx context.Context, id uint, reason 
 		if rec.CredentialID != id {
 			continue
 		}
-		if cred != nil && credentialStillAllows(cred, rec.Target, now) {
+		// 用「有效副本」判定：授予了这把令牌的临时主机（只在内存里）也算它名单里的主机（#352）。
+		if cred != nil && credentialStillAllows(s.h.effectiveCredential(cred), rec.Target, now) {
 			continue
 		}
 		s.cancelRun(lr, cancelTokenChanged)
@@ -620,7 +633,7 @@ func (s *ExecService) Approve(ctx context.Context, runID, actor, ip string) (*mo
 		s.finalize(lr, model.RunDenied, e.Code, nil)
 		return nil, e
 	}
-	host, err := s.h.store.GetTerminalHost(ctx, target)
+	host, err := s.h.hostRecord(ctx, target)
 	if err != nil {
 		return nil, err
 	}
@@ -738,6 +751,12 @@ func (s *ExecService) SetPaused(ctx context.Context, scope, machine string, paus
 		s.h.audit.record(ctx, auditEvent{Event: event, Actor: actor, IP: ip, ActorKind: ActorHuman, Detail: "scope=all"})
 	case "host":
 		_, changed, err := s.h.store.SetTerminalHostModel(ctx, machine, store.HostModelUpdate{ModelPaused: &paused})
+		if errors.Is(err, store.ErrTerminalHostNotFound) {
+			// 临时主机的暂停开关在内存里（#352）。
+			if t, ok := s.h.temps.get(machine, s.h.now()); ok {
+				changed, err = t.Model.apply(store.HostModelUpdate{ModelPaused: &paused}), nil
+			}
+		}
 		if err != nil {
 			return err
 		}
@@ -757,6 +776,12 @@ func (s *ExecService) SetPaused(ctx context.Context, scope, machine string, paus
 // ModelSettings 修改一台主机的模型访问设置（G2 与执行模式）；收回授权时立即取消该主机上的模型运行。
 func (s *ExecService) ModelSettings(ctx context.Context, machine string, upd store.HostModelUpdate, actor, ip string) (*model.TerminalHost, error) {
 	host, changed, err := s.h.store.SetTerminalHostModel(ctx, machine, upd)
+	if errors.Is(err, store.ErrTerminalHostNotFound) {
+		// 库里没有：看是不是一台存活的临时主机，设置只放内存（#352）。
+		if t, ok := s.h.temps.get(machine, s.h.now()); ok {
+			return s.tempModelSettings(ctx, t, upd, actor, ip), nil
+		}
+	}
 	if err != nil {
 		return nil, err
 	}

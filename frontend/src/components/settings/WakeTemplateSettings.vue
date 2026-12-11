@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // 「唤醒词」全局覆盖（#232 / #233 D3，D-376）：Hub 在叫醒智能体时发给它的那段话，一共三类，每一类都能在这里改成自己的文字。
 // 优先级（谁在前谁生效）：启动器预设里自己写的正文 > 会话里的会话模板（仅续聊 / 新开对话）> 这里的全局覆盖 > 内置默认。
+// 它是设置「会话规范」页的第三个页签（#422 改进：原来夹在「会话提示词」页的下半部分）。
 // 全局覆盖随设置 JSON 的 wakeTemplates 字段同步到服务端；因为设置是整包同步、服务端遇到非法的 wakeTemplates 会拒收整份设置，
 // 所以保存前先用预览接口按服务端的同一套规则预检一次，不合格的不写进设置。
 import { reactive, watch } from 'vue'
@@ -103,7 +104,7 @@ function reset(kind: WakeKind) {
         <li><b class="text-foreground">唤醒词</b>是 Hub 叫醒智能体时发给它的那段话。下面三类各有一份内置默认，可以分别改成自己的文字；留空就用内置默认。</li>
         <li>
           优先级从高到低：<b class="text-foreground">启动器预设里自己写的正文</b> →
-          <b class="text-foreground">会话「常驻」弹窗里的会话模板</b>（只有续聊和新开对话有）→
+          <b class="text-foreground">会话「会话规范」弹窗「唤醒词」页签里的会话模板</b>（只有续聊和新开对话有）→
           <b class="text-foreground">这里的全局覆盖</b> → <b class="text-foreground">内置默认</b>。
         </li>
         <li>文字里用 <code class="px-1 rounded-xs bg-muted">%变量</code> 引用会话的现状（点变量按钮插入）：发出那一刻由 Hub 换成当时的真实值，不认识的 <code class="px-1 rounded-xs bg-muted">%xxx</code> 原样保留。</li>

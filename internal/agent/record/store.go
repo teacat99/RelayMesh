@@ -12,6 +12,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/teacat99/RelayMesh/v2/internal/recordcrypt"
 )
 
 // 默认容量与保留策略（均可通过 Options 调整）。
@@ -78,6 +80,20 @@ type Policy struct {
 	SessionBytes  int64
 	SessionLines  int64
 	HostBytes     int64
+
+	// Enc 非空表示此后新写入的记录事件必须用信封加密封存，只有持有对应私钥的 Hub 解得开（#329 第 2 期）。
+	// 服务端只能加严：本机没有「关闭加密」的开关，空值表示不要求加密（照旧写明文）。
+	Enc *recordcrypt.Recipient
+	// EncErr 非空表示服务端要求加密、但下发的接收方不可用（公钥格式无效）：此时暂停记录，绝不退回写明文。
+	EncErr string
+}
+
+// sameEnc 比较两个加密接收方（都为 nil 视为相同）。
+func sameEnc(a, b *recordcrypt.Recipient) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }
 
 // Store 管理一台主机上的全部会话记录。
@@ -264,6 +280,17 @@ func (s *Store) policyOff() bool {
 	return s.policy.Off
 }
 
+// encState 返回当前要求的加密接收方（返回副本）与「接收方不可用」的原因。
+func (s *Store) encState() (*recordcrypt.Recipient, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.policy.Enc == nil {
+		return nil, s.policy.EncErr
+	}
+	r := *s.policy.Enc
+	return &r, s.policy.EncErr
+}
+
 // SetPolicy 应用服务端策略。关闭录制会让正在录制的会话暂停（之后恢复时补缺口标记）；
 // 配额与保留期变严会立即触发一次清理。
 func (s *Store) SetPolicy(p Policy) {
@@ -279,6 +306,12 @@ func (s *Store) SetPolicy(p Policy) {
 	if prev.Off != p.Off {
 		for _, w := range ws {
 			w.setPolicyOff(p.Off)
+		}
+	}
+	if !sameEnc(prev.Enc, p.Enc) || prev.EncErr != p.EncErr {
+		enc, encErr := s.encState()
+		for _, w := range ws {
+			w.setEnc(enc, encErr)
 		}
 	}
 	if prev.SessionBytes != p.SessionBytes || prev.SessionLines != p.SessionLines {
@@ -318,6 +351,10 @@ func (s *Store) Begin(m Meta) (w *Writer, state string) {
 	s.mu.Lock()
 	s.live[m.SID] = wr
 	s.mu.Unlock()
+	// newWriter 取加密策略快照到登记进 live 之间若恰好来了新策略，SetPolicy 看不到这个写入器：登记之后再核对一次，
+	// 不一致就补发（setEnc 对没有变化的值是空操作）。
+	enc, encErr := s.encState()
+	wr.setEnc(enc, encErr)
 	return wr, StateOn
 }
 
@@ -472,6 +509,14 @@ func compressFile(path string, stop <-chan struct{}) error {
 		return nil // 已被配额清理或已压缩
 	}
 	defer in.Close()
+	// 加密分段不压缩：密文不可压缩，压缩只会白耗 CPU；而且读取路径把它当原样文件按偏移读取。
+	var magic [len(segMagicSealed)]byte
+	if _, err := io.ReadFull(in, magic[:]); err == nil && string(magic[:]) == segMagicSealed {
+		return nil
+	}
+	if _, err := in.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
 	dst := path + ".gz"
 	tmp := dst + ".tmp"
 	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)

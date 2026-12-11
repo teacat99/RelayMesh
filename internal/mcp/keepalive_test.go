@@ -2,6 +2,8 @@ package mcp
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -39,7 +41,7 @@ func submitReply(t *testing.T, srv *Server, id string) *model.FeedbackSession {
 // 用户在智能体休眠期间提交了回复：「最近一次空回执」的时刻要保留，界面才能继续显示「等待」并接着往下算；
 // 智能体取走回复之后才忘掉它。
 func TestKeepalive_SurvivesCompletionUntilConsumed(t *testing.T) {
-	srv := setupTestMCPServer(t)
+	srv := setupRealTimeMCPServer(t)
 	sess := newKeepaliveSession(t, srv, "wf-keepalive-survive")
 
 	srv.RecordKeepaliveResponse(sess.ID)
@@ -67,7 +69,7 @@ func TestKeepalive_SurvivesCompletionUntilConsumed(t *testing.T) {
 
 // 挂起超时 → 空回执：记下时刻。
 func TestKeepalive_RecordedOnEmptyReceipt(t *testing.T) {
-	srv := setupTestMCPServer(t)
+	srv := setupRealTimeMCPServer(t)
 	sess := newKeepaliveSession(t, srv, "wf-keepalive-empty")
 
 	if _, err := srv.waitForFeedback(context.Background(), sess.ID, 1); err != nil {
@@ -83,7 +85,7 @@ func TestKeepalive_RecordedOnEmptyReceipt(t *testing.T) {
 
 // 客户端中途断开（智能体放弃了这次长轮询）：同样算它离开，记下时刻。
 func TestKeepalive_RecordedWhenClientDisconnects(t *testing.T) {
-	srv := setupTestMCPServer(t)
+	srv := setupRealTimeMCPServer(t)
 	sess := newKeepaliveSession(t, srv, "wf-keepalive-cancel")
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -110,7 +112,7 @@ func TestKeepalive_RecordedWhenClientDisconnects(t *testing.T) {
 
 // 挂着等的时候用户回复了：智能体当场拿到回复，不属于「空回执」，不能留下空回执时刻。
 func TestKeepalive_NotRecordedWhenReplyDelivered(t *testing.T) {
-	srv := setupTestMCPServer(t)
+	srv := setupRealTimeMCPServer(t)
 	sess := newKeepaliveSession(t, srv, "wf-keepalive-delivered")
 
 	type result struct {
@@ -147,9 +149,90 @@ func TestKeepalive_NotRecordedWhenReplyDelivered(t *testing.T) {
 	}
 }
 
+// 回复早于「登记等待者」：会话从创建到挂起登记之间有一小段空窗，用户恰好在这时提交，通知因为没有等待者而落空。
+// 挂起登记之后必须复查库里的状态并当场交付；不复查，智能体就要白等到整段期限才拿到一份早已入库的回复
+// （压测里 8 路高输出叠在 Hub 上时，这个空窗被拉长到稳定撞上，探针调用卡住直到客户端超时）。
+func TestHoldFeedback_ReplyLandedBeforeWaiterRegistered(t *testing.T) {
+	srv := setupRealTimeMCPServer(t)
+	sess := newKeepaliveSession(t, srv, "wf-hold-early-reply")
+
+	done := submitReply(t, srv, sess.ID)
+	srv.NotifySessionCompleted(done) // 此刻还没有等待者，通知落空
+	if srv.HasActiveWaiter(sess.ID) {
+		t.Fatal("前提不成立：此刻不应已有等待者")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	type result struct {
+		out any
+		err error
+	}
+	resCh := make(chan result, 1)
+	go func() {
+		out, err := srv.waitForFeedback(ctx, sess.ID, 30)
+		resCh <- result{out, err}
+	}()
+	select {
+	case r := <-resCh:
+		if r.err != nil {
+			t.Fatalf("waitForFeedback: %v", r.err)
+		}
+		if !strings.Contains(fmt.Sprint(r.out), "收到") {
+			t.Fatalf("交付的应是早已入库的那条回复，实际：%v", r.out)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("回复早已入库，挂起却没有当场交付（白等到期限）")
+	}
+	if got := srv.GetLastKeepaliveTime(sess.ID); got != nil {
+		t.Fatalf("回复已当场交付，不应留下空回执时刻: %v", got)
+	}
+	if srv.HasActiveWaiter(sess.ID) {
+		t.Fatal("交付之后不应还有活跃等待者")
+	}
+	cur, err := srv.store.GetFeedbackSession(context.Background(), sess.ID)
+	if err != nil {
+		t.Fatalf("get session: %v", err)
+	}
+	if !cur.ConsumedByAI {
+		t.Fatal("当场交付后应标记为已被智能体取走")
+	}
+}
+
+// 同一个空窗里用户取消了这次会话：挂起同样要当场收场，而不是等到期限。
+func TestHoldFeedback_CancelledBeforeWaiterRegistered(t *testing.T) {
+	srv := setupRealTimeMCPServer(t)
+	sess := newKeepaliveSession(t, srv, "wf-hold-early-cancel")
+
+	cancelled, err := srv.store.CancelFeedbackSession(context.Background(), sess.ID)
+	if err != nil {
+		t.Fatalf("cancel session: %v", err)
+	}
+	srv.NotifySessionCompleted(cancelled) // 没有等待者，通知落空
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := srv.waitForFeedback(ctx, sess.ID, 30)
+		errCh <- err
+	}()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("waitForFeedback: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("会话早已取消，挂起却没有当场收场（白等到期限）")
+	}
+	if got := srv.GetLastKeepaliveTime(sess.ID); got != nil {
+		t.Fatalf("取消已当场交付，不应留下空回执时刻: %v", got)
+	}
+}
+
 // 新的长轮询开始时清掉旧的空回执时刻（此时界面显示的是「剩余」倒计时）。
 func TestKeepalive_ClearedWhenNewWaiterRegisters(t *testing.T) {
-	srv := setupTestMCPServer(t)
+	srv := setupRealTimeMCPServer(t)
 	srv.RecordKeepaliveResponse("sess-x")
 	ch := srv.registerSessionWaiter("sess-x", 5)
 	defer srv.unregisterSessionWaiter("sess-x", ch)
@@ -160,7 +243,7 @@ func TestKeepalive_ClearedWhenNewWaiterRegisters(t *testing.T) {
 
 // 内存里的记录会定期清理很久以前的条目，不随会话数无限增长。
 func TestKeepalive_PruneDropsStaleEntries(t *testing.T) {
-	srv := setupTestMCPServer(t)
+	srv := setupRealTimeMCPServer(t)
 	stale := time.Now().Add(-keepaliveRetention - time.Hour)
 	fresh := time.Now().Add(-time.Hour)
 

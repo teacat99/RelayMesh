@@ -3,6 +3,7 @@ package record
 import (
 	"bufio"
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/teacat99/RelayMesh/v2/internal/recordcrypt"
+	"github.com/teacat99/RelayMesh/v2/internal/termproto"
 )
 
 var errPaused = errors.New("record: paused")
@@ -50,6 +54,7 @@ const (
 	ctlName
 	ctlShrink
 	ctlPolicy
+	ctlEnc
 )
 
 type ctlReq struct {
@@ -60,6 +65,8 @@ type ctlReq struct {
 	code   *int
 	signal string
 	reason string
+	enc    *recordcrypt.Recipient // ctlEnc：要求的加密接收方（nil = 不要求）
+	encErr string                 // ctlEnc：接收方不可用的原因（非空 = 暂停记录）
 	done   chan struct{}
 }
 
@@ -127,6 +134,11 @@ type Writer struct {
 	gapBytes     int64
 	gaps         int
 	policyOff    bool
+	enc          *recordcrypt.Recipient // 要求的加密接收方；nil = 写明文
+	encErr       string                 // 非空：要求加密但接收方不可用，暂停记录
+	sealer       *recordcrypt.Sealer    // 当前分段的封装器；nil = 当前分段是明文（或没有打开的分段）
+	sealerKID    [recordcrypt.KIDLen]byte
+	sealBuf      []byte
 	autoPause    string
 	pauseReason  string
 	pauseDropped int64
@@ -166,8 +178,15 @@ func newWriter(st *Store, m Meta) (*Writer, error) {
 		cols:    m.Cols,
 		backoff: 2 * time.Second,
 	}
+	enc, encErr := st.encState()
+	w.enc = enc
 	w.stateV.Store(StateOn)
 	w.reasonV.Store("")
+	if encErr != "" { // 一开始就带着「接收方不可用」的策略：从暂停状态起步，恢复时补缺口标记
+		w.beginPause(GapEncPolicy)
+		w.encErr = encErr
+		w.updateState()
+	}
 	go w.run()
 	return w, nil
 }
@@ -270,6 +289,13 @@ func (w *Writer) setPolicyOff(off bool) {
 	}
 }
 
+// setEnc 更新加密策略（Store 使用）。对没有变化的值是空操作；格式变化时下一次写入会换新分段。
+func (w *Writer) setEnc(enc *recordcrypt.Recipient, encErr string) {
+	if w.alive() {
+		w.send(ctlReq{kind: ctlEnc, enc: enc, encErr: encErr}, time.Second)
+	}
+}
+
 // ctl 向写协程发送一个内部控制请求（Store 使用）。
 func (w *Writer) ctl(kind ctlKind, n int64) {
 	if w.alive() {
@@ -351,6 +377,8 @@ func (w *Writer) handleCtl(rq ctlReq) (stop bool) {
 		w.shrink(rq.n)
 	case ctlPolicy:
 		w.applyPolicy(rq.off, w.st.o.Now())
+	case ctlEnc:
+		w.applyEnc(rq.enc, rq.encErr, w.st.o.Now())
 	case ctlEnd:
 		w.finish(rq)
 		w.retire()
@@ -392,10 +420,14 @@ func (w *Writer) handle(it item) {
 	}
 }
 
-func (w *Writer) paused() bool { return w.policyOff || w.autoPause != "" }
+func (w *Writer) paused() bool { return w.policyOff || w.autoPause != "" || w.encErr != "" }
 
 // emit 写入一个事件；暂停期间丢弃并统计丢失的输出字节。
 func (w *Writer) emit(kind byte, at time.Time, payload []byte) {
+	if !w.paused() && w.f != nil && w.formatStale() {
+		// 加密策略变了：当前分段按旧格式封存，之后的内容进新格式的新分段（一个分段只用一种格式，绝不夹带明文）。
+		w.rollSegment(at)
+	}
 	if !w.paused() && w.f == nil {
 		_ = w.openSegment(at)
 	}
@@ -416,11 +448,29 @@ func (w *Writer) write(kind byte, at time.Time, payload []byte) {
 		dt = uint64(ms - w.lastEvMS)
 	}
 	w.scratch = AppendEvent(w.scratch[:0], kind, dt, payload)
-	if _, err := w.bw.Write(w.scratch); err != nil {
+	n := int64(len(w.scratch))
+	if w.enc != nil && w.sealer == nil {
+		// 不该发生（emit 已经按策略换过分段）：宁可当作写盘失败暂停，也不写明文。
+		w.failWrite(errors.New("record: encryption required but the open segment is not sealed"), at)
+		return
+	}
+	if w.sealer != nil {
+		w.sealBuf = w.sealer.AppendSeal(w.sealBuf[:0], w.scratch)
+		var lb [binary.MaxVarintLen32]byte
+		ln := binary.PutUvarint(lb[:], uint64(len(w.sealBuf)))
+		_, err := w.bw.Write(lb[:ln])
+		if err == nil {
+			_, err = w.bw.Write(w.sealBuf)
+		}
+		if err != nil {
+			w.failWrite(err, at)
+			return
+		}
+		n = int64(ln + len(w.sealBuf))
+	} else if _, err := w.bw.Write(w.scratch); err != nil {
 		w.failWrite(err, at)
 		return
 	}
-	n := int64(len(w.scratch))
 	w.segRaw += n
 	w.rawSum += n
 	w.rawTotal.Store(w.rawSum)
@@ -448,11 +498,28 @@ func (w *Writer) segLinesFull() bool {
 
 // openSegment 创建下一个分段文件并写入文件头与分段起点标记。
 func (w *Writer) openSegment(at time.Time) error {
+	if w.encErr != "" {
+		return errPaused // 要求加密但接收方不可用：什么分段都不开，更不能开一个明文分段
+	}
 	if w.diskLow() {
 		w.pauseAuto(GapDiskLow, at)
 		return errPaused
 	}
 	seq := w.nextSeq
+	// 先备好封装器再建文件：封装器建不出来（随机数源故障、公钥无效）就不留空文件，也不退回写明文。
+	var sealer *recordcrypt.Sealer
+	preamble := []byte(segMagic)
+	if w.enc != nil {
+		var err error
+		if sealer, err = recordcrypt.NewSealer(*w.enc, termproto.RecordSealContext(w.sid, seq)); err != nil {
+			w.failWrite(fmt.Errorf("record: cannot start sealed segment: %w", err), at)
+			return err
+		}
+		hdr := sealer.Header()
+		preamble = append(make([]byte, 0, sealedPreambleLen), segMagicSealed...)
+		preamble = binary.BigEndian.AppendUint16(preamble, uint16(len(hdr)))
+		preamble = append(preamble, hdr...)
+	}
 	f, err := os.OpenFile(filepath.Join(w.dir, segName(seq)), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		w.failWrite(err, at)
@@ -461,12 +528,16 @@ func (w *Writer) openSegment(at time.Time) error {
 	w.nextSeq++
 	w.f = f
 	w.bw = bufio.NewWriterSize(f, 64<<10)
-	if _, err := w.bw.WriteString(segMagic); err != nil {
+	w.sealer = sealer
+	if sealer != nil {
+		w.sealerKID = w.enc.KID
+	}
+	if _, err := w.bw.Write(preamble); err != nil {
 		w.failWrite(err, at)
 		return err
 	}
 	ms := at.UnixMilli()
-	w.segRaw = int64(len(segMagic))
+	w.segRaw = int64(len(preamble))
 	w.segLines = 0
 	w.rawSum += w.segRaw
 	w.lastEvMS = ms
@@ -495,7 +566,8 @@ func (w *Writer) closeSegment(at time.Time) {
 	ferr := w.bw.Flush()
 	cerr := w.f.Close()
 	path := w.f.Name()
-	w.f, w.bw = nil, nil
+	wasSealed := w.sealer != nil
+	w.f, w.bw, w.sealer = nil, nil, nil
 	w.dirty = false
 	if n := len(w.segs); n > 0 {
 		s := &w.segs[n-1]
@@ -509,7 +581,9 @@ func (w *Writer) closeSegment(at time.Time) {
 		w.failWrite(errors.Join(ferr, cerr), at)
 		return
 	}
-	w.st.enqueueCompress(path)
+	if !wasSealed { // 加密分段不压缩（密文不可压缩，事件在加密前已按需压缩过）
+		w.st.enqueueCompress(path)
+	}
 }
 
 func (w *Writer) flush(at time.Time) {
@@ -589,6 +663,8 @@ func (w *Writer) dropOldest() {
 func (w *Writer) updateState() {
 	state, reason := StateOn, ""
 	switch {
+	case w.encErr != "": // 最可操作的原因排在最前：Hub 下发的公钥不可用
+		state, reason = StateError, GapEncPolicy
 	case w.autoPause == GapWriteError:
 		state, reason = StateError, GapWriteError
 	case w.policyOff:
@@ -630,6 +706,38 @@ func (w *Writer) applyPolicy(off bool, at time.Time) {
 	w.maybeResume(at)
 }
 
+// formatStale 报告当前打开的分段的格式是否已经和加密策略不符。
+func (w *Writer) formatStale() bool {
+	if w.enc == nil {
+		return w.sealer != nil
+	}
+	return w.sealer == nil || w.sealerKID != w.enc.KID
+}
+
+// applyEnc 应用新的加密策略。格式的切换不在这里做：下一次写入时 emit 发现分段格式过期会换新分段。
+// 接收方不可用时暂停记录（绝不退回明文）；之后拿到有效接收方时恢复，并补缺口标记。
+func (w *Writer) applyEnc(enc *recordcrypt.Recipient, encErr string, at time.Time) {
+	if sameEnc(enc, w.enc) && encErr == w.encErr {
+		return
+	}
+	if enc != nil {
+		cp := *enc
+		enc = &cp
+	}
+	w.enc = enc
+	prevErr := w.encErr
+	if encErr != "" && prevErr == "" {
+		// beginPause 要在 encErr 生效之前调用：它只记录「第一个」暂停原因，生效之后 paused() 已经为真。
+		w.flush(at)
+		w.beginPause(GapEncPolicy)
+	}
+	w.encErr = encErr
+	w.updateState()
+	if encErr == "" && prevErr != "" {
+		w.maybeResume(at)
+	}
+}
+
 // maybeResume 在所有暂停原因都消除后恢复录制，并在记录里补一个缺口标记。
 func (w *Writer) maybeResume(at time.Time) {
 	if w.paused() {
@@ -660,7 +768,7 @@ func (w *Writer) failWrite(err error, at time.Time) {
 	w.logRate("记录写入失败（将重试）: %v", err)
 	if w.f != nil {
 		_ = w.f.Close()
-		w.f, w.bw = nil, nil
+		w.f, w.bw, w.sealer = nil, nil, nil
 		if n := len(w.segs); n > 0 && !w.segs[n-1].sealed {
 			s := &w.segs[n-1]
 			s.sealed, s.raw, s.t1 = true, w.segRaw, w.lastEvMS
@@ -710,6 +818,10 @@ func (w *Writer) tick() {
 	}
 	if w.autoPause == GapWriteError && !now.Before(w.retryAt) {
 		w.autoPause = ""
+		if w.encErr != "" { // 写盘重试的前提没有了：仍在等有效的加密接收方
+			w.updateState()
+			return
+		}
 		if err := w.openSegment(now); err == nil {
 			w.backoff = 2 * time.Second
 			w.updateState()

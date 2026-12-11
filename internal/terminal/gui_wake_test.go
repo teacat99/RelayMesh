@@ -766,7 +766,7 @@ func TestGuiWake_RunSurvivesTheCallerGoingAway(t *testing.T) {
 		if o.err != nil || o.res == nil || o.res.Outcome != termproto.GuiOutcomeSent {
 			t.Fatalf("调用方走了也该拿到主机的应答: %+v %v", o.res, o.err)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(slowMachineWait):
 		t.Fatal("运行没有结束")
 	}
 	rows := g.guiAudits(t, EvGuiWakeRun)
@@ -808,6 +808,11 @@ func TestGuiWake_FallbackOnlyWhenNothingWasClickedAndOnlyWhenAsked(t *testing.T)
 			res := g.mustRun(t, guiWF, "resume", tc.fallback)
 			if res.Outcome != tc.wantOutcome {
 				t.Fatalf("结果不对: %+v", res)
+			}
+			// 回退的 CLI 运行经 WebSocket 异步送达假主机：Run 返回时假主机未必已记下（负载高时会晚几十毫秒），
+			// 所以期望有运行的用例要等它到；期望 0 次的没有可等的，立刻核对（只会漏掉「迟到的一次」，不会误报）。
+			if tc.wantCLIRuns > 0 {
+				eventually(t, 2*time.Second, "假主机收到回退的 CLI 运行", func() bool { return g.sim.runCount() >= tc.wantCLIRuns })
 			}
 			if n := g.sim.runCount(); n != tc.wantCLIRuns {
 				t.Fatalf("CLI 唤醒应运行 %d 次，实际 %d 次", tc.wantCLIRuns, n)
@@ -865,9 +870,11 @@ func TestGuiWake_RequestNeverWrittenIsNotSentAndMayFallBack(t *testing.T) {
 	if n := g.gs.count(); n != 0 {
 		t.Fatalf("请求没写出去，主机不该收到: %d", n)
 	}
-	if res.Fallback == nil || !res.Fallback.OK || g.sim.runCount() != 1 {
-		t.Fatalf("没发出就该回退到 CLI 唤醒: %+v / %d", res.Fallback, g.sim.runCount())
+	if res.Fallback == nil || !res.Fallback.OK {
+		t.Fatalf("没发出就该回退到 CLI 唤醒: %+v", res.Fallback)
 	}
+	// 运行经 WebSocket 异步送达假主机，要等它到（见上一个用例的同类说明）。
+	eventually(t, 2*time.Second, "假主机收到回退的 CLI 运行", func() bool { return g.sim.runCount() == 1 })
 }
 
 // ---------- 结果不确定 ----------
@@ -1282,7 +1289,7 @@ func TestGuiWake_OneActionPerWorkflowAndPerHost(t *testing.T) {
 		if o.err != nil || o.res.Outcome != termproto.GuiOutcomeSent {
 			t.Fatalf("第一个动作应已完成: %+v %v", o.res, o.err)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(slowMachineWait):
 		t.Fatal("第一个动作没有结束")
 	}
 
@@ -1353,6 +1360,190 @@ func TestGuiWake_ProbeAnsweredWithSentIsAFailedProbe(t *testing.T) {
 	}
 	if rows := g.guiAudits(t, EvGuiWakeProbe); len(rows) != 1 || rows[0].Result != ResultFail {
 		t.Fatalf("失败的探查应记 fail: %+v", rows)
+	}
+}
+
+// guiReadySnapshot 是一份「在 repo 下新建会话样样就绪」的窗口快照（Level 1 的 Agent 报的）。
+func guiReadySnapshot(repo string) *termproto.GuiProbe {
+	return &termproto.GuiProbe{
+		Reachable: true, Browser: "Chrome/148.0.0.0", Pages: 1, Selectors: "test-1", Level: 1, RowsTotal: 3, Running: 1,
+		Checks: []termproto.GuiCheck{
+			{Name: "sidebar", Want: "1", Got: 1, OK: true},
+			{Name: "selected", Want: "<=1", Got: 0, OK: true},
+			{Name: "foreground_draft", Want: "0", Got: 0, OK: true},
+			{Name: "orphan_editors", Want: "0", Got: 0, OK: true},
+		},
+		Repos: []termproto.GuiProbeRepo{{Repo: repo, Rows: 3, NewAgents: 1, NewEnabled: 1}}, ReposTotal: 1,
+	}
+}
+
+// 探查时给了 repo：Hub 在拿到的快照上评估「在这个仓库下新建会话」的就绪度（#320 阶段 1）；repo 只在 Hub 里用，不发给 Agent；
+// 没给 repo 就没有就绪度（保持原来的探查行为）。
+func TestGuiWake_ProbeWithRepoReportsNewReadiness(t *testing.T) {
+	g := newGuiFixture(t)
+	ctx := context.Background()
+	g.gs.on(guiAnswer(termproto.GuiRes{Outcome: termproto.GuiOutcomeRead, Probe: guiReadySnapshot(guiRepoTest)}))
+	next := func() { g.env.clock.Advance(guiProbeMinInterval + time.Second) }
+
+	res, err := g.svc.ProbeFor(ctx, g.a.code, "", "", guiWho)
+	if err != nil || res.Readiness != nil || res.Probe == nil {
+		t.Fatalf("没给 repo 不该有就绪度：%+v %v", res, err)
+	}
+	next()
+
+	res, err = g.svc.ProbeFor(ctx, g.a.code, "", " "+guiRepoTest+" ", guiWho) // 首尾空白与 Probe 的其他参数一样被修剪
+	if err != nil || res.Readiness == nil {
+		t.Fatalf("给了 repo 应当有就绪度：%+v %v", res, err)
+	}
+	if r := res.Readiness; !r.Ready || r.Repo != guiRepoTest || r.Code != "" || r.Level != 1 || r.Rows != 3 || r.Run != 1 || len(r.Items) != 9 {
+		t.Fatalf("样样就绪的快照：%+v", r)
+	}
+	reqs := g.gs.requests()
+	if last := reqs[len(reqs)-1]; last.Op != termproto.GuiOpProbe || last.Repo != "" || last.Conv != "" || last.Text != "" {
+		t.Fatalf("repo 只在 Hub 里评估，不该发给 Agent：%+v", last)
+	}
+	next()
+
+	// 快照里没有这个仓库分组：红灯，错误码就是 new 此刻会返回的
+	res, err = g.svc.ProbeFor(ctx, g.a.code, "", "repo:github.com/someone/else", guiWho)
+	if err != nil || res.Readiness == nil || res.Readiness.Ready || res.Readiness.FirstFail() == nil || res.Readiness.FirstFail().Code != termproto.GuiErrRepoNotFound {
+		t.Fatalf("没有这个分组应当是 repo_not_found：%+v %v", res.Readiness, err)
+	}
+	next()
+
+	// 失败的探查带着快照（例如窗口里有对话框）：用那份快照评估，探查本身仍按失败记
+	snap := guiReadySnapshot(guiRepoTest)
+	snap.Blockers = 1
+	g.gs.on(guiAnswer(termproto.GuiRes{Outcome: termproto.GuiOutcomeNotSent, Code: termproto.GuiErrBlockedDialog, Msg: "有对话框", Probe: snap}))
+	res, err = g.svc.ProbeFor(ctx, g.a.code, "", guiRepoTest, guiWho)
+	if err != nil || res.Outcome != termproto.GuiOutcomeNotSent || res.Readiness == nil || res.Readiness.FirstFail() == nil || res.Readiness.FirstFail().Code != termproto.GuiErrBlockedDialog {
+		t.Fatalf("失败结果里的快照也要评估：%+v %+v %v", res, res.Readiness, err)
+	}
+	next()
+
+	// 没有快照的失败（本机没开 GUI 唤醒）：整次评估记为「探查没成功」，一项也不评
+	g.gs.on(guiAnswer(termproto.GuiRes{Outcome: termproto.GuiOutcomeNotSent, Code: termproto.GuiErrDisabled, Msg: "gui-wake.json 不存在"}))
+	res, err = g.svc.ProbeFor(ctx, g.a.code, "", guiRepoTest, guiWho)
+	if err != nil || res.Readiness == nil || res.Readiness.Ready || res.Readiness.Code != termproto.GuiErrDisabled || len(res.Readiness.Items) != 9 {
+		t.Fatalf("探查没成功：%+v %v", res.Readiness, err)
+	}
+	for _, it := range res.Readiness.Items {
+		if it.State != termproto.ReadyUnknown {
+			t.Errorf("探查没成功时每一项都该是 unknown：%+v", it)
+		}
+	}
+}
+
+// 没有发出去的结果带「你要做什么」（按错误码查表，与网页、命令行共用同一份文字）；已发送、结果不确定与只读成功的没有这一项。
+func TestGuiWake_ResultAdviceOnlyForNotSent(t *testing.T) {
+	g := newGuiFixture(t)
+	ctx := context.Background()
+	next := func() { g.env.clock.Advance(guiProbeMinInterval + time.Second) }
+
+	g.gs.on(guiAnswer(termproto.GuiRes{Outcome: termproto.GuiOutcomeNotSent, Code: termproto.GuiErrNoEndpoint, Msg: "连不上 127.0.0.1:9222"}))
+	res, err := g.svc.Probe(ctx, g.a.code, "", guiWho)
+	if err != nil || res.Outcome != termproto.GuiOutcomeNotSent {
+		t.Fatalf("准备：%+v %v", res, err)
+	}
+	if want := termproto.GuiAdvice(termproto.GuiErrNoEndpoint); want == "" || res.Advice != want {
+		t.Fatalf("没发出去的结果应带这个错误码的建议：%q，想要 %q", res.Advice, want)
+	}
+	next()
+
+	// 没有建议的码（调用方写错了请求）：不编一句
+	g.gs.on(guiAnswer(termproto.GuiRes{Outcome: termproto.GuiOutcomeNotSent, Code: termproto.GuiErrBadRequest, Msg: "x"}))
+	if res, err = g.svc.Probe(ctx, g.a.code, "", guiWho); err != nil || res.Advice != "" {
+		t.Fatalf("没有建议的码不该有建议：%+v %v", res, err)
+	}
+	next()
+
+	// 只读成功：没有可做的事
+	g.gs.on(guiAnswer(termproto.GuiRes{Outcome: termproto.GuiOutcomeRead, Probe: guiReadySnapshot(guiRepoTest)}))
+	if res, err = g.svc.Probe(ctx, g.a.code, "", guiWho); err != nil || res.Advice != "" {
+		t.Fatalf("只读成功不该带建议：%+v %v", res, err)
+	}
+
+	// 其余结果按表判断：已发送、结果不确定（那里有更长的专门说法：不要重试）与没有错误码的都不带
+	for _, c := range []struct {
+		name string
+		res  termproto.GuiRes
+		want string
+	}{
+		{"没发出去", termproto.GuiRes{Outcome: termproto.GuiOutcomeNotSent, Code: termproto.GuiErrBlockedDialog}, termproto.GuiAdvice(termproto.GuiErrBlockedDialog)},
+		{"结果不确定", termproto.GuiRes{Outcome: termproto.GuiOutcomeUnknown, Code: termproto.GuiErrOutcomeUnknown}, ""},
+		{"已发送", termproto.GuiRes{Outcome: termproto.GuiOutcomeSent, Code: termproto.GuiErrBlockedDialog}, ""},
+		{"没发出去但没有错误码", termproto.GuiRes{Outcome: termproto.GuiOutcomeNotSent}, ""},
+	} {
+		if got := guiResultOf("resume", g.a.code, c.res).Advice; got != c.want {
+			t.Errorf("%s：建议 %q，想要 %q", c.name, got, c.want)
+		}
+	}
+
+	// JSON：advice 缺省不出现（前端按可选字段读）
+	b, _ := json.Marshal(res)
+	if strings.Contains(string(b), `"advice"`) {
+		t.Errorf("没有建议时 JSON 里不该有 advice：%s", b)
+	}
+}
+
+func TestGuiWake_ProbeRejectsBadRepoArguments(t *testing.T) {
+	g := newGuiFixture(t)
+	ctx := context.Background()
+	for name, repo := range map[string]string{
+		"不是 repo: 开头": "github.com/owner/name",
+		"带空白":         "repo:github.com/owner/na me",
+		"太长":          "repo:" + strings.Repeat("a", termproto.MaxGuiRepoBytes),
+	} {
+		_, err := g.svc.ProbeFor(ctx, g.a.code, "", repo, guiWho)
+		if err == nil {
+			t.Errorf("%s：repo 写法不对应当被拒绝", name)
+			continue
+		}
+		wantGuiRefusal(t, err, guiCodeBadRequest, http.StatusBadRequest)
+	}
+	_, err := g.svc.ProbeFor(ctx, g.a.code, guiConvA, guiRepoTest, guiWho)
+	wantGuiRefusal(t, err, guiCodeBadRequest, http.StatusBadRequest) // 就绪度看整个窗口，不能限定某个会话
+	if n := g.gs.count(); n != 0 {
+		t.Fatalf("被拒绝的请求不该到达主机：%d", n)
+	}
+}
+
+// REST：登录即可探查；给了 repo 的结果里有 readiness，写错的 repo 是 400；readiness 的 JSON 形状是前端依赖的契约。
+func TestGuiWake_ProbeRESTCarriesReadiness(t *testing.T) {
+	g := newGuiFixture(t)
+	g.gs.on(guiAnswer(termproto.GuiRes{Outcome: termproto.GuiOutcomeRead, Probe: guiReadySnapshot(guiRepoTest)}))
+	login := []string{"Authorization", humanAuth(testUser)}
+
+	if r := g.env.call("POST", guiPath+"/probe", map[string]any{"host": g.a.code, "repo": guiRepoTest}); r.Status != http.StatusUnauthorized {
+		t.Fatalf("没登录不能探查：%d %s", r.Status, r.Raw)
+	}
+	r := g.env.call("POST", guiPath+"/probe", map[string]any{"host": g.a.code, "repo": guiRepoTest}, login...)
+	if r.Status != 200 {
+		t.Fatalf("REST 探查：%d %s", r.Status, r.Raw)
+	}
+	res, _ := r.Body["result"].(map[string]any)
+	rd, _ := res["readiness"].(map[string]any)
+	items, _ := rd["items"].([]any)
+	if rd["ready"] != true || rd["repo"] != guiRepoTest || rd["level"] != float64(1) || len(items) != 9 {
+		t.Fatalf("readiness 的形状：%s", r.Raw)
+	}
+	first, _ := items[0].(map[string]any)
+	if first["id"] != termproto.ReadyEndpoint || first["state"] != termproto.ReadyOK {
+		t.Fatalf("第一项应是 endpoint / ok：%v", first)
+	}
+	if _, has := res["probe"]; !has {
+		t.Fatalf("探查结果本身不该因为带了 repo 而少了快照：%s", r.Raw)
+	}
+
+	g.env.clock.Advance(guiProbeMinInterval + time.Second)
+	r = g.env.call("POST", guiPath+"/probe", map[string]any{"host": g.a.code}, login...)
+	if res, _ := r.Body["result"].(map[string]any); r.Status != 200 || res["readiness"] != nil {
+		t.Fatalf("不带 repo 就没有 readiness：%d %s", r.Status, r.Raw)
+	}
+
+	r = g.env.call("POST", guiPath+"/probe", map[string]any{"host": g.a.code, "repo": "not-a-repo"}, login...)
+	if r.Status != http.StatusBadRequest || r.str("code") != guiCodeBadRequest {
+		t.Fatalf("写错的 repo：%d %s", r.Status, r.Raw)
 	}
 }
 
@@ -2013,7 +2204,7 @@ func TestGuiWake_AProbeInFlightOccupiesTheHost(t *testing.T) {
 		if err != nil {
 			t.Fatalf("探查应成功: %v", err)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(slowMachineWait):
 		t.Fatal("探查没有结束")
 	}
 	if res := g.mustRun(t, guiWF, "resume", false); res.Outcome != termproto.GuiOutcomeSent {
@@ -2046,7 +2237,7 @@ func TestGuiWake_ProbeSurvivesTheCallerGoingAway(t *testing.T) {
 		if o.err != nil || o.res == nil || o.res.Outcome != termproto.GuiOutcomeRead {
 			t.Fatalf("调用方走了也该拿到主机的应答: %+v %v", o.res, o.err)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(slowMachineWait):
 		t.Fatal("探查没有结束")
 	}
 	if rows := g.guiAudits(t, EvGuiWakeProbe); len(rows) != 1 || rows[0].Result != ResultOK {
@@ -2072,7 +2263,7 @@ func TestGuiCall_ADuplicateAnswerNeverBlocksTheReadLoop(t *testing.T) {
 	}()
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
+	case <-time.After(slowMachineWait):
 		t.Fatal("重复的应答把读循环堵住了")
 	}
 }

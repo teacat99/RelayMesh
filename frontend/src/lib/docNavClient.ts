@@ -2,13 +2,17 @@
 import type { Router } from 'vue-router'
 import { projectsApi } from '../api/projects'
 import { createOwnerResolver, openDocWith, type DocTarget } from './docNav'
+import { workBoardFeed } from './workBoardFeed'
 
 // 归属项目的名字：跟着解析顺手记下，只给提示用，不参与路由判断。
 const ownerNames = new Map<string, string>()
 
 /** 工作流 → 所属项目（0 = 没有归属）；缓存与失败退回老页的规则见 createOwnerResolver。 */
 export const ownerProjects = createOwnerResolver(async workflowId => {
-  const p = await projectsApi.ofWorkflow(workflowId)
+  const { project: p, boardKey } = await projectsApi.ofWorkflowWithBoard(workflowId)
+  // 顺手告诉会话页的任务清单缓存这个工作流落在哪张任务板上（#365 S2）：会话页头部每次切换都会查，
+  // 清单请求之前就知道板，同板切换才能一个清单请求都不发。
+  workBoardFeed.noteBoard(workflowId, boardKey)
   if (!p || p.id <= 0 || p.archived_at) {
     ownerNames.delete(workflowId)
     return 0

@@ -46,7 +46,6 @@ const (
 	execCancelWait     = 8 * time.Second
 	execHubMaxActive   = 128
 	execHubMaxAwaiting = 32
-	execRetention      = 30 * 24 * time.Hour
 	execLostGrace      = 15 * time.Second
 	execMaxLabel       = 256
 )
@@ -101,7 +100,7 @@ type ExecService struct {
 
 	idemMu  sync.Mutex
 	bus     *execBus
-	pruneAt time.Time
+	pruneAt time.Time // 下一次历史清理的时刻；受 mu 保护（maintain 里领名额）
 
 	// endHook 是运行终结通知的接收方（见 SetRunEndHook）；nil 表示没有接线。
 	endHook atomic.Pointer[func(RunEndEvent)]
@@ -293,13 +292,15 @@ func effectiveMode(hostMode, tokenCap string) string {
 
 // callerHosts 返回此令牌「看得见」的主机：已启用且在令牌白名单内。无权访问的主机对它等同不存在。
 func (s *ExecService) callerHosts(ctx context.Context, c termexec.Caller) ([]model.TerminalHost, error) {
-	recs, err := s.h.store.ListTerminalHosts(ctx)
+	// 库里的持久主机 + 存活的临时主机（#352）；令牌的名单判定同时看库内名单与内存里的临时授权。
+	recs, err := s.h.hostRecords(ctx)
 	if err != nil {
 		return nil, err
 	}
+	cred := s.h.effectiveCredential(c.Credential)
 	out := recs[:0]
 	for _, r := range recs {
-		if r.Status == termproto.HostStatusEnabled && c.Credential.AllowsTerminalHost(r.MachineCode) {
+		if r.Status == termproto.HostStatusEnabled && cred.AllowsTerminalHost(r.MachineCode) {
 			out = append(out, r)
 		}
 	}
@@ -703,6 +704,8 @@ func (s *ExecService) Exec(ctx context.Context, c termexec.Caller, req termexec.
 		rec:  rec,
 		frame: termproto.Run{
 			T: termproto.TRun, ID: runID, Cmd: cmd, Shell: shell, Cwd: cwd, TimeoutSec: timeout,
+			KillGraceMS: clampInt(req.KillGraceSeconds, 0, termproto.MaxRunKillGraceMS/1000) * 1000,
+			StatsSec:    clampInt(req.StatsSeconds, 0, termproto.MaxRunStatsSec),
 		},
 	}
 	if mode == model.TerminalModeApprove {

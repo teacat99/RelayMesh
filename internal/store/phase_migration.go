@@ -23,10 +23,22 @@ import (
 // 回滚时 deploy-direct 自带的数据库备份会一并恢复，这里不另存备份。
 
 // serverInstructionSectionMigrations 是存量服务指引里「逐字相同才替换」的整节迁移表：
-// 阶段流转（v1.7，五段式 → 三段式）与全模式不可逆操作底线（#217，L2 在异步对话里改发确认卡）。
+// 阶段流转（v1.7，五段式 → 三段式）、全模式不可逆操作底线（#217，L2 在异步对话里改发确认卡）
+// 与交互沟通契约（#356，决策走确认卡 / 小需求当场答复 / 有未完成任务不提前收尾；旧文有两种写法，都认）；
+// #373 又把第 3、4 条改成与对话模式无关的写法（同步专属的话收成一句指针），#373 之前的写法各登记一行；
+// #386 把第 6 条（场景模式与内置规范）改成按对话模式分流的一句，#386 之前的写法登记一行。
+//
+// 每一行都直接指向「当前写法」，不串联：不管存着的是哪一代旧文，一次替换就到位；
+// 所以新增一代写法时，旧各代的行不用动，只需把「新写法之前的那一版」登记成新的旧文、追加一行。
+// 前提（有测试守着）：任何一代旧文都不是当前写法的子串，否则重复迁移会把文本越替越长。
 var serverInstructionSectionMigrations = []struct{ legacy, current string }{
 	{phaseSectionLegacy, phaseSection},
+	{phaseSectionPre373, phaseSection},
 	{irreversibleSectionLegacy, irreversibleSection},
+	{communicationSectionLegacyV0, communicationSection},
+	{communicationSectionLegacy, communicationSection},
+	{communicationSectionPre373, communicationSection},
+	{scenarioSectionPre386, scenarioSection},
 }
 
 // migrateServerInstructions 把存量服务指引里逐字相同的旧章节换成新写法（见 serverInstructionSectionMigrations）。

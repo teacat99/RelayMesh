@@ -7,7 +7,7 @@ import { toast } from 'vue-sonner'
 import ConfirmChoice from '../confirms/ConfirmChoice.vue'
 import { confirmErrorMessage } from '../../api/confirms'
 import type { DecisionCard } from '@/lib/docDecisions'
-import { decisionAnswerable, decisionAnswerText, optionLabel, recommendedIds, type DocDecisionView } from '@/lib/confirms'
+import { decisionAnswerable, decisionAnswerText, decisionNoteAllowed, optionLabel, recommendedIds, type DocDecisionView } from '@/lib/confirms'
 import { clearLocalDraft, draftScopes } from '@/lib/localDraft'
 import { useProjectDocStore } from '@/stores/projectDocs'
 
@@ -118,7 +118,7 @@ async function adopt() {
       <ConfirmChoice
         :options="card.options"
         :multi="!!card.multi"
-        :allow-note="!!card.note"
+        :allow-note="decisionNoteAllowed(view, card)"
         :risk="risk"
         :default-option="card.default"
         :busy="busy"

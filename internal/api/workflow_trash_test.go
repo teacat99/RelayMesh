@@ -197,9 +197,11 @@ func TestTrashAPI_BlockedWhenNotArchived(t *testing.T) {
 	e := newCfEnv(t)
 	const wf = "wf-trash-blocked"
 	e.archivedWorkflow(t, wf)
-	if _, err := e.srv.store.CreateFeedbackSession(context.Background(), store.CreateSessionInput{
-		WorkflowID: wf, ProjectDirectory: "/tmp/trash-api", Title: "新一轮", Summary: "还没归档",
-	}); err != nil {
+	// 同一个编号下既有已归档、又有没归档的行：#322 之前「归档之后智能体又汇报」会产生（旧数据里仍可能有）；
+	// 现在用这个编号开新会话会把已归档的整体让位、不再产生这种形状，所以直接写库造出它。
+	if err := e.srv.store.DB().Create(&model.FeedbackSession{
+		ID: "sess-legacy-mixed", WorkflowID: wf, ProjectDirectory: "/tmp/trash-api", Title: "新一轮", Summary: "还没归档", Status: "completed",
+	}).Error; err != nil {
 		t.Fatal(err)
 	}
 

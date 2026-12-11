@@ -224,7 +224,8 @@ func (c *common) resolve(env Env, interactive bool) (resolved, error) {
 	if !c.temp {
 		r.record = c.recordFlags.options(r.dataDir)
 	}
-	// 临时身份同样不支持模型执行（没有可信的落盘位置，机器码也随进程消失）；一票否决照常生效。
+	// 临时身份的模型执行输出不放 --data-dir（那里什么都不写）：这里先不给目录，cmdRun 在真正运行时才为它建一个
+	// 随进程消失的私有临时目录（applyTempRunsDir，#352）；一票否决照常生效。resolve 保持纯函数，不在这里碰磁盘。
 	r.exec = c.execFlags.options(r.dataDir, !c.temp)
 	r.files = c.fileFlags.options()
 	if err := c.sshFlags.validate(); err != nil {

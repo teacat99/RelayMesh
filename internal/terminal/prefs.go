@@ -58,7 +58,14 @@ type PrefsLimits struct {
 	FixedColsMax      int `json:"fixed_cols_max"`
 	RecordMaxLinesMin int `json:"record_max_lines_min"`
 	RecordMaxLinesMax int `json:"record_max_lines_max"`
-	// 终端启动器预设：数量与各字段的最大长度（按字符数）。
+	// 保留天数的取值范围（#363）：终端记录 0（不额外限制）或 RecordDaysMin~RecordDaysMax；模型运行记录 RunDaysMin~RunDaysMax；
+	// PruneDaysMax 是手动清理「多少天前」的上限。旧版 Hub 没有这几项——界面据此判断这台 Hub 认不认识可编辑的保留天数。
+	RecordDaysMin int `json:"record_days_min"`
+	RecordDaysMax int `json:"record_days_max"`
+	RunDaysMin    int `json:"run_days_min"`
+	RunDaysMax    int `json:"run_days_max"`
+	PruneDaysMax  int `json:"prune_days_max"`
+	// 终端启动器预设：数量的安全阀（#399，平时界面不显示额度，只在顶到它时提示）与各字段的最大长度（按字符数）。
 	LauncherMax        int `json:"launcher_max"`
 	LauncherNameMax    int `json:"launcher_name_max"`
 	LauncherDirMax     int `json:"launcher_dir_max"`
@@ -75,6 +82,22 @@ type PrefsLimits struct {
 	// LauncherRunMaxMinutes 是预设「最长运行时间」（#141）的上限，也是没填时的默认值（分钟）：平台单次运行上限 7 天；下限固定 1 分钟。
 	// 旧版 Hub 没有这一项——界面据此决定要不要显示这个输入框。
 	LauncherRunMaxMinutes int `json:"launcher_run_max_minutes"`
+	// 「智能体发起的运行」四项频率限额的取值范围（#385；间隔以秒计）。没有「不限」这一档，所以下限都大于 0。
+	// 旧版 Hub 没有这几项——界面据此判断这台 Hub 认不认识这一小节。
+	AgentRunConcurrentMin int `json:"agent_run_concurrent_min"`
+	AgentRunConcurrentMax int `json:"agent_run_concurrent_max"`
+	AgentRunPerHourMin    int `json:"agent_run_per_hour_min"`
+	AgentRunPerHourMax    int `json:"agent_run_per_hour_max"`
+	AgentRunPerDayMin     int `json:"agent_run_per_day_min"`
+	AgentRunPerDayMax     int `json:"agent_run_per_day_max"`
+	AgentRunGapSecondsMin int `json:"agent_run_gap_seconds_min"`
+	AgentRunGapSecondsMax int `json:"agent_run_gap_seconds_max"`
+	// GUI 唤醒每日次数与自动续跑次数的取值范围（#385 追加，Q325 选 b）；同样没有「不限」这一档。
+	// 旧版 Hub 没有这几项——界面据此判断这台 Hub 认不认识这两个可调项。
+	GuiWakeDailyMin    int `json:"gui_wake_daily_min"`
+	GuiWakeDailyMax    int `json:"gui_wake_daily_max"`
+	AutoResumeCountMin int `json:"auto_resume_count_min"`
+	AutoResumeCountMax int `json:"auto_resume_count_max"`
 }
 
 // RecordLinesCoverage 说明「终端限高」对在线主机的覆盖情况：升级只替换 Agent，不会重启会话守护进程，
@@ -90,8 +113,15 @@ type PrefsView struct {
 	FixedCols      int         `json:"fixed_cols"`
 	RecordMaxLines int         `json:"record_max_lines"`
 	Limits         PrefsLimits `json:"limits"`
+	// RecordDays / RunDays / RecordEncrypt 是在界面里设置过的覆盖值（#363）；null 表示没设置过、沿用环境变量 / 内置默认。
+	// 实际生效的值与来源见状态里的 retention 与 run_storage.encryption。
+	RecordDays    *int  `json:"record_days"`
+	RunDays       *int  `json:"run_days"`
+	RecordEncrypt *bool `json:"record_encrypt"`
 	// AgentAutoUpgrade 是「Agent 自动升级」总闸（默认关）。旧版 Hub 没有这一项——界面据此判断这台 Hub 认不认识自动升级。
 	AgentAutoUpgrade bool `json:"agent_auto_upgrade"`
+	// AgentRun 是「智能体发起的运行」的频率限额（#385）：界面上设置过的覆盖值、此刻生效的值与内置默认。
+	AgentRun AgentRunPrefsView `json:"agent_run"`
 	// RecordLines 仅在设了行数上限时返回。
 	RecordLines *RecordLinesCoverage `json:"record_lines,omitempty"`
 	// Launchers 是终端启动器的预设（始终是数组，没有预设时为空数组）。它们另存一个键，随偏好一起返回，界面一次读取就够。
@@ -111,11 +141,17 @@ func (h *Hub) prefsView(ctx context.Context) *PrefsView {
 		FixedCols:        p.FixedCols,
 		RecordMaxLines:   p.RecordMaxLines,
 		AgentAutoUpgrade: p.AgentAutoUpgrade,
+		RecordDays:       p.RecordDays,
+		RunDays:          p.RunDays,
+		RecordEncrypt:    p.RecordEncrypt,
+		AgentRun:         h.agentRunPrefsView(ctx, p),
 		Launchers:        launchers,
 		Limits: PrefsLimits{
 			FixedColsMin: store.MinFixedCols, FixedColsMax: store.MaxFixedCols,
 			RecordMaxLinesMin: store.MinRecordMaxLines, RecordMaxLinesMax: store.MaxRecordMaxLines,
-			LauncherMax: store.MaxTerminalLaunchers, LauncherNameMax: store.MaxLauncherNameRunes,
+			RecordDaysMin: store.MinRecordDays, RecordDaysMax: store.MaxRecordDays,
+			RunDaysMin: store.MinRunDays, RunDaysMax: store.MaxRunDays, PruneDaysMax: maxPruneDays,
+			LauncherMax: h.store.TerminalLauncherLimit(), LauncherNameMax: store.MaxLauncherNameRunes,
 			LauncherDirMax: store.MaxLauncherDirRunes, LauncherCommandMax: store.MaxLauncherCommandRunes,
 			// 两个默认正文都是内置模板（带 %变量原样保留）压成一行：预设里的正文必须是一行，且不得超过上面的字数上限，
 			// 这样「以默认为底稿」填进去一定能存。会话模板与全局覆盖排在内置默认前面，见 store.ResolveWakeTemplate。
@@ -124,6 +160,12 @@ func (h *Hub) prefsView(ctx context.Context) *PrefsView {
 			LauncherRunPromptDefault:    sessionprompt.OneLine(sessionprompt.Builtin(sessionprompt.KindResume, true)),
 			LauncherRunNewPromptDefault: sessionprompt.OneLine(sessionprompt.Builtin(sessionprompt.KindNew, true)),
 			LauncherRunMaxMinutes:       store.MaxHeadlessRunMinutes,
+			AgentRunConcurrentMin:       store.MinAgentRunConcurrent, AgentRunConcurrentMax: store.MaxAgentRunConcurrent,
+			AgentRunPerHourMin: store.MinAgentRunPerHour, AgentRunPerHourMax: store.MaxAgentRunPerHour,
+			AgentRunPerDayMin: store.MinAgentRunPerDay, AgentRunPerDayMax: store.MaxAgentRunPerDay,
+			AgentRunGapSecondsMin: store.MinAgentRunPresetGapSeconds, AgentRunGapSecondsMax: store.MaxAgentRunPresetGapSeconds,
+			GuiWakeDailyMin: store.MinGuiWakeDaily, GuiWakeDailyMax: store.MaxGuiWakeDaily,
+			AutoResumeCountMin: store.MinAutoResumeMax, AutoResumeCountMax: store.MaxAutoResumeMax,
 		},
 	}
 	if p.RecordMaxLines > 0 {
@@ -197,7 +239,8 @@ type autoUpgradePrefsRequest struct {
 }
 
 // handlePrefsAutoUpgrade 打开 / 关闭「Agent 自动升级」总闸（默认关）。
-// 打开它不会让任何主机自动升级——每台主机仍要由它的所有者在本机同意（relaymesh-agent auto-upgrade enable）；
+// 打开它本身不会让任何主机自动升级——每台主机仍要有同意：由它的所有者在本机给（relaymesh-agent auto-upgrade enable），
+// 或由管理员在主机卡片上远程设置（POST /hosts/:code/auto-upgrade，#362，同样需要刚刚解锁并写审计）；
 // 但它放开了「Hub 回答主机的版本检查」，所以和其他会改变主机行为的设置一样，放在需要刚刚解锁的路由组里并写审计。
 func (h *Hub) handlePrefsAutoUpgrade(c *gin.Context) {
 	var req autoUpgradePrefsRequest

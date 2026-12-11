@@ -28,7 +28,7 @@ func checkKeyFileSecurity(path string) error {
 		return fmt.Errorf("身份文件 %s 不是普通文件（拒绝跟随符号链接或特殊文件）", path)
 	}
 	if sys, ok := st.Sys().(*syscall.Stat_t); ok && int(sys.Uid) != os.Geteuid() {
-		return fmt.Errorf("身份文件 %s 的属主不是当前用户（uid %d），拒绝使用", path, sys.Uid)
+		return &notOwnedError{fmt.Sprintf("身份文件 %s 的属主不是当前用户（uid %d），拒绝使用", path, sys.Uid)}
 	}
 	if st.Mode().Perm()&0o077 != 0 {
 		if err := os.Chmod(path, 0o600); err != nil {

@@ -9,7 +9,7 @@ import (
 
 // 用户点「+1 分钟」：正挂着的这次长轮询不会在原定时间发空回执，而是多挂一段。
 func TestPresence_PlusExtendsHold(t *testing.T) {
-	srv := setupTestMCPServer(t)
+	srv := setupRealTimeMCPServer(t)
 	sess := newKeepaliveSession(t, srv, "wf-presence-plus")
 
 	type res struct {
@@ -51,7 +51,7 @@ func TestPresence_PlusExtendsHold(t *testing.T) {
 
 // 没有人在挂着：没有可延的东西。
 func TestPresence_NoWaiter(t *testing.T) {
-	srv := setupTestMCPServer(t)
+	srv := setupRealTimeMCPServer(t)
 	if _, ok := srv.PresencePlus("nope"); ok {
 		t.Fatal("没有等待者时 PresencePlus 应返回 false")
 	}
@@ -62,7 +62,7 @@ func TestPresence_NoWaiter(t *testing.T) {
 
 // 正在输入（心跳新鲜）时到点也不发空回执；停手之后才发。
 func TestPresence_TypingHoldsUntilIdle(t *testing.T) {
-	srv := setupTestMCPServer(t)
+	srv := setupRealTimeMCPServer(t)
 	sess := newKeepaliveSession(t, srv, "wf-presence-typing")
 
 	ch := make(chan time.Duration, 1)

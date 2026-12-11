@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -143,10 +144,26 @@ func (s *Store) StreamEndings(ctx context.Context, workflowID string, r StreamRa
 // 它们不是「你追加的话」，不进追加列表，也不并入秒回。
 var systemInboxKinds = []string{model.InboxKindAnswer, model.InboxKindChatMention, model.InboxKindBranch}
 
+// visibleKindSQL 是「不是系统投递」的筛选条件（kind 为空，或不在 systemInboxKinds 里）。
+//
+// 种类写成字面量、不用绑定参数：idx_qf_visible 是以它为 WHERE 的部分索引，SQLite 只有在查询里出现与索引 WHERE
+// 逐字一致的条件（绑定参数证明不了）时才会用部分索引。生产库里 queued_feedbacks 的行绝大多数是分支消息、群聊 @、确认项答复这类
+// 系统投递行（#351 实测 97%），人工追加只占 3%；收件箱列表 / 聊天流的筛选带上它，就能只读那 3%，而不是把整个工作流的行逐行翻一遍。
+var visibleKindSQL = "(kind IS NULL OR kind NOT IN (" + sqlQuotedList(systemInboxKinds) + "))"
+
+// sqlQuotedList 把一组常量拼成 SQL 里的字面量列表：'a','b','c'。只给代码里的常量用（不含引号），不要传用户输入。
+func sqlQuotedList(items []string) string {
+	q := make([]string, len(items))
+	for i, it := range items {
+		q[i] = "'" + it + "'"
+	}
+	return strings.Join(q, ",")
+}
+
 // inboxVisibleSQL 与 ListInboxItems 的筛选一致：你追加的话里，排队中、被 Agent 经 hook / 回执 / 工具读走的、已过期的。
 // 被「秒回」并进某一轮的不在其中（它们的内容已经在那一轮的回复里）；确认项答复不在其中（它是卡的投递通道）；已撤回的另有系统行。
 func inboxVisibleSQL() string {
-	return "workflow_id = ? AND (kind IS NULL OR kind NOT IN ?) AND ((status = 'pending' AND created_at >= ?) OR (status = 'consumed' AND delivered_via IN ('hook','receipt','tool')) " +
+	return "workflow_id = ? AND " + visibleKindSQL + " AND ((status = 'pending' AND created_at >= ?) OR (status = 'consumed' AND delivered_via IN ('hook','receipt','tool')) " +
 		"OR (status = 'consumed' AND delivered_via = 'feedback' AND origin_ref LIKE 's:%') OR status = 'expired')"
 }
 
@@ -161,13 +178,23 @@ func (s *Store) StreamMergedInbox(ctx context.Context, workflowID string, sessio
 	for _, id := range sessionIDs {
 		refs = append(refs, "s:"+id)
 	}
+	// 注意：这里故意不写 ORDER BY。带上 ORDER BY created_at, id 时 SQLite 会为了「省一次排序」改走 idx_qf_wf_created，
+	// 把整个工作流的追加（生产上几千行、十几 MB）逐行读出来再按来源过滤；去掉排序，计划就落到 idx_qf_origin
+	// （workflow_id, origin_ref），只读命中的几行（实测每次 6.8 MB → 0.01 MB，聊天流一次要查 9 次以上）。
+	// 命中的行很少（每轮至多几条），在内存里排序即可。
 	var rows []model.QueuedFeedback
 	err := s.db.WithContext(ctx).Model(&model.QueuedFeedback{}).
 		Where("workflow_id = ? AND status = 'consumed' AND delivered_via = 'feedback' AND origin_ref IN ?", workflowID, refs).
-		Order("created_at ASC, id ASC").Find(&rows).Error
+		Find(&rows).Error
 	if err != nil {
 		return nil, err
 	}
+	sort.SliceStable(rows, func(i, j int) bool {
+		if !rows[i].CreatedAt.Equal(rows[j].CreatedAt) {
+			return rows[i].CreatedAt.Before(rows[j].CreatedAt)
+		}
+		return rows[i].ID < rows[j].ID
+	})
 	for _, q := range rows {
 		id := strings.TrimPrefix(q.OriginRef, "s:")
 		out[id] = append(out[id], q)
@@ -178,13 +205,13 @@ func (s *Store) StreamMergedInbox(ctx context.Context, workflowID string, sessio
 // StreamInbox 取你随时追加的话（收件箱），状态由 DeriveState 推导。
 func (s *Store) StreamInbox(ctx context.Context, workflowID string, r StreamRange) ([]model.QueuedFeedback, error) {
 	q := s.db.WithContext(ctx).Model(&model.QueuedFeedback{}).
-		Where(inboxVisibleSQL(), workflowID, systemInboxKinds, inboxCutoff(time.Now()))
+		Where(inboxVisibleSQL(), workflowID, s.inboxCutoff(time.Now()))
 	q = r.search(q, "response_text", "user_messages")
 	var rows []model.QueuedFeedback
 	if err := r.apply(q, "created_at", "id").Find(&rows).Error; err != nil {
 		return nil, err
 	}
-	fillInboxStates(rows)
+	s.fillInboxStates(rows)
 	return rows, nil
 }
 
@@ -200,7 +227,7 @@ func (s *Store) StreamRetractions(ctx context.Context, workflowID string, r Stre
 	if err := r.apply(q, "updated_at", "id").Find(&rows).Error; err != nil {
 		return nil, err
 	}
-	fillInboxStates(rows)
+	s.fillInboxStates(rows)
 	return rows, nil
 }
 
@@ -217,7 +244,7 @@ func (s *Store) StreamAnswerDeliveries(ctx context.Context, workflowID string, f
 	if err != nil {
 		return nil, err
 	}
-	fillInboxStates(rows)
+	s.fillInboxStates(rows)
 	return rows, nil
 }
 

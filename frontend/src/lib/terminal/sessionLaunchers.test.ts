@@ -1,9 +1,11 @@
 // 运行：pnpm --dir frontend run test:unit
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import type { LauncherOtherRun, SessionLauncherSuggest, SessionLauncherView, SessionLaunchersView, TerminalLauncher } from '../../api/terminal'
+import type { LauncherOtherRun, LauncherRunView, SessionLauncherSuggest, SessionLauncherView, SessionLaunchersView, TerminalLauncher } from '../../api/terminal'
+import { blankSdkDraft } from './launcher'
 import { RUN_POLL_ACTIVE_MS } from './launcherRun'
 import {
+  activeRunOf,
   firstReason,
   inProject,
   normDir,
@@ -85,6 +87,54 @@ describe('quickRun：底部「运行」按钮', () => {
   })
 })
 
+describe('quickRun：预设的运行正在进行时换成「停止」（#408）', () => {
+  const live = (over: Partial<LauncherRunView> = {}): LauncherRunView => ({
+    run_id: 'r1', state: 'running', active: true, created_at: '2026-12-09T08:00:00Z', ...over,
+  })
+  const running = (over: Partial<SessionLauncherView> = {}) =>
+    preset({ can_run: false, busy: true, issues: [{ code: 'run_active', message: '上一次运行还没结束' }], last_run: live(), ...over })
+
+  it('有预设的运行在进行：running，带上这次运行；不再是「忙所以隐藏」', () => {
+    const p = running()
+    const q = quickRun(view([p]), 'idle')
+    assert.equal(q.mode, 'running')
+    assert.deepEqual(q.mode === 'running' ? [q.preset.id, q.run.run_id] : [], ['p1', 'r1'])
+  })
+
+  it('运行一开始智能体状态就变成「工作中」（状态来自运行输出）：照样是 running，而不是被「对话还在运行」藏掉', () => {
+    for (const key of ['working', 'waiting_you', 'waiting_approval', 'idle', 'stalled', '']) {
+      assert.equal(quickRun(view([running()]), key).mode, 'running', key)
+    }
+  })
+
+  it('待批准的运行也算进行中（停止它叫「撤回」）', () => {
+    const q = quickRun(view([running({ last_run: live({ state: 'awaiting_approval' }) })]), 'idle')
+    assert.equal(q.mode === 'running' ? q.run.state : '', 'awaiting_approval')
+  })
+
+  it('运行已经结束：回到原来的样子（可运行 → ready；忙着别的 → hidden）', () => {
+    const done = preset({ last_run: live({ state: 'cancelled', active: false }) })
+    assert.equal(quickRun(view([done]), 'idle').mode, 'ready')
+    assert.equal(quickRun(view([done]), 'working').mode, 'hidden')
+  })
+
+  it('同时有几次在进行：取最近开始的那次', () => {
+    const older = running({ id: 'a', last_run: live({ run_id: 'old', created_at: '2026-12-09T08:00:00Z' }) })
+    const newer = running({ id: 'b', last_run: live({ run_id: 'new', created_at: '2026-12-09T09:00:00Z' }) })
+    for (const order of [[older, newer], [newer, older]]) {
+      const q = quickRun(view(order), 'idle')
+      assert.deepEqual(q.mode === 'running' ? [q.preset.id, q.run.run_id] : [], ['b', 'new'])
+    }
+  })
+
+  it('activeRunOf：没有视图 / 没有预设 / 都没在运行 → null', () => {
+    assert.equal(activeRunOf(null), null)
+    assert.equal(activeRunOf(undefined), null)
+    assert.equal(activeRunOf(view([])), null)
+    assert.equal(activeRunOf(view([preset(), preset({ id: 'q', last_run: live({ active: false, state: 'succeeded' }) })])), null)
+  })
+})
+
 describe('runFacts：确认窗里的几行', () => {
   it('主机名 · 目录、对话前 8 位、默认模型与白名单姿态（默认 7 天的时限不写）', () => {
     assert.deepEqual(runFacts(preset()), {
@@ -116,6 +166,20 @@ describe('runFacts：确认窗里的几行', () => {
     // 指定会话（含旧版 Hub 没有 mode 字段）照旧
     assert.equal(runFacts(preset({ mode: 'resume' })).conversation, 'e33e27ef…')
     assert.equal(runFacts(preset({ mode: undefined })).conversation, 'e33e27ef…')
+  })
+
+  it('SDK 引擎（#384）：没有权限姿态，写引擎名而不是会误导的「--force / 白名单」；最近会话由垫片决定', () => {
+    const f = runFacts(preset({ engine: 'sdk', posture: 'force', model: 'claude-sonnet-5-5' }))
+    assert.equal(f.options, 'claude-sonnet-5-5 · Cursor SDK 引擎')
+    assert.doesNotMatch(f.options, /--force|白名单/)
+    assert.equal(runFacts(preset({ engine: 'sdk' })).options, '默认模型 · Cursor SDK 引擎')
+    // 设了时限仍然写
+    assert.match(runFacts(preset({ engine: 'sdk', max_run_seconds: 1800 })).options, /Cursor SDK 引擎 · 最长运行 30 分钟$/)
+    const recent = runFacts(preset({ engine: 'sdk', mode: 'continue', conversation_id: undefined }))
+    assert.match(recent.conversation, /目录里最近动过的对话（由 SDK 垫片 决定/)
+    assert.doesNotMatch(recent.conversation, /Cursor CLI|还不知道/)
+    // 明确写 cli 与不写一样
+    assert.deepEqual(runFacts(preset({ engine: 'cli' })), runFacts(preset()))
   })
 })
 
@@ -236,6 +300,31 @@ describe('建议：为这个会话创建续聊预设', () => {
       suggestSummary(suggest({ host: undefined, host_title: undefined, needs_host: true, posture: 'force' })),
       '/work/app（主机待选） · 接着工作流 wf-1 里最近的对话 · 放开全部命令',
     )
+  })
+
+  it('SDK 页上的建议（#384）：引擎预选 SDK、开关取默认；不给引擎时草稿里没有 engine / sdk 两个键', () => {
+    const cli = suggestDraft(suggest())
+    assert.equal('engine' in cli.run, false)
+    assert.equal('sdk' in cli.run, false)
+    assert.deepEqual(suggestDraft(suggest(), 'RM-AAAA-BBBB-CCCC-DDDD', 'cli').run, cli.run)
+    const sdk = suggestDraft(suggest({ posture: 'force' }), 'RM-1111-2222-3333-4444', 'sdk')
+    assert.equal(sdk.run.engine, 'sdk')
+    assert.deepEqual(sdk.run.sdk, blankSdkDraft())
+    // 其余照旧：名字、目录、工作流、姿态与主机
+    assert.deepEqual(subset(sdk, { name: 1, host: 1, dir: 1 }), { name: '续聊 · app', host: 'RM-1111-2222-3333-4444', dir: '/work/app' })
+    assert.deepEqual(subset(sdk.run, { workflow: 1, posture: 1, conversation: 1 }), { workflow: 'wf-1', posture: 'force', conversation: '' })
+  })
+
+  it('SDK 页上一键创建（#384、#392）：提交内容带 engine=sdk 和明写的 mcp=off（新建默认「一个都不转」，别的开关取默认就不带）；CLI 版不带这两个键', () => {
+    assert.deepEqual(suggestLauncher(suggest(), 'sdk').run, { posture: 'allowlist', source: 'resume', workflow_id: 'wf-1', engine: 'sdk', sdk: { mcp: 'off' } })
+    assert.deepEqual(suggestLauncher(suggest()).run, { posture: 'allowlist', source: 'resume', workflow_id: 'wf-1' })
+    assert.equal('engine' in (suggestLauncher(suggest()).run ?? {}), false)
+  })
+
+  it('SDK 页上的一句话摘要（#384）：结尾写引擎与垫片，不写权限', () => {
+    assert.equal(suggestSummary(suggest(), 'sdk'), 'build box · /work/app · 接着工作流 wf-1 里 SDK 记着的对话 · Cursor SDK 引擎（垫片 relaymesh-sdk-agent）')
+    assert.doesNotMatch(suggestSummary(suggest({ posture: 'force' }), 'sdk'), /放开全部命令|白名单/)
+    assert.equal(suggestSummary(suggest(), 'cli'), suggestSummary(suggest()))
   })
 })
 

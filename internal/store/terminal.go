@@ -26,9 +26,12 @@ type TerminalHostSeen struct {
 	Arch         string
 	AgentVersion string
 	AgentRev     string
-	Privilege    string
-	IP           string
-	At           time.Time
+	// Env / Prov 是 Agent 自报的运行环境与权限提供者（#355，见 model.TerminalHost）；每次握手都刷新，空串表示普通进程。
+	Env       string
+	Prov      string
+	Privilege string
+	IP        string
+	At        time.Time
 }
 
 // GetTerminalHost 按机器码读取主机，不存在返回 (nil, nil)。
@@ -78,6 +81,8 @@ func (s *Store) SaveTerminalHost(ctx context.Context, h *model.TerminalHost) err
 		existing.Arch = h.Arch
 		existing.AgentVersion = h.AgentVersion
 		existing.AgentRev = h.AgentRev
+		existing.Env = h.Env
+		existing.Prov = h.Prov
 		existing.Privilege = h.Privilege
 		existing.LastIP = h.LastIP
 		existing.LastSeenAt = h.LastSeenAt
@@ -102,6 +107,8 @@ func (s *Store) TouchTerminalHost(ctx context.Context, machineCode string, seen 
 			"arch":          seen.Arch,
 			"agent_version": seen.AgentVersion,
 			"agent_rev":     seen.AgentRev,
+			"env":           seen.Env,
+			"prov":          seen.Prov,
 			"privilege":     seen.Privilege,
 			"last_ip":       seen.IP,
 			"last_seen_at":  &at,
@@ -114,6 +121,30 @@ func (s *Store) TouchTerminalHost(ctx context.Context, machineCode string, seen 
 			return ErrTerminalHostNotFound
 		}
 		return nil
+	})
+}
+
+// TouchTerminalHostSeenAt 只把主机的「最后在线」往前推到 at：不会往回改，也不动别的列（包括 updated_at）。
+//
+// last_seen_at 的含义是「Hub 最后一次确认这台主机的 Agent 还连着」：握手成功（TouchTerminalHost）与管理员启用时各写一次，
+// 在线期间由 Hub 按固定间隔再写，连接结束时写最后一次——这样离线主机的「最后在线」就是它真正掉线的时间，
+// 而不是很久以前的那次握手（#357）。主机不存在时返回 ErrTerminalHostNotFound。
+//
+// 「只往前」在 Go 里比较，不靠 SQL 里的时间字符串比较：库里的时间是文本，不同写入路径的小数位与时区写法不一定一致。
+func (s *Store) TouchTerminalHostSeenAt(ctx context.Context, machineCode string, at time.Time) error {
+	return s.WithTx(ctx, func(tx *gorm.DB) error {
+		var cur model.TerminalHost
+		err := tx.Select("machine_code", "last_seen_at").Where("machine_code = ?", machineCode).Take(&cur).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return ErrTerminalHostNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if cur.LastSeenAt != nil && !at.After(*cur.LastSeenAt) {
+			return nil
+		}
+		return tx.Model(&model.TerminalHost{}).Where("machine_code = ?", machineCode).UpdateColumn("last_seen_at", &at).Error
 	})
 }
 

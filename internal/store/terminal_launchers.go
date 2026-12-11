@@ -24,9 +24,14 @@ import (
 // TerminalLaunchersKey 是启动器预设在 system_settings 表里的键，值是 JSON（见 terminalLauncherDoc）。
 const TerminalLaunchersKey = "terminal_launchers"
 
+// MaxTerminalLaunchers 是预设数量的安全阀（#399，用户 #20738）。以前是 20：对「每个会话建一条续聊预设」的用法太少，
+// 而且读取存档时还会把超出的条目截掉（再写回就永久丢了）。预设只是 system_settings 里的一行 JSON、每次请求现读，
+// 数量本身不是问题；这里留一个远高于正常使用的上限，只为防自动化失控（「启用 Agent」之类的入口会自动建预设）。
+// 只有新增时才检查它（见 UpsertTerminalLauncher）；读取从不截断，界面平时也不显示任何额度。
+const MaxTerminalLaunchers = 500
+
 // 启动器预设的取值范围（按字符数，不是字节数；中文名字和中文目录同样适用）。
 const (
-	MaxTerminalLaunchers    = 20
 	MaxLauncherNameRunes    = 40
 	MaxLauncherDirRunes     = 512
 	MaxLauncherCommandRunes = 1000
@@ -46,13 +51,26 @@ const (
 var (
 	// ErrInvalidLauncher 表示预设的某个字段不合法；错误信息可以直接展示给用户。
 	ErrInvalidLauncher = errors.New("终端启动预设不合法")
-	// ErrLauncherLimit 表示预设数量已到上限，不能再新增（修改已有的不受影响）。
-	ErrLauncherLimit = errors.New("终端启动预设数量已到上限")
+	// ErrLauncherLimit 表示预设数量已到安全上限（MaxTerminalLaunchers），不能再新增（修改已有的不受影响）。
+	ErrLauncherLimit = errors.New("终端启动预设数量已到安全上限")
 	// ErrLauncherNotFound 表示要删除的预设不存在（可能已在别的浏览器里删掉了）。
 	ErrLauncherNotFound = errors.New("终端启动预设不存在")
 )
 
 var launcherIDRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,40}$`)
+
+// TerminalLauncherLimit 返回预设数量的安全阀（新增时检查；读取从不截断）：默认 MaxTerminalLaunchers。
+func (s *Store) TerminalLauncherLimit() int {
+	if n := s.launcherLimit.Load(); n > 0 {
+		return int(n)
+	}
+	return MaxTerminalLaunchers
+}
+
+// SetTerminalLauncherLimit 调整这个库的安全阀（n ≤ 0 恢复默认）。生产代码不调用：它只让测试把「到上限」的错误路径
+// 缩到几条就能走到，不必真的建几百条预设。限值挂在库实例上、而不是包级变量——internal/terminal 的测试默认并行
+// （见它的 testenv_test.go），各有各的内存库，包级变量会让并行的测试互相看到被调小的值。
+func (s *Store) SetTerminalLauncherLimit(n int) { s.launcherLimit.Store(int64(max(n, 0))) }
 
 // 目录必须写完整：POSIX 绝对路径、`~` 开头的家目录路径，或 Windows 的盘符 / UNC 路径。
 // 相对路径在主机上没有「当前目录」可言——Agent 找不到目录时会静默回落到默认目录，而启动器要在这个目录里运行命令，
@@ -186,7 +204,7 @@ func (l TerminalLauncher) Validate() error {
 
 func sameLauncherName(a, b string) bool { return strings.EqualFold(a, b) }
 
-// decodeTerminalLaunchers 容忍损坏的存档：解析失败按空处理；不合法、重复（编号或名字）的条目逐条丢掉，超出数量上限的截断。
+// decodeTerminalLaunchers 容忍损坏的存档：解析失败按空处理；不合法、重复（编号或名字）的条目逐条丢掉；合法的一条不少（不按数量截断）。
 // 宁可少几条预设，也不要把一条坏数据交给界面去执行。
 func decodeTerminalLaunchers(raw string) []TerminalLauncher {
 	var doc terminalLauncherDoc
@@ -216,10 +234,8 @@ func decodeTerminalLaunchers(raw string) []TerminalLauncher {
 		}
 		ids[l.ID] = true
 		out = append(out, l)
-		if len(out) >= MaxTerminalLaunchers {
-			break
-		}
 	}
+	// 不按数量截断（#399）：以前超过上限的条目在这里被丢掉，下一次保存再写回就永久丢了。数量由新增时的安全阀把关。
 	return out
 }
 
@@ -242,6 +258,12 @@ var errLauncherUnchanged = errors.New("预设没有变化")
 // updateTerminalLaunchers 在一个事务里「读—改—写」整份预设；mutate 返回错误时不写入
 // （返回 errLauncherUnchanged 表示没有要改的，同样不写入但不算错误）。
 func (s *Store) updateTerminalLaunchers(ctx context.Context, mutate func([]TerminalLauncher) ([]TerminalLauncher, error)) ([]TerminalLauncher, error) {
+	return s.updateTerminalLaunchersWith(ctx, mutate, nil)
+}
+
+// updateTerminalLaunchersWith 同 updateTerminalLaunchers；after 不为空时，在同一个事务里、预设写入成功之后再执行
+// （它返回错误则整个事务回滚，预设也不会改）。删预设时用它把资源曲线的数据一起删掉（#401）。
+func (s *Store) updateTerminalLaunchersWith(ctx context.Context, mutate func([]TerminalLauncher) ([]TerminalLauncher, error), after func(tx *gorm.DB) error) ([]TerminalLauncher, error) {
 	var out []TerminalLauncher
 	err := s.WithTx(ctx, func(tx *gorm.DB) error {
 		var rec model.SystemSetting
@@ -265,6 +287,11 @@ func (s *Store) updateTerminalLaunchers(ctx context.Context, mutate func([]Termi
 		}
 		if err := tx.Save(&model.SystemSetting{Key: TerminalLaunchersKey, Value: string(raw), UpdatedAt: time.Now()}).Error; err != nil {
 			return err
+		}
+		if after != nil {
+			if err := after(tx); err != nil {
+				return err
+			}
 		}
 		out = next
 		return nil
@@ -296,8 +323,8 @@ func (s *Store) UpsertTerminalLauncher(ctx context.Context, l TerminalLauncher) 
 			next[idx] = l
 			return next, nil
 		}
-		if len(cur) >= MaxTerminalLaunchers {
-			return nil, fmt.Errorf("%w：最多 %d 个，先删掉不用的再新建", ErrLauncherLimit, MaxTerminalLaunchers)
+		if limit := s.TerminalLauncherLimit(); len(cur) >= limit {
+			return nil, fmt.Errorf("%w：已经有 %d 个预设，到了防自动化失控的安全上限（%d 个），先删掉不用的再新建", ErrLauncherLimit, len(cur), limit)
 		}
 		created = true
 		return append(next, l), nil
@@ -309,9 +336,10 @@ func (s *Store) UpsertTerminalLauncher(ctx context.Context, l TerminalLauncher) 
 }
 
 // DeleteTerminalLauncher 按编号删除一条预设；返回删除后的全部预设，以及被删掉的那一条（用于审计）。
+// 它的资源曲线数据（#401，model.SDKCurveBucket）在同一个事务里一起删：预设没了、曲线还在的状态不会出现。
 func (s *Store) DeleteTerminalLauncher(ctx context.Context, id string) ([]TerminalLauncher, TerminalLauncher, error) {
 	var gone TerminalLauncher
-	list, err := s.updateTerminalLaunchers(ctx, func(cur []TerminalLauncher) ([]TerminalLauncher, error) {
+	list, err := s.updateTerminalLaunchersWith(ctx, func(cur []TerminalLauncher) ([]TerminalLauncher, error) {
 		next := make([]TerminalLauncher, 0, len(cur))
 		found := false
 		for _, o := range cur {
@@ -325,6 +353,8 @@ func (s *Store) DeleteTerminalLauncher(ctx context.Context, id string) ([]Termin
 			return nil, ErrLauncherNotFound
 		}
 		return next, nil
+	}, func(tx *gorm.DB) error {
+		return tx.Where("launcher_id = ?", id).Delete(&model.SDKCurveBucket{}).Error
 	})
 	if err != nil {
 		return nil, TerminalLauncher{}, err

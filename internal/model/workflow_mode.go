@@ -48,19 +48,23 @@ type WorkflowMode struct {
 	ProfileID uint `json:"profile_id"`
 	// EnabledAt 是最近一次开启的时间：时间线里的任务更新卡只显示这之后的变化，免得一开启就刷出一屏历史。
 	EnabledAt *time.Time `json:"enabled_at,omitempty"`
-	// ReplyWindowUntil 是异步对话的「回复窗口」截止时间（#123）：智能体每发一条新消息就累加一段，用户一回复就清零；
-	// nil = 当前没有在等回复。窗口走完而没有新消息，智能体才可以收尾。
-	ReplyWindowUntil *time.Time `json:"reply_window_until,omitempty"`
-	// ReplyWindowBankSec 是窗口暂停时攒着的剩余秒数：只要智能体还有进行中 / 验证中的任务，回复窗口就不走，
-	// 因为它没有「空下来等你」；任务清零后从这里接着走（用户 2026-10-15：倒计时仅在没有任务时触发，否则不算异步）。
-	ReplyWindowBankSec int `gorm:"default:0" json:"reply_window_bank_sec,omitempty"`
-	// StrictWrapupOff：用户在这个会话上关掉了「严格收尾门」（#232 D2）。默认 false = 开着：回复窗口只要本会话名下
-	// 还有未完成（待办 / 进行中 / 验证中）的任务就不走，且不按时间截断——「做完所有非搁置任务再结束会话」；
-	// 关掉后回到老口径（只数进行中 / 验证中、且 3 小时内有更新的任务）。取反存储，老库升级后自然是「开着」。
+	// ReplyWindowUntil / ReplyWindowBankSec 是已退役的「回复窗口」（#123）：智能体每发一条新消息就累加一段，用户一回复就清零，
+	// 窗口走完才收尾。#376 起收尾只看事实（任务清零、收件箱读完，见 asyncmode.Wrapup），不再有时间窗口，这两列不再读写；
+	// 列保留是为了不做破坏性迁移（回滚到旧版本时窗口仍能读到旧值）。
+	ReplyWindowUntil   *time.Time `json:"-"`
+	ReplyWindowBankSec int        `gorm:"default:0" json:"-"`
+	// StrictWrapupOff：用户在这个会话上关掉了「严格收尾门」（#232 D2）。默认 false = 开着：本会话名下还有未完成
+	// （待办 / 进行中 / 验证中）的任务就还不能收尾，且不按时间截断——「做完所有非搁置任务再结束会话」；
+	// 关掉后未完成任务不再挡收尾（#376 起没有回复窗口，也就没有「老口径」，只剩收件箱未读还会挡）。取反存储，老库升级后自然是「开着」。
 	StrictWrapupOff bool `gorm:"default:false" json:"strict_wrapup_off,omitempty"`
-	// GateReleased：用户点了「本次放行」，当前这一轮窗口不再被任务挡住、照常倒计时。
-	// 「一次」的含义：用户下一次回复（窗口清零）或窗口过期后重新起算时自动复位，不留成永久开关。
+	// GateReleased：用户点了「本次放行」，允许智能体带着未完成的任务（与没接上的答复）收尾。
+	// 「一次」的含义：用户下一次回复、改收尾门开关、或未完成任务清零时自动复位，不留成永久开关。
 	GateReleased bool `gorm:"default:false" json:"gate_released,omitempty"`
+	// StopNoteAt / StopNoteN（#376）：stop hook 把「收尾追问」用完了（最后一次提醒已发出、或轮数用完后放行），
+	// 而本会话仍有 StopNoteN 项没做完——Web 上留一条可见的记录，让「带着未完成任务结束」不再悄无声息。
+	// 用户下一次回复、改收尾门开关、或这些项清零时复位。
+	StopNoteAt *time.Time `json:"stop_note_at,omitempty"`
+	StopNoteN  int        `gorm:"default:0" json:"stop_note_n,omitempty"`
 	// ToldSig 是最近一次告诉智能体的「模式签名」（见 asyncmode.Signature）：模式或档位变了、而智能体还没被告知时，
 	// 下一次任意工具回执会补一段说明（只提醒一次），让它在工作中途就知道升级 / 降级了。
 	ToldSig   string    `gorm:"size:64" json:"-"`

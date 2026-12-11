@@ -28,6 +28,11 @@ type inboxConfigView struct {
 	Hooks           bool `json:"hooks"`
 	PromptClause    bool `json:"prompt_clause"`
 	HookInstallHint bool `json:"hook_install_hint"`
+	// RetentionHours 是实际生效的追加保留期（小时；0 = 永不过期；没设过时是默认 7 天）。
+	// 下面三项是界面用来画输入框与校验的常量：默认值与上下限（Q257 c）。
+	RetentionHours        int `json:"retention_hours"`
+	RetentionDefaultHours int `json:"retention_default_hours"`
+	RetentionMaxHours     int `json:"retention_max_hours"`
 	// EnvOff 表示服务端用 RELAYMESH_INBOX=off 强制关掉了总开关：这时界面里的总开关不起作用，只能改环境变量。
 	EnvOff bool `json:"env_off"`
 	// Effective 是叠加环境变量之后真正生效的开关。
@@ -43,8 +48,13 @@ func (h *APIHandler) inboxConfigView(c *gin.Context) inboxConfigView {
 		Hooks:           saved.Hooks,
 		PromptClause:    saved.PromptClause,
 		HookInstallHint: saved.HookInstallHint,
-		EnvOff:          envOff,
-		Effective:       saved.Effective(envOff),
+
+		RetentionHours:        saved.RetentionHoursEffective(),
+		RetentionDefaultHours: store.InboxRetentionDefaultHours,
+		RetentionMaxHours:     store.InboxRetentionMaxHours,
+
+		EnvOff:    envOff,
+		Effective: saved.Effective(envOff),
 	}
 }
 
@@ -110,14 +120,20 @@ func (h *APIHandler) UpdateInboxConfig(c *gin.Context) {
 		Hooks           *bool `json:"hooks"`
 		PromptClause    *bool `json:"prompt_clause"`
 		HookInstallHint *bool `json:"hook_install_hint"`
+		// RetentionHours：追加保留期（小时），0 = 永不过期，否则 1 ~ 2160（90 天）。
+		RetentionHours *int `json:"retention_hours"`
 	}
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, inboxMaxBody)
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "请求格式不对：" + err.Error()})
 		return
 	}
-	if req.Enabled == nil && req.ReceiptHint == nil && req.Hooks == nil && req.PromptClause == nil && req.HookInstallHint == nil {
+	if req.Enabled == nil && req.ReceiptHint == nil && req.Hooks == nil && req.PromptClause == nil && req.HookInstallHint == nil && req.RetentionHours == nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "没有要修改的开关"})
+		return
+	}
+	if req.RetentionHours != nil && !store.ValidInboxRetentionHours(*req.RetentionHours) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "保留期要在 1 小时到 90 天（2160 小时）之间；填 0 表示永不过期"})
 		return
 	}
 	_, err := h.store.UpdateInboxConfig(c.Request.Context(), func(cur store.InboxConfig) store.InboxConfig {
@@ -135,6 +151,10 @@ func (h *APIHandler) UpdateInboxConfig(c *gin.Context) {
 		}
 		if req.HookInstallHint != nil {
 			cur.HookInstallHint = *req.HookInstallHint
+		}
+		if req.RetentionHours != nil {
+			h := *req.RetentionHours
+			cur.RetentionHours = &h
 		}
 		return cur
 	})

@@ -1,7 +1,8 @@
 import { describe, test } from 'node:test'
 import assert from 'node:assert/strict'
-import type { WorkItem } from './workItems'
+import { DEFAULT_VISIBLE_STATES, type WorkItem, type WorkState } from './workItems'
 import {
+  SAVED_FILTER_VERSION,
   WORK_SEARCH_MAX_PAGE,
   WORK_SEARCH_PAGE_SIZE,
   degradedNotice,
@@ -12,6 +13,7 @@ import {
   isStateOn,
   isWorkSearchQuery,
   mergeHits,
+  migrateSavedStates,
   normalizeWorkSearchResult,
   searchModeNote,
   searchSummaryText,
@@ -62,18 +64,24 @@ describe('toggleWorkState / isStateOn', () => {
     assert.deepEqual(toggleWorkState(['done', 'todo'], 'done'), ['todo'])
   })
 
-  test('加入时按状态筛选条上的固定顺序排（进行中、验证中、待办、已完成、已搁置）', () => {
+  test('加入时按状态筛选条上的固定顺序排（评审、进行中、验证中、待办、已完成、已搁置、已废弃）', () => {
     assert.deepEqual(toggleWorkState(['done'], 'doing'), ['doing', 'done'])
     assert.deepEqual(toggleWorkState(['shelved', 'done'], 'review'), ['review', 'done', 'shelved'])
     assert.deepEqual(toggleWorkState(['shelved'], 'todo'), ['todo', 'shelved'])
+    assert.deepEqual(toggleWorkState(['doing', 'done'], 'user_review'), ['user_review', 'doing', 'done'])
+    assert.deepEqual(toggleWorkState(['shelved', 'done'], 'abandoned'), ['done', 'shelved', 'abandoned'])
   })
 
-  test('凑齐五个状态也回到全部', () => {
-    assert.deepEqual(toggleWorkState(['doing', 'review', 'todo', 'done'], 'shelved'), [])
+  test('凑齐七个状态也回到全部', () => {
+    assert.deepEqual(toggleWorkState(['user_review', 'doing', 'review', 'todo', 'done', 'shelved'], 'abandoned'), [])
+    // 只差已废弃时还不是「全部」
+    assert.deepEqual(toggleWorkState(['user_review', 'doing', 'review', 'todo', 'done'], 'shelved'), ['user_review', 'doing', 'review', 'todo', 'done', 'shelved'])
   })
 
-  test('四个已选再点第五个以外的：不会误回到全部', () => {
-    assert.deepEqual(toggleWorkState(['doing', 'review', 'todo', 'done'], 'done'), ['doing', 'review', 'todo'])
+  test('五个已选再点其中一个：移出，不会误回到全部', () => {
+    assert.deepEqual(toggleWorkState(['user_review', 'doing', 'review', 'todo', 'done'], 'done'), ['user_review', 'doing', 'review', 'todo'])
+    // 升级前的四个默认状态再加一个已搁置也还不是「全部」：评审是第六个
+    assert.deepEqual(toggleWorkState(['doing', 'review', 'todo', 'done'], 'shelved'), ['doing', 'review', 'todo', 'done', 'shelved'])
   })
 
   test('不改传进来的数组', () => {
@@ -82,17 +90,41 @@ describe('toggleWorkState / isStateOn', () => {
     assert.deepEqual(sel, ['done'])
   })
 
-  test('isStateOn：没选 = 五个都亮；选了只亮选中的', () => {
-    for (const s of ['todo', 'doing', 'review', 'done', 'shelved'] as const) assert.equal(isStateOn([], s), true)
+  test('isStateOn：没选 = 七个都亮；选了只亮选中的', () => {
+    for (const s of ['todo', 'user_review', 'doing', 'review', 'done', 'shelved', 'abandoned'] as const) assert.equal(isStateOn([], s), true)
     assert.equal(isStateOn(['done'], 'done'), true)
     assert.equal(isStateOn(['done'], 'todo'), false)
   })
 })
 
 describe('emptyStateCounts', () => {
-  test('五个状态都是 0，且每次是新对象', () => {
-    assert.deepEqual(emptyStateCounts(), { todo: 0, doing: 0, review: 0, done: 0, shelved: 0 })
+  test('七个状态都是 0，且每次是新对象', () => {
+    assert.deepEqual(emptyStateCounts(), { todo: 0, user_review: 0, doing: 0, review: 0, done: 0, shelved: 0, abandoned: 0 })
     assert.notEqual(emptyStateCounts(), emptyStateCounts())
+  })
+})
+
+describe('migrateSavedStates：升级前保存的状态筛选补上「评审」（#325）', () => {
+  test('旧记录（没有版本号）里的非空筛选补上评审，并按芯片顺序排好', () => {
+    assert.deepEqual(migrateSavedStates(['doing', 'review', 'todo', 'done'], undefined), ['user_review', 'doing', 'review', 'todo', 'done'])
+    assert.deepEqual(migrateSavedStates(['done', 'shelved'], 1), ['user_review', 'done', 'shelved'])
+  })
+
+  test('已经是新版本、本来就带评审、或是空筛选（用默认）：原样返回', () => {
+    const fresh = ['doing', 'todo'] as WorkState[]
+    assert.equal(migrateSavedStates(fresh, SAVED_FILTER_VERSION), fresh)
+    const withReview = ['user_review', 'doing'] as WorkState[]
+    assert.equal(migrateSavedStates(withReview, undefined), withReview)
+    assert.deepEqual(migrateSavedStates([], undefined), [])
+    assert.equal(migrateSavedStates(undefined, undefined), undefined)
+  })
+
+  test('不改传进来的数组；补出来的筛选默认就能看到评审任务', () => {
+    const old = Object.freeze(['doing'] as WorkState[])
+    const next = migrateSavedStates(old, undefined) as WorkState[]
+    assert.deepEqual(old, ['doing'])
+    assert.ok(next.includes('user_review'))
+    assert.ok(DEFAULT_VISIBLE_STATES.includes('user_review'), '默认筛选本身就显示评审')
   })
 })
 
@@ -123,7 +155,7 @@ describe('normalizeWorkSearchResult', () => {
       hits: [{ item: { id: 7, title: 't' }, snippet: '…片段…', snippet_field: 'progress', title_match: true, seq_match: false }],
       total: 12,
       scope_total: 520,
-      facets: { states: { todo: 1, doing: 2, review: 3, done: 4, shelved: 5 } },
+      facets: { states: { todo: 1, user_review: 6, doing: 2, review: 3, done: 4, shelved: 5, abandoned: 7 } },
       terms: ['迁移', 'abc'],
       search: { mode: 'legacy', reason: 'building' },
       next_offset: 50,
@@ -134,7 +166,7 @@ describe('normalizeWorkSearchResult', () => {
     assert.equal(r.hits[0].snippet, '…片段…')
     assert.equal(r.total, 12)
     assert.equal(r.scope_total, 520)
-    assert.deepEqual(r.facets.states, { todo: 1, doing: 2, review: 3, done: 4, shelved: 5 })
+    assert.deepEqual(r.facets.states, { todo: 1, user_review: 6, doing: 2, review: 3, done: 4, shelved: 5, abandoned: 7 })
     assert.deepEqual(r.terms, ['迁移', 'abc'])
     assert.deepEqual(r.search, { mode: 'legacy', reason: 'building' })
     assert.equal(r.next_offset, 50)
@@ -146,7 +178,7 @@ describe('normalizeWorkSearchResult', () => {
       assert.deepEqual(r.hits, [])
       assert.equal(r.total, 0)
       assert.equal(r.scope_total, 0)
-      assert.deepEqual(r.facets.states, { todo: 0, doing: 0, review: 0, done: 0, shelved: 0 })
+      assert.deepEqual(r.facets.states, { todo: 0, user_review: 0, doing: 0, review: 0, done: 0, shelved: 0, abandoned: 0 })
       assert.deepEqual(r.terms, [])
       assert.deepEqual(r.search, { mode: 'index' })
       assert.equal(r.next_offset, null)
@@ -165,16 +197,18 @@ describe('normalizeWorkSearchResult', () => {
     const r = normalizeWorkSearchResult({
       total: -3,
       scope_total: 12.9,
-      facets: { states: { todo: '5', doing: -1, review: 2.7, done: Infinity, shelved: NaN } },
+      facets: { states: { todo: '5', user_review: -3, doing: -1, review: 2.7, done: Infinity, shelved: NaN } },
     })
     assert.equal(r.total, 0)
     assert.equal(r.scope_total, 12)
-    assert.deepEqual(r.facets.states, { todo: 0, doing: 0, review: 2, done: 0, shelved: 0 })
+    assert.deepEqual(r.facets.states, { todo: 0, user_review: 0, doing: 0, review: 2, done: 0, shelved: 0, abandoned: 0 })
   })
 
-  test('不认识的状态键丢掉，缺的状态补 0', () => {
+  test('不认识的状态键丢掉，缺的状态补 0（旧服务端没有「评审」的分面也一样补 0，#325）', () => {
     const r = normalizeWorkSearchResult({ facets: { states: { done: 4, archived: 9, constructor: 1 } } })
-    assert.deepEqual(r.facets.states, { todo: 0, doing: 0, review: 0, done: 4, shelved: 0 })
+    assert.deepEqual(r.facets.states, { todo: 0, user_review: 0, doing: 0, review: 0, done: 4, shelved: 0, abandoned: 0 })
+    const legacy = normalizeWorkSearchResult({ facets: { states: { todo: 1, doing: 2, review: 3, done: 4, shelved: 5 } } })
+    assert.deepEqual(legacy.facets.states, { todo: 1, user_review: 0, doing: 2, review: 3, done: 4, shelved: 5, abandoned: 0 })
   })
 
   test('检索词只留非空字符串', () => {

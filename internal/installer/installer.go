@@ -49,10 +49,14 @@ type Prelude struct {
 // IsScript 判断 name 是否是可渲染的安装脚本。
 func IsScript(name string) bool { return name == ScriptSh || name == ScriptPS1 }
 
-// ContentType 返回安装脚本的响应类型。两种脚本都按纯文本发送：浏览器不会渲染或执行，也避开了 MIME 嗅探。
+// ContentType 返回下载内容的响应类型。两种脚本都按纯文本发送：浏览器不会渲染或执行，也避开了 MIME 嗅探；
+// Android 安装包用它专属的类型，手机上的浏览器 / 下载管理器据此才会把它交给系统的包安装器；其余（Agent 二进制）一律是字节流。
 func ContentType(name string) string {
-	if IsScript(name) {
+	switch {
+	case IsScript(name):
 		return "text/plain; charset=utf-8"
+	case ValidAndroidAssetName(name):
+		return "application/vnd.android.package-archive"
 	}
 	return "application/octet-stream"
 }

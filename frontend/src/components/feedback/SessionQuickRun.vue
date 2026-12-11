@@ -8,14 +8,18 @@
 //   - 对话没有在运行（智能体状态不是工作中 / 等你回答 / 等批准），这个预设上一次运行也已结束；
 //   - 其余不能运行的原因（主机离线……）按钮灰掉，原因写在提示里。
 // 对应的预设有多条时，在确认窗里选一条。没有对应预设时什么都不显示：到启动器的「本项目」标签里一键为这个会话创建。
+//
+// 预设的运行正在进行时，这个位置换成「停止」（#408）：运行一开始智能体状态就变成「工作中」、「运行」收起，不换的话这时候没有任何
+// 地方能停它（要去 ExecMesh 里找那条运行）。两步确认（点一下变「确认停止」，几秒内再点才发出），发出后写「停止中…」直到运行结束；
+// 只结束这一次运行，对话本身不受影响，之后「运行」会回来。待批准的运行没有开始执行，停止它叫「撤回」。
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { ChevronDown, ChevronRight, Loader2, Play } from 'lucide-vue-next'
+import { ChevronDown, ChevronRight, Loader2, Play, Square } from 'lucide-vue-next'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import Button from '@/components/ui/button/Button.vue'
 import { toast } from '@/components/ui/sonner'
 import { stateView } from '@/lib/agentState'
 import { quickRun, runFacts, type QuickRun } from '@/lib/terminal/sessionLaunchers'
-import { runNotice } from '@/lib/terminal/launcherRun'
+import { STOP_ARM_MS, runNotice, stopButtonText, stopButtonTitle, stopNotice, stopPhase } from '@/lib/terminal/launcherRun'
 import type { SessionLauncherView } from '@/api/terminal'
 import { useAgentStateStore } from '@/stores/agentState'
 import { useSessionLaunchersStore } from '@/stores/sessionLaunchers'
@@ -63,6 +67,7 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   if (clock !== undefined) window.clearInterval(clock)
+  if (armTimer !== undefined) window.clearTimeout(armTimer)
   if (polled) launchers.stopPolling(polled)
   polled = ''
 })
@@ -113,6 +118,56 @@ async function go() {
   }
 }
 
+// ---- 停止（#408）：预设的运行正在进行时，「运行」换成「停止」 ----
+/** 点过第一下、等着再点一次确认的那次运行。 */
+const armedStopId = ref('')
+let armTimer: number | undefined
+const running = computed(() => (q.value.mode === 'running' ? q.value : null))
+const stopView = computed(() => {
+  const r = running.value
+  if (!r) return null
+  const phase = stopPhase(r.run.run_id, armedStopId.value, launchers.stopRequests, now.value)
+  return {
+    phase,
+    runId: r.run.run_id,
+    state: r.run.state,
+    name: r.preset.name,
+    text: stopButtonText(phase, r.run.state),
+    title: stopButtonTitle(phase, r.run.state, r.run.engine ?? r.preset.engine),
+  }
+})
+
+function disarmStop() {
+  armedStopId.value = ''
+  if (armTimer !== undefined) window.clearTimeout(armTimer)
+  armTimer = undefined
+}
+// 运行结束（或这个会话没有运行了）：待确认的标记没有意义了
+watch(running, r => {
+  if (!r) disarmStop()
+})
+
+async function askStop() {
+  const s = stopView.value
+  if (!s || s.phase === 'stopping') return
+  if (s.phase === 'idle') {
+    // 第一下：只是待确认，几秒内不再点就恢复（误点不会停掉一次可能已经跑了很久的运行）
+    disarmStop()
+    armedStopId.value = s.runId
+    armTimer = window.setTimeout(disarmStop, STOP_ARM_MS)
+    return
+  }
+  disarmStop()
+  try {
+    await launchers.stop(s.runId, props.workflowId)
+    const n = stopNotice(s.state)
+    toast.success(n.title, { description: n.description, duration: 8_000 })
+  } catch (e) {
+    // 请求没发出去（网络、服务端拒绝）：store 已经撤销了「停止中」，按钮回到可点
+    terminal.notifyError(e, `停止「${s.name}」失败`)
+  }
+}
+
 const buttonTitle = computed(() => {
   const m = q.value
   if (m.mode === 'blocked') return `现在不能运行「${m.preset.name}」：${m.reason}`
@@ -126,8 +181,27 @@ const buttonTitle = computed(() => {
 </script>
 
 <template>
+  <!-- 预设的运行正在进行：换成「停止」（两步确认）。「运行」按钮此时不存在，免得点了被服务端以 run_active 拒绝 -->
   <button
-    v-if="q.mode !== 'hidden'"
+    v-if="stopView"
+    type="button"
+    data-testid="session-quick-stop"
+    :data-phase="stopView.phase"
+    :data-state="stopView.state"
+    :data-run-id="stopView.runId"
+    :disabled="stopView.phase === 'stopping'"
+    :title="stopView.title"
+    :aria-label="stopView.title"
+    class="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-sm border px-2 py-1 font-mono text-[11px] outline-none transition-colors focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-70 sm:text-xs"
+    :class="stopView.phase === 'armed' ? 'border-destructive/60 bg-destructive/10 font-medium text-destructive' : 'border-destructive/40 bg-destructive/5 text-destructive hover:bg-destructive/10'"
+    @click="askStop"
+  >
+    <Loader2 v-if="stopView.phase === 'stopping'" class="size-3.5 animate-spin" aria-hidden="true" />
+    <Square v-else class="size-3.5" aria-hidden="true" />
+    <span>{{ stopView.text }}</span>
+  </button>
+  <button
+    v-else-if="q.mode !== 'hidden'"
     type="button"
     data-testid="session-quick-run"
     :data-mode="q.mode"

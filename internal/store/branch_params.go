@@ -68,6 +68,8 @@ func (p SessionParamsPatch) Fields() []string {
 // 它们被点名拒绝，而不是当成「不认识的键」，好让智能体明白这是边界而不是拼写错误。
 var neverOpenParamKeys = map[string]bool{
 	"profile": true, "profile_id": true, "auth": true, "auth_profile": true, "authorization": true, "authorization_profile": true,
+	// 会话自定义授权（#388）：规则、等级、版本号与「是否自定义」同样只有用户本人能改，主会话不能替分支放宽授权。
+	"auth_rules": true, "auth_level": true, "auth_rev": true, "auth_custom": true, "custom_auth": true, "authorization_rules": true,
 	"credential": true, "credentials": true, "token": true, "secret": true, "password": true,
 	"directory": true, "project_directory": true, "dir": true, "cwd": true,
 	"host": true, "host_id": true, "host_name": true,

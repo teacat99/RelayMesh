@@ -1,0 +1,50 @@
+{
+ "cwd": "/work/proj",
+ "durationMs": 69,
+ "duration_ms": 69,
+ "hookEventName": "post_tool_use",
+ "hook_event_name": "PostToolUse",
+ "isBackgrounded": false,
+ "permissionMode": "bypassPermissions",
+ "permission_mode": "bypassPermissions",
+ "sessionId": "7f3c2a10-5b6d-4e8f-9a01-2b3c4d5e6f70",
+ "session_id": "7f3c2a10-5b6d-4e8f-9a01-2b3c4d5e6f70",
+ "timestamp": "2026-12-09T09:47:31.736945290+00:00",
+ "toolInput": {
+  "target_file": "/work/proj/README.md"
+ },
+ "toolInputTruncated": false,
+ "toolName": "read_file",
+ "toolResult": {
+  "FileContent": {
+   "absolute_path": "/work/proj/README.md",
+   "content": "1→# spike\n",
+   "content_concise": "1→# spike\n",
+   "offset": null,
+   "raw_output": "# spike\n",
+   "total_lines": 1
+  },
+  "type": "ReadFile"
+ },
+ "toolResultTruncated": false,
+ "toolUseId": "chatcmpl-tool-00000000000000000000000000000001",
+ "tool_input": {
+  "target_file": "/work/proj/README.md"
+ },
+ "tool_name": "read_file",
+ "tool_response": {
+  "FileContent": {
+   "absolute_path": "/work/proj/README.md",
+   "content": "1→# spike\n",
+   "content_concise": "1→# spike\n",
+   "offset": null,
+   "raw_output": "# spike\n",
+   "total_lines": 1
+  },
+  "type": "ReadFile"
+ },
+ "tool_use_id": "chatcmpl-tool-00000000000000000000000000000001",
+ "transcriptPath": "/home/dev/.grok/agent-host/projects/work-proj/agent-transcripts/7f3c2a10-5b6d-4e8f-9a01-2b3c4d5e6f70/7f3c2a10-5b6d-4e8f-9a01-2b3c4d5e6f70.jsonl",
+ "transcript_path": "/home/dev/.grok/agent-host/projects/work-proj/agent-transcripts/7f3c2a10-5b6d-4e8f-9a01-2b3c4d5e6f70/7f3c2a10-5b6d-4e8f-9a01-2b3c4d5e6f70.jsonl",
+ "workspaceRoot": "/work/proj"
+}

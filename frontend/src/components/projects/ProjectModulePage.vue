@@ -35,7 +35,7 @@ function open(d: KbDoc) {
   void openDoc(router, { workflowId: d.workflow_id, path: d.path, projectId: props.projectId })
 }
 
-const STATE_TEXT: Record<string, string> = { todo: '待办', doing: '进行中', review: '验证中', done: '完成', shelved: '搁置' }
+const STATE_TEXT: Record<string, string> = { todo: '待办', user_review: '评审', doing: '进行中', review: '验证中', done: '完成', shelved: '搁置', abandoned: '废弃' }
 
 watch(() => [props.projectId, props.path], () => void load())
 onMounted(() => void load())

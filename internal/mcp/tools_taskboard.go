@@ -70,6 +70,64 @@ func looseIntPtr(f *looseInt) *int {
 	return &v
 }
 
+// looseBlockers 容忍模型把前置清单写成各种样子（#330 R2）：["#12","Q23"]、[12,"Q23"]、"#12, Q23"、12、"12 Q23"。
+// 字段用指针接：没传 = nil（保持不变），传了 [] 或 ""（清空）= 非 nil 的空清单（清除）。
+// 这里只做「形状」的容错，每一项的写法与是否存在由 store 层校验。
+type looseBlockers []string
+
+func (l *looseBlockers) UnmarshalJSON(b []byte) error {
+	trimmed := strings.TrimSpace(string(b))
+	if trimmed == "null" {
+		return nil
+	}
+	bad := func() error {
+		return fmt.Errorf(`blocked_by 需要前置清单，如 ["#12","Q23"]（任务写 #12，确认项写 Q23；传 [] 清空），收到 %s`, trimmed)
+	}
+	items := []json.RawMessage{b}
+	if strings.HasPrefix(trimmed, "[") {
+		items = nil
+		if err := json.Unmarshal(b, &items); err != nil {
+			return bad()
+		}
+	}
+	out := []string{}
+	for _, it := range items {
+		var raw string
+		if tr := strings.TrimSpace(string(it)); strings.HasPrefix(tr, `"`) {
+			if err := json.Unmarshal(it, &raw); err != nil {
+				return bad()
+			}
+		} else {
+			var f float64
+			if err := json.Unmarshal(it, &f); err != nil || f != math.Trunc(f) || math.Abs(f) > 1e9 {
+				return bad()
+			}
+			raw = strconv.Itoa(int(f))
+		}
+		for _, tok := range strings.FieldsFunc(raw, func(r rune) bool {
+			return r == ',' || r == '，' || r == ';' || r == '；' || r == '、' || r == ' ' || r == '\u3000' || r == '\n' || r == '\t'
+		}) {
+			if tok = strings.TrimSpace(tok); tok != "" {
+				out = append(out, tok)
+			}
+		}
+	}
+	*l = out
+	return nil
+}
+
+// blockersPtr 把 looseBlockers 指针换成 store 要的 *[]string（没传仍是 nil）。
+func blockersPtr(b *looseBlockers) *[]string {
+	if b == nil {
+		return nil
+	}
+	v := []string(*b)
+	if v == nil {
+		v = []string{}
+	}
+	return &v
+}
+
 // taskBoardNode 是 plan / batch 里的一个规划节点：顶层是模块，features 里是它的功能。
 type taskBoardNode struct {
 	Name        string          `json:"name"`
@@ -96,6 +154,12 @@ type taskBoardOp struct {
 	Labels       *[]string  `json:"labels,omitempty"`
 	Refs         *[]string  `json:"refs,omitempty"`
 	ParentTaskID *looseInt  `json:"parent_task_id,omitempty"`
+	// 计划字段（#330 R2）：截止时间、「不早于」时间、前置；更新时传 "" / [] 清除。
+	DueAt     *string        `json:"due_at,omitempty"`
+	NotBefore *string        `json:"not_before,omitempty"`
+	BlockedBy *looseBlockers `json:"blocked_by,omitempty"`
+	// ResumeWhen 是暂缓任务的恢复条件（#424）；更新时传 "" 清除。置 shelved 要在这三项里至少写明一项。
+	ResumeWhen *string `json:"resume_when,omitempty"`
 	// 共享任务板的协作（#175 B2）：Assignee 指派（"" 撤销），Claim 是 accept / decline / deliver / accept_delivery / reject_delivery。
 	Assignee *string `json:"assignee,omitempty"`
 	Claim    string  `json:"claim,omitempty"`
@@ -124,7 +188,7 @@ var taskBoardHowTo = []string{
 	`2) action=plan 一次定义 3–8 个模块（可带功能），例如 modules=[{"name":"终端","features":[{"name":"历史日志"},{"name":"输入法"}]},{"name":"任务"},{"name":"发布与运维"}]；`,
 	`3) action=batch 一次建好任务，module 填已有路径，例如 ops=[{"title":"历史日志平铺","description":"终端历史日志按会话平铺展示，不再逐条折叠；做到打开会话即可滚动查看全部历史。","module":"终端/历史日志","kind":"feature","state":"doing"}]（也可以在同一次调用里带上 modules：先规划、再建任务）；每个任务都写 description（这件事是什么、做到什么算完成，一小段话，用户在 Web 任务页和弹窗里靠它看懂任务），标题只是名字；一个任务 = 一件做完能验证的事，同一件事的评估 → 方案 → 开发不要拆成几个任务；`,
 	`4) 推进时用 batch 成批更新：{"task_ids":[1,2,3],"state":"review"}（review = 验证中），或 {"task_id":4,"progress":"做到哪、下一步","percent":60}；验证通过后置 done 要带 conclusion：{"task_id":4,"state":"done","conclusion":"做了什么、怎么验证的"}；`,
-	`5) 状态绑定你自己的开发流程：做完先置 review（验证中：回归 / e2e / 冒烟在跑），验证全部通过后由你自己置 done，conclusion 必填（没写结论的 done 会被拒绝，新建任务也不能直接是 done）；用户在 Web「任务」页实时看着这份清单，发现问题可以退回或发起改进需求；`,
+	`5) 状态绑定你自己的开发流程：做完先置 review（验证中：回归 / e2e / 冒烟在跑），验证全部通过后由你自己置 done，conclusion 必填（没写结论的 done 会被拒绝，新建任务也不能直接是 done）；方案、结果要等用户评审 / 拍板的置 user_review（评审：先发确认卡 async_ask，进展里写 Q<N>；它是活跃任务、不挡收尾，但会一直被点名），不要把这类任务丢进 shelved（暂缓只留给有回来的路的：置 shelved 必须写 resume_when / blocked_by / not_before 至少一项；不会再做了置 abandoned 并写结论）；用户在 Web「任务」页实时看着这份清单，发现问题可以退回或发起改进需求；`,
 	`6) 之后每次开工、上下文被重置，先 overview：新任务在已有路径里找归属，确实没有合适的功能再用 plan 追加；少于 3 步的小事不用建任务。`,
 }
 
@@ -134,6 +198,8 @@ var taskBoardMaintain = []string{
 	"新任务先在上面的模块树里找归属，module 写完整路径（如 终端/历史日志）；确实没有合适的功能，才用 plan 追加一个功能，不要因为一次对话就新建模块。",
 	"模块是项目稳定的功能域，不是轮次 / 日期 / 会话 / 阶段；用户一次提的多件事各归各的功能域，不要按「这一轮」打包成父任务。",
 	"同一件事的评估 → 方案 → 开发是同一个任务在推进（state / stage / progress），不要拆成几个任务；做完写 conclusion 并推进到 review。",
+	"要等用户评审 / 拍板的任务置 user_review（评审）而不是 shelved（暂缓）：先发确认卡，进展里写 Q<N>；它不挡收尾，但概览与回执会一直点名，别让它悄悄没人理。",
+	"暂缓（shelved）是有回来的路的：置暂缓要写 resume_when（一句话）、blocked_by 或 not_before 至少一项，概览会盘点可恢复与该复评的；决定不做了、不会再回来的置废弃（abandoned，写结论），它不进完成度分母、默认折叠。",
 }
 
 func (s *Server) handleTaskBoard(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -154,12 +220,14 @@ func (s *Server) handleTaskBoard(ctx context.Context, raw json.RawMessage) (any,
 		return s.taskBoardOverview(ctx, args)
 	case "list":
 		return s.taskBoardList(ctx, args)
+	case "digest":
+		return s.taskBoardDigest(ctx, args)
 	case "plan":
 		return s.taskBoardPlan(ctx, args)
 	case "batch":
 		return s.taskBoardBatch(ctx, args)
 	}
-	return nil, fmt.Errorf("unknown action %q for task_board; valid actions: overview (default), list, plan, batch", args.Action)
+	return nil, fmt.Errorf("unknown action %q for task_board; valid actions: overview (default), list, digest, plan, batch", args.Action)
 }
 
 // notifyWorkBoard 通知前端重新取数：规划树变了（modules）和 / 或有一批任务变了（items，不带具体编号）。
@@ -195,19 +263,55 @@ func trimTo(s string, max int) string {
 	return string(r[:max]) + "…"
 }
 
-// openWorkStates 是「未结束」的三个状态。
-var openWorkStates = []string{model.WorkStateTodo, model.WorkStateDoing, model.WorkStateReview}
+// openWorkStates 是「未结束」的四个状态（评审也是活跃任务，只是球在用户手里，见 model.WorkStateUserReview）。
+var openWorkStates = []string{model.WorkStateTodo, model.WorkStateUserReview, model.WorkStateDoing, model.WorkStateReview}
 
 func countsJSON(counts map[string]int) map[string]int {
 	out := map[string]int{}
 	total := 0
 	for _, st := range model.WorkStates {
+		if st == model.WorkStateAbandoned {
+			// 已废弃的不进总数（#424）：完成度 = 完成 ÷（总数 − 废弃）；没有废弃任务时不带这一项，计数与以前逐字一致。
+			if counts[st] > 0 {
+				out[st] = counts[st]
+			}
+			continue
+		}
 		out[st] = counts[st]
 		total += counts[st]
 	}
-	out["open"] = counts[model.WorkStateTodo] + counts[model.WorkStateDoing] + counts[model.WorkStateReview]
+	out["open"] = counts[model.WorkStateTodo] + counts[model.WorkStateUserReview] + counts[model.WorkStateDoing] + counts[model.WorkStateReview]
 	out["total"] = total
 	return out
+}
+
+// addSlimSchedule 把任务的计划信息放进列表 / 概览的任务行（#330 R2）：只在设置了时才带，没设置的任务行形状不变。
+// 时间与 updated_at 同口径（Hub 本地时区，精确到分钟）；列表里只放「还没满足的前置」，完整前置清单用 task_get。
+func addSlimSchedule(m map[string]any, it *model.WorkItem) {
+	if it.DueAt != nil {
+		m["due_at"] = it.DueAt.Local().Format("2006-01-02 15:04")
+	}
+	if it.NotBefore != nil {
+		m["not_before"] = it.NotBefore.Local().Format("2006-01-02 15:04")
+	}
+	if it.DueState != "" {
+		m["due_state"] = it.DueState
+	}
+	if it.Waiting {
+		m["waiting"] = true
+	}
+	if len(it.BlockedOn) > 0 {
+		m["blocked_on"] = it.BlockedOn
+	}
+	if it.Ready {
+		m["ready"] = true
+	}
+	if len(it.BlockedAbandoned) > 0 { // 前置已废弃：要改前置或一并废弃（#424）
+		m["blocked_abandoned"] = it.BlockedAbandoned
+	}
+	if it.ResumeWhen != "" {
+		m["resume_when"] = it.ResumeWhen
+	}
 }
 
 // slimTask 是列表 / 概览里的任务形状：够定位进度就行，完整内容用 task_get。
@@ -232,11 +336,15 @@ func slimTask(it *model.WorkItem, viewer string) map[string]any {
 	if p := trimTo(it.Progress, taskBoardProgressMax); p != "" {
 		m["progress"] = p
 	}
+	addSlimSchedule(m, it)
 	if it.ParentID != nil && it.ParentSeq > 0 {
 		m["parent"] = fmt.Sprintf("#%d", it.ParentSeq)
 	}
 	if it.ChildTotal > 0 {
 		m["children"] = fmt.Sprintf("%d/%d", it.ChildDone, it.ChildTotal)
+	}
+	if it.ChildAbandoned > 0 { // 废弃的子任务不进上面的分母，单独给个数（#424）
+		m["children_abandoned"] = it.ChildAbandoned
 	}
 	// 共享板：任务不是调用方创建时带创建者；已指派时带承接者 / 接取状态 / 派发者（没有指派的任务形状不变）。
 	if viewer != "" && it.WorkflowID != "" && it.WorkflowID != viewer {
@@ -268,6 +376,9 @@ func moduleTreeJSON(list *store.WorkModuleList) []map[string]any {
 	var cur map[string]any
 	for _, m := range list.Modules {
 		node := map[string]any{"path": m.Path, "open": m.Stats.Open(), "done": m.Stats.Done, "total": m.Stats.Total, "percent": m.Stats.Percent}
+		if m.Stats.Abandoned > 0 { // 不进 total / percent，另给个数（#424）
+			node["abandoned"] = m.Stats.Abandoned
+		}
 		if m.Description != "" {
 			node["description"] = m.Description
 		}
@@ -347,10 +458,14 @@ func (s *Server) taskBoardOverview(ctx context.Context, args taskBoardArgs) (any
 	if list.Unassigned.Total > 0 {
 		out["unassigned"] = map[string]int{"open": list.Unassigned.Open(), "total": list.Unassigned.Total}
 	}
-	focus, err := s.store.ListWorkItems(ctx, store.WorkItemFilter{WorkflowID: wf, States: []string{model.WorkStateDoing, model.WorkStateReview}, Limit: 50})
+	focus, err := s.store.ListWorkItems(ctx, store.WorkItemFilter{WorkflowID: wf, States: []string{model.WorkStateUserReview, model.WorkStateDoing, model.WorkStateReview}, Limit: 50})
 	if err != nil {
 		return nil, workToolError("task_board overview", err)
 	}
+	// 评审（等用户评审 / 拍板）排在最前：它们最容易被忽略，而且球不在智能体手里；其余保持「最近更新在前」的次序。
+	sort.SliceStable(focus, func(i, j int) bool {
+		return (focus[i].State == model.WorkStateUserReview) && (focus[j].State != model.WorkStateUserReview)
+	})
 	if len(focus) > taskBoardFocusMax {
 		focus = focus[:taskBoardFocusMax]
 	}
@@ -379,8 +494,56 @@ func (s *Server) taskBoardOverview(ctx context.Context, args taskBoardArgs) (any
 			out["warnings"] = warnings
 		}
 	}
+	s.addReviewOverview(ctx, wf, out)
+	s.addShelvedOverview(ctx, wf, out)
 	s.addWrapupOverview(ctx, wf, out)
+	s.addTrackingOverview(ctx, wf, out)
 	return out, nil
+}
+
+// addReviewOverview 在 task_board overview 里补「评审」区块（#325）：本会话名下评审中的任务、各自多久没人动、
+// 总数与怎么处理；最久的超过 asyncmode.ReviewStaleAfter 没人动时在 warnings 里追加一条。同步 / 异步会话都有，
+// 没有评审任务时什么都不加，概览与以前一致。
+//   - awaiting_user：[{ref, title, idle, progress}]，球在用户手里的任务，别让它们悄悄没人理；
+//   - warnings：评审任务久未处理（>= 3 天），提醒在汇报里点名一次或发确认卡催一下。
+func (s *Server) addReviewOverview(ctx context.Context, wf string, out map[string]any) {
+	now := time.Now()
+	items, total, longest := s.store.UserReviewWaiting(ctx, wf, now, asyncmode.GateListMax)
+	if total == 0 || len(items) == 0 {
+		return
+	}
+	var stale []asyncmode.ReviewTask
+	shown := make([]map[string]any, 0, len(items))
+	for _, it := range items {
+		shown = append(shown, map[string]any{
+			"ref":   fmt.Sprintf("#%d", it.Seq),
+			"title": trimTo(it.Title, 60),
+			"idle":  asyncmode.FormatIdle(it.Idle),
+		})
+		if it.Idle >= asyncmode.ReviewStaleAfter {
+			stale = append(stale, it)
+		}
+	}
+	block := map[string]any{
+		"total": total,
+		"tasks": shown,
+		"how":   "评审 = 任务在评估 / 评审环节，球在用户手里（方案或结果等用户拍板，或评估结论还没出来）。它是活跃任务、不挡收尾；写明在等什么（确认卡 Q<N> 或具体条件），答复来了就接着做并置进行中；决定先不做、或有明确外部等待条件才改成 shelved。",
+	}
+	if total > len(shown) {
+		block["more"] = total - len(shown)
+	}
+	out["awaiting_user"] = block
+	if longest >= asyncmode.ReviewStaleAfter {
+		const advice = "已超 3 天没人动，下次汇报里点名一次，或发确认卡催一下；确实不用等了就改成进行中 / 暂缓。"
+		var warn string
+		if names := asyncmode.ReviewNames(stale, len(stale)); names != "" {
+			warn = fmt.Sprintf("评审任务久未处理：%s（最久 %s没动）——%s", names, asyncmode.FormatIdle(longest), advice)
+		} else { // 最久的那个不在被点名的前几个里：只给总体情况
+			warn = fmt.Sprintf("有评审任务已 %s 没人动——%s", asyncmode.FormatIdle(longest), advice)
+		}
+		prev, _ := out["warnings"].([]string)
+		out["warnings"] = append(prev, warn)
+	}
 }
 
 // addCollaboration 在概览里补「指派给你 / 你派出的 / 等你验收」（#175 B2）：只在共享板上真的有协作指派时才出现，
@@ -657,6 +820,34 @@ func batchEntry(i int, it *model.WorkItem, action string) map[string]any {
 		e["assignee"] = it.AssigneeWorkflowID
 		e["claim"] = it.ClaimState
 	}
+	// 计划字段（#330 R2）：只在设置了时才带，让智能体当场看到规整后的前置与派生状态；没设置的任务行形状不变。
+	if it.DueAt != nil {
+		e["due_at"] = *it.DueAt
+	}
+	if it.NotBefore != nil {
+		e["not_before"] = *it.NotBefore
+	}
+	if len(it.BlockedBy) > 0 {
+		e["blocked_by"] = it.BlockedBy
+	}
+	if it.DueState != "" {
+		e["due_state"] = it.DueState
+	}
+	if it.Waiting {
+		e["waiting"] = true
+	}
+	if len(it.BlockedOn) > 0 {
+		e["blocked_on"] = it.BlockedOn
+	}
+	if it.Ready {
+		e["ready"] = true
+	}
+	if it.ResumeWhen != "" {
+		e["resume_when"] = it.ResumeWhen
+	}
+	if len(it.BlockedAbandoned) > 0 {
+		e["blocked_abandoned"] = it.BlockedAbandoned
+	}
 	return e
 }
 
@@ -789,6 +980,18 @@ func (s *Server) taskBoardBatch(ctx context.Context, args taskBoardArgs) (any, e
 			if op.Assignee != nil {
 				in.Assignee = *op.Assignee
 			}
+			if op.DueAt != nil {
+				in.DueAt = *op.DueAt
+			}
+			if op.NotBefore != nil {
+				in.NotBefore = *op.NotBefore
+			}
+			if bp := blockersPtr(op.BlockedBy); bp != nil {
+				in.BlockedBy = *bp
+			}
+			if op.ResumeWhen != nil {
+				in.ResumeWhen = *op.ResumeWhen
+			}
 			res, err := s.store.CreateWorkItem(ctx, in, actor)
 			pol.note(ctx, "task_board", "batch", 0, res, err)
 			if err != nil {
@@ -817,7 +1020,8 @@ func (s *Server) taskBoardBatch(ctx context.Context, args taskBoardArgs) (any, e
 			failed++
 			continue
 		}
-		patch := store.WorkItemPatch{Note: op.Note, Labels: op.Labels, Refs: op.Refs, Description: op.Description, Progress: op.Progress, Conclusion: op.Conclusion, Percent: percent, ModuleID: mid, Stage: op.Stage, Assignee: op.Assignee, Claim: op.Claim}
+		patch := store.WorkItemPatch{Note: op.Note, Labels: op.Labels, Refs: op.Refs, Description: op.Description, Progress: op.Progress, Conclusion: op.Conclusion, Percent: percent, ModuleID: mid, Stage: op.Stage, Assignee: op.Assignee, Claim: op.Claim,
+			DueAt: op.DueAt, NotBefore: op.NotBefore, BlockedBy: blockersPtr(op.BlockedBy), ResumeWhen: op.ResumeWhen}
 		if t := strings.TrimSpace(op.Title); t != "" {
 			patch.Title = &t
 		}
@@ -912,7 +1116,7 @@ func (s *Server) taskDigestHeader(ctx context.Context, workflowID string) string
 	}
 	var parts []string
 	for _, p := range []struct{ state, label string }{
-		{model.WorkStateDoing, "进行中"}, {model.WorkStateReview, "验证中"}, {model.WorkStateTodo, "待办"},
+		{model.WorkStateUserReview, "评审"}, {model.WorkStateDoing, "进行中"}, {model.WorkStateReview, "验证中"}, {model.WorkStateTodo, "待办"},
 	} {
 		if n := d.Counts[p.state]; n > 0 {
 			parts = append(parts, fmt.Sprintf("%s %d", p.label, n))
@@ -926,7 +1130,7 @@ func (s *Server) taskDigestHeader(ctx context.Context, workflowID string) string
 	}
 	line += fmt.Sprintf("（共 %d，已完成 %d）", d.Total, d.Counts[model.WorkStateDone])
 	if it := d.Latest; it != nil {
-		stateLabel := map[string]string{model.WorkStateDoing: "进行中", model.WorkStateReview: "验证中", model.WorkStateTodo: "待办"}[it.State]
+		stateLabel := map[string]string{model.WorkStateUserReview: "评审", model.WorkStateDoing: "进行中", model.WorkStateReview: "验证中", model.WorkStateTodo: "待办"}[it.State]
 		last := fmt.Sprintf(" ｜ 最近 #%d %s %d%% %s", it.Seq, stateLabel, it.ProgressPct, trimTo(it.Title, 24))
 		if it.ModulePath != "" {
 			last += "〔" + it.ModulePath + "〕"
@@ -944,34 +1148,55 @@ func (s *Server) taskDigestHeader(ctx context.Context, workflowID string) string
 	return line + " ｜ task_board 查看 / 成批更新"
 }
 
-// wrapupMarker 返回回执 tasks: 行末尾与「收尾」有关的三条提示（#232 D2），都只在异步生效的会话里出现：
-//   - 收尾门：门开着、没被「本次放行」、本会话名下确有未完成任务；它与 window: 行互补——窗口为空
-//     （没起算或已用完）时没有 window: 行，这条仍然说明「现在还不能收尾」；
-//   - 暂缓缘由：最近刚置「暂缓」、进展里却没写在等哪张确认卡 / 等什么的任务（软提醒，见 asyncmode.ShelveNote）；
-//   - 答复未接：确认卡已被答复、挂着它的任务却还在暂缓且答复后没人动过（反向软提醒，见 asyncmode.AnsweredNote）。
+// nextTaskHeaderLine 返回回执里的 next: 行（#378）：队列里「下一个该做什么、为什么这样排」，
+// 与任务页「队列」视图里「下一步」的第一项是同一个结果（排序规则只在 model.BuildWorkQueue 一份）。
+// 「下一个」只从本会话名下、待办、没被前置挡住、「不早于」已到的任务里挑（口径同收尾门，共享板上别人的任务不算）。
 //
-// 同步会话、门已关或已放行、没有这类任务时都返回空串，回执与升级前逐字一致。
+// 只在异步生效的会话里出现；同步会话、没有可开工的待办、查询出错时都返回空串，回执与升级前逐字一致（这是软提示，不能拖垮回执）。
+func (s *Server) nextTaskHeaderLine(ctx context.Context, workflowID string) string {
+	now := time.Now()
+	info, err := s.store.WorkflowModeInfo(ctx, workflowID, now)
+	if err != nil || !info.State.Effective {
+		return ""
+	}
+	pick, err := s.store.WorkQueueNext(ctx, workflowID, now)
+	if err != nil || pick == nil {
+		return ""
+	}
+	return fmt.Sprintf("next: #%d %s（%s）", pick.Seq, trimTo(pick.Title, 40), pick.Why)
+}
+
+// wrapupMarker 返回回执 tasks: 行末尾与「停靠任务」有关的三条提示（#232 D2；#325 加入评审），都只在异步生效的会话里出现：
+//   - 评审：本会话名下有几项在等用户评审 / 拍板、最久几天没人动（超过 3 天再提醒点名一次或发卡催一下），
+//     它们不挡收尾，靠这条「一直被点名」不被遗忘；
+//   - 缘由未写：最近刚置「评审」或「暂缓」、进展里却没写在等哪张确认卡 / 等什么的任务（软提醒，见 asyncmode.ShelveNote）；
+//   - 答复未接：确认卡已被答复、挂着它的任务却还在评审 / 暂缓且答复后没人动过（反向软提醒，见 asyncmode.AnsweredNote）；
+//     收尾门开着时它是 wrapup: 行里挡着收尾的一类（见 asyncmode.Wrapup），这里不再重复，只在门关着时作为软提醒保留。
+//
+// 「未完成任务挡着收尾」从 #376 起只在 wrapup: 行里说（回执里单一来源），不再在这一行里重复。
+// 同步会话、没有这类任务时都返回空串，回执与升级前逐字一致。
 func (s *Server) wrapupMarker(ctx context.Context, workflowID string) string {
 	now := time.Now()
 	info, err := s.store.WorkflowModeInfo(ctx, workflowID, now)
 	if err != nil || !info.State.Effective {
 		return ""
 	}
-	var out string
-	if !info.Row.StrictWrapupOff && !info.Row.GateReleased {
-		if g, err := s.store.WorkflowGate(ctx, workflowID); err == nil {
-			out += asyncmode.GateMarker(g.Tasks, g.Total)
-		}
-	}
-	tasks, total := s.store.ShelvedUnexplained(ctx, workflowID, now, asyncmode.GateListMax)
+	reviews, reviewTotal, longest := s.store.UserReviewWaiting(ctx, workflowID, now, asyncmode.GateListMax)
+	out := asyncmode.ReviewMarker(reviews, reviewTotal, longest)
+	tasks, total := s.store.ParkedUnexplained(ctx, workflowID, now, asyncmode.GateListMax)
 	out += asyncmode.ShelveMarker(tasks, total)
-	answered, answeredTotal := s.store.ShelvedAfterAnswer(ctx, workflowID, now, asyncmode.GateListMax)
-	return out + asyncmode.AnsweredMarker(answered, answeredTotal)
+	if info.Row.StrictWrapupOff {
+		answered, answeredTotal := s.store.ParkedAfterAnswer(ctx, workflowID, now, asyncmode.GateListMax)
+		out += asyncmode.AnsweredMarker(answered, answeredTotal)
+	}
+	return out
 }
 
-// addWrapupOverview 在 task_board overview 里补收尾门与暂缓缘由（#232 D2）；非异步会话什么都不加，概览与以前一致。
+// addWrapupOverview 在 task_board overview 里补收尾门与评审 / 暂缓缘由（#232 D2；#325）；非异步会话什么都不加，概览与以前一致。
 //   - wrapup_gate：门开着且有未完成任务时，列出挡着收尾的任务（含状态与标题）和放下它们的两条出路；
-//   - warnings：刚暂缓却没写缘由的任务、确认卡已答复而任务还在暂缓的任务（追加在结构性警告之后）。
+//   - warnings：刚置评审 / 暂缓却没写缘由的任务、确认卡已答复而任务还在评审 / 暂缓的任务（追加在结构性警告之后）。
+//
+// 评审本身的清单与久未处理警告在 addReviewOverview 里（同步 / 异步都有）。
 func (s *Server) addWrapupOverview(ctx context.Context, wf string, out map[string]any) {
 	now := time.Now()
 	info, err := s.store.WorkflowModeInfo(ctx, wf, now)
@@ -988,25 +1213,25 @@ func (s *Server) addWrapupOverview(ctx context.Context, wf string, out map[strin
 			gate := map[string]any{
 				"total": g.Total,
 				"tasks": shown,
-				"how":   "这些任务清零前回复窗口不走、也不能收尾：做完的置 done（带结论）；必须等用户拍板的先发确认卡（async_ask）再置 shelved 并在进展里写 Q<N>；等外部条件的置 shelved 并写明等什么。",
+				"how":   "这些任务清零前回执会说「还不能收尾」、stop hook 也会追问：做完的置 done（带结论）；必须等用户拍板的先发确认卡（async_ask）再置 user_review（评审）并在进展里写 Q<N>；等外部条件 / 决定先不做的置 shelved（暂缓，必须写 resume_when / blocked_by / not_before 至少一项）；决定不做了的置 abandoned（已废弃，写结论）。",
 			}
 			if g.Total > len(shown) {
 				gate["more"] = g.Total - len(shown)
 			}
 			if g.Released {
 				gate["released"] = true
-				gate["how"] = "用户已「本次放行」收尾门：窗口照常倒计时，这些任务不再挡着；能做完的仍请做完，其余置 shelved 并写明缘由。"
+				gate["how"] = "用户已「本次放行」收尾门：这些任务不再挡着收尾（回执说可以收尾、stop hook 不再追问）；能做完的仍请做完，其余等用户拍板的置 user_review（评审）、先不做的置 shelved（暂缓，写恢复条件）、不做了的置 abandoned（已废弃，写结论）。"
 			}
 			out["wrapup_gate"] = gate
 		}
 	}
-	if tasks, total := s.store.ShelvedUnexplained(ctx, wf, now, asyncmode.GateListMax); total > 0 {
-		warn := fmt.Sprintf("刚置「暂缓」的 %s 进展里没写缘由：%s。", asyncmode.GateNames(tasks, total), asyncmode.ShelveNote)
+	if tasks, total := s.store.ParkedUnexplained(ctx, wf, now, asyncmode.GateListMax); total > 0 {
+		warn := fmt.Sprintf("刚置「评审」或「暂缓」的 %s 进展里没写缘由：%s。", asyncmode.GateNames(tasks, total), asyncmode.ShelveNote)
 		prev, _ := out["warnings"].([]string)
 		out["warnings"] = append(prev, warn)
 	}
-	if items, total := s.store.ShelvedAfterAnswer(ctx, wf, now, asyncmode.GateListMax); total > 0 {
-		warn := fmt.Sprintf("确认卡已答复、任务还在暂缓：%s——%s。", asyncmode.AnsweredNames(items, total), asyncmode.AnsweredNote)
+	if items, total := s.store.ParkedAfterAnswer(ctx, wf, now, asyncmode.GateListMax); total > 0 {
+		warn := fmt.Sprintf("确认卡已答复、任务还在评审 / 暂缓：%s——%s。", asyncmode.AnsweredNames(items, total), asyncmode.AnsweredNote)
 		prev, _ := out["warnings"].([]string)
 		out["warnings"] = append(prev, warn)
 	}

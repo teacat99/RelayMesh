@@ -114,7 +114,7 @@ func TestClaimStaleOffersOnlyOpenOffers(t *testing.T) {
 	declined := mustCreate(t, st, WorkItemInput{WorkflowID: "wf-1", Title: "已拒绝", Assignee: "wf-2"}, mgr)
 	mustUpdate(t, st, declined.ID, WorkItemPatch{Claim: "decline", Note: "排满了"}, dev)
 	shelved := mustCreate(t, st, WorkItemInput{WorkflowID: "wf-1", Title: "已搁置", Assignee: "wf-2"}, mgr)
-	mustUpdate(t, st, shelved.ID, WorkItemPatch{State: sp(model.WorkStateShelved), Conclusion: sp("先不做")}, mgr)
+	mustUpdate(t, st, shelved.ID, WorkItemPatch{State: sp(model.WorkStateShelved), Conclusion: sp("先不做"), ResumeWhen: sp("等排期")}, mgr)
 	mustCreate(t, st, WorkItemInput{WorkflowID: "wf-1", Title: "自己做", Assignee: "wf-1"}, mgr)
 	mustCreate(t, st, WorkItemInput{WorkflowID: "wf-1", Title: "没有指派"}, mgr)
 	byHuman := mustCreate(t, st, WorkItemInput{WorkflowID: "wf-1", Title: "用户派的", Assignee: "wf-3"}, human)

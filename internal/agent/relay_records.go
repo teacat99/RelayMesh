@@ -65,7 +65,8 @@ func (r *relay) serveRecordRead(m termproto.RecordRead) {
 		if r.closed.Load() || r.ctx.Err() != nil {
 			return
 		}
-		pg, err := rs.Read(m.SID, seg, off, termproto.MaxRecordFrameData)
+		// 加密页要在事件字节之外再带上密钥头（termproto.SealedFrameReserve 里预留了），整帧不能超过 MaxRecordFrameData。
+		pg, err := rs.Read(m.SID, seg, off, termproto.MaxRecordFrameData-termproto.SealedFrameReserve)
 		if err != nil {
 			if errors.Is(err, record.ErrNotFound) {
 				r.failRecord(m.Req, termproto.RecReasonNotFound)
@@ -87,8 +88,14 @@ func (r *relay) serveRecordRead(m termproto.RecordRead) {
 		if last {
 			flags |= termproto.RecFlagLast
 		}
+		data := pg.Data
+		if pg.Header != nil {
+			// 加密页：Agent 只原样转交密文（连同它的密钥头），解密只有 Hub 做得到。
+			flags |= termproto.RecFlagSealed
+			data = termproto.EncodeSealedRecordData(pg.Header, pg.Data)
+		}
 		frame := termproto.EncodeRecord(termproto.RecordChunk{
-			Req: m.Req, Flags: flags, Seg: pg.Seg, Off: pg.Off, NextSeg: pg.NextSeg, NextOff: pg.NextOff, Data: pg.Data,
+			Req: m.Req, Flags: flags, Seg: pg.Seg, Off: pg.Off, NextSeg: pg.NextSeg, NextOff: pg.NextOff, Data: data,
 		})
 		if err := r.write(websocket.MessageBinary, frame); err != nil {
 			return

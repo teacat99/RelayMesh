@@ -249,10 +249,11 @@ func TestUninstallWindowsRemovesBothTasksAgentFirst(t *testing.T) {
 		fs := strings.Fields(cmd)
 		seq = append(seq, fs[1]+":"+fs[3])
 	}
-	// 最后一条查询是「远程卸载留下的一次性任务」是否存在（普通的手动卸载里它不存在，只查询不删除）
+	// 最后两条查询是「远程卸载留下的一次性任务」与「Web 一键升级留下的升级器任务」是否存在
+	// （普通的手动卸载、没升级过时它们不存在，只查询不删除）
 	want := "/Query:RelayMeshAgent-HOST_alice /End:RelayMeshAgent-HOST_alice /Delete:RelayMeshAgent-HOST_alice " +
 		"/Query:RelayMeshHolder-HOST_alice /End:RelayMeshHolder-HOST_alice /Delete:RelayMeshHolder-HOST_alice " +
-		"/Query:RelayMeshAgent-HOST_alice-Uninstall"
+		"/Query:RelayMeshAgent-HOST_alice-Uninstall /Query:RelayMeshAgent-HOST_alice-Updater"
 	if strings.Join(seq, " ") != want {
 		t.Fatalf("应先卸 Agent 任务，再卸守护进程任务:\n%s", strings.Join(f.cmds, "\n"))
 	}

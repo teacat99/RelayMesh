@@ -279,9 +279,10 @@ func TestSessionLaunchersSuggestsWhenNothingCorresponds(t *testing.T) {
 }
 
 func TestSessionLaunchersNoSuggestionReasons(t *testing.T) {
-	t.Run("预设数量到上限", func(t *testing.T) {
+	t.Run("预设数量到安全上限", func(t *testing.T) {
 		f := sessionFixture(t)
-		for i := 0; i < store.MaxTerminalLaunchers; i++ {
+		f.env.store.SetTerminalLauncherLimit(3) // 安全阀调小（只改这个测试自己的库，不串扰并行的测试）：错误路径不必真的建几百条
+		for i := 0; i < f.env.store.TerminalLauncherLimit(); i++ {
 			f.saveLauncherAt(t, fmt.Sprintf("q%d", i), fmt.Sprintf("占位 %d", i), f.a.code, "/work/elsewhere", nil)
 		}
 		v := f.sessionLaunchers(t, sessWF)

@@ -34,6 +34,7 @@ import {
   safeFileName,
   toAsciicast,
   toPlainText,
+  unreadableRecordText,
   type Item,
   type RecEvent,
   type RecInfo,
@@ -416,6 +417,9 @@ function describeError(e: unknown): { phase: Phase; text: string } {
       return { phase: 'gone', text: '没有找到这个会话的记录。' }
     case 'host_offline':
       return { phase: 'offline', text: err.message }
+    case 'record_unreadable':
+      // 记录是加密的、Hub 解不开（#329 第 2 期）：不是主机离线，也不是记录损坏的通用提示，要把原因与办法说清楚。
+      return { phase: 'error', text: unreadableRecordText(err.message, err.data.reason) }
     case 'busy':
     case 'agent_timeout':
       // 服务端的提示本身已带「请稍后重试」的就不再重复。

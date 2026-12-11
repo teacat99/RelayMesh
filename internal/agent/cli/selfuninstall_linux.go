@@ -46,11 +46,15 @@ func selfUninstaller(env Env, _ common, cfg resolved) func(purge bool) error {
 }
 
 // selfUpgrader 返回交给 agent.Options.SelfUpgrade 的能力；nil 表示这个 Agent 不能被 Web 一键升级
-// （条件与远程卸载相同：必须是被 systemd 管理的常驻服务），此时 Agent 不会声明升级能力。
+// （条件与远程卸载相同：必须是被 systemd 管理的常驻服务；没有 systemd 的 OpenWrt 系固件走 procd 的升级器，
+// 它由能力闸门 procdSelfUpgradeStage 控制），此时 Agent 不会声明升级能力。
 func selfUpgrader(env Env, _ common, cfg resolved) *agent.SelfUpgrade {
 	ops, ok := realSelfOps()
 	if !ok {
 		return nil
 	}
-	return linuxSelfUpgrader(ops, env, cfg)
+	if su := linuxSelfUpgrader(ops, env, cfg); su != nil {
+		return su
+	}
+	return realPosixSelfUpgrader(env, cfg)
 }

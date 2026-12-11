@@ -168,6 +168,100 @@ func TestHelloJSONRoundTrip(t *testing.T) {
 	}
 }
 
+// 探测握手（#336）是向后兼容的扩展：新增的字段缺省时与旧版逐字节一致，旧版收到新字段时忽略它们。
+// 这条契约错了，后果是「升级预演把还在线的旧进程顶下线」，所以单独锁住。
+func TestChallengeCapsBackwardCompat(t *testing.T) {
+	// 旧版 Hub 发的挑战没有 caps：新版必须解成「没有任何能力」，探测方据此不发 probe。
+	old := []byte(`{"t":"challenge","v":1,"nonce":"abc"}`)
+	var c Challenge
+	if err := json.Unmarshal(old, &c); err != nil {
+		t.Fatal(err)
+	}
+	if c.Has(CapProbe) || len(c.Caps) != 0 {
+		t.Fatalf("旧版挑战不该带任何能力: %+v", c)
+	}
+
+	// 新版 Hub 声明了能力；同一份 JSON 被旧版（没有 Caps 字段的结构）读取时必须原样解出其余字段。
+	data, err := Marshal(Challenge{T: TChallenge, V: ProtocolVersion, Nonce: "n", Caps: []string{CapProbe}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back Challenge
+	if err := json.Unmarshal(data, &back); err != nil || !back.Has(CapProbe) || back.Has("other") {
+		t.Fatalf("新版挑战往返不一致: %+v %v", back, err)
+	}
+	var legacy struct {
+		T     string `json:"t"`
+		V     int    `json:"v"`
+		Nonce string `json:"nonce"`
+	}
+	if err := json.Unmarshal(data, &legacy); err != nil || legacy.T != TChallenge || legacy.V != ProtocolVersion || legacy.Nonce != "n" {
+		t.Fatalf("旧版结构读新挑战失败: %+v %v", legacy, err)
+	}
+
+	// 没有声明能力时，序列化结果不含 caps：旧版 Hub / 新版 Agent 的组合没有任何多余字节。
+	plain, err := Marshal(Challenge{T: TChallenge, V: ProtocolVersion, Nonce: "n"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(plain), "caps") {
+		t.Fatalf("无能力时不应输出 caps: %s", plain)
+	}
+}
+
+func TestHelloProbeFlagBackwardCompat(t *testing.T) {
+	// 真握手的 Hello 不带 probe 字段（与旧版逐字节一致）；探测握手带 probe:true 且往返不丢。
+	real := goldenHello(t)
+	data, err := Marshal(real)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "probe") {
+		t.Fatalf("真握手不应出现 probe 字段: %s", data)
+	}
+	var back Hello
+	if err := json.Unmarshal(data, &back); err != nil || back.Probe {
+		t.Fatalf("真握手解出 Probe 应为 false: %+v %v", back, err)
+	}
+
+	probe := goldenHello(t)
+	probe.Probe = true
+	data, err = Marshal(probe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back2 Hello
+	if err := json.Unmarshal(data, &back2); err != nil || !back2.Probe {
+		t.Fatalf("探测握手往返丢了 probe: %s %v", data, err)
+	}
+	// 探测与真握手的签名、公钥、版本校验完全相同：探测不是一条绕过验证的捷径。
+	if _, _, err := back2.Decode(); err != nil {
+		t.Fatalf("探测握手也必须通过同样的解码校验: %v", err)
+	}
+	back2.V = ProtocolVersion + 1
+	if _, _, err := back2.Decode(); !errors.Is(err, ErrUnsupportedVersion) {
+		t.Fatalf("探测握手的协议版本不符应被拒绝: %v", err)
+	}
+}
+
+func TestProbeOKFrame(t *testing.T) {
+	data, err := Marshal(ProbeOK{T: TProbeOK, Status: WelcomeEnabled, MachineCode: "abcd"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if typ, err := ParseType(data); err != nil || typ != TProbeOK {
+		t.Fatalf("类型嗅探失败: %q %v", typ, err)
+	}
+	var back ProbeOK
+	if err := json.Unmarshal(data, &back); err != nil || back.Status != WelcomeEnabled || back.MachineCode != "abcd" {
+		t.Fatalf("往返不一致: %+v %v", back, err)
+	}
+	// 它不能被误当成 welcome：两个帧的类型字符串必须不同，旧版 Agent 把不认识的类型当成握手失败。
+	if TProbeOK == TWelcome {
+		t.Fatal("probe_ok 与 welcome 的类型不能相同")
+	}
+}
+
 func TestMetaSanitized(t *testing.T) {
 	m := Meta{
 		Host: "  evil\x1b[31m\nhost\u202eevil  ",
@@ -206,6 +300,43 @@ func TestMetaSanitized(t *testing.T) {
 	}
 	if !(Meta{Uninstall: true}).Sanitized().Uninstall || (Meta{}).Sanitized().Uninstall {
 		t.Fatal("Uninstall 能力位应原样保留，且缺省为 false（旧版本 Agent 没有这一项）")
+	}
+}
+
+// 运行环境与权限提供者（#355）：只放行已知取值；提供者只在环境已知时才有意义；旧版本没有这两项时保持为空。
+func TestMetaSanitizedEnvProv(t *testing.T) {
+	for _, prov := range []string{ProvNative, ProvShizuku, ProvSU} {
+		got := Meta{Env: EnvAndroid, Prov: prov}.Sanitized()
+		if got.Env != EnvAndroid || got.Prov != prov {
+			t.Fatalf("已知的环境与提供者应原样保留（%s）: %+v", prov, got)
+		}
+	}
+	got := Meta{Env: EnvAndroid}.Sanitized()
+	if got.Env != EnvAndroid || got.Prov != "" {
+		t.Fatalf("没有声明提供者时应为空，不能替它补一个: %+v", got)
+	}
+	for _, bad := range []string{"", "Android", "ANDROID", "android ", "termux", "linux", "<script>", strings.Repeat("a", 4000)} {
+		if got := (Meta{Env: bad, Prov: ProvSU}).Sanitized(); got.Env != "" || got.Prov != "" {
+			t.Fatalf("未知环境 %q 应整体丢弃（连同提供者）: %+v", bad, got)
+		}
+	}
+	for _, bad := range []string{"root", "NATIVE", "native\n", "../su", strings.Repeat("s", 4000)} {
+		if got := (Meta{Env: EnvAndroid, Prov: bad}).Sanitized(); got.Env != EnvAndroid || got.Prov != "" {
+			t.Fatalf("未知提供者 %q 应丢弃但保留环境: %+v", bad, got)
+		}
+	}
+	old := Meta{Host: "h", Priv: PrivRoot}.Sanitized()
+	if old.Env != "" || old.Prov != "" {
+		t.Fatalf("旧版本 Agent 的握手没有这两项，净化后必须仍为空: %+v", old)
+	}
+	// 线上格式：缺省时不出现在 JSON 里（旧 Hub 看到的帧与以前逐字相同），有值时是 env / prov。
+	raw, err := json.Marshal(Meta{Host: "h"})
+	if err != nil || strings.Contains(string(raw), `"env"`) || strings.Contains(string(raw), `"prov"`) {
+		t.Fatalf("缺省时不应序列化 env / prov: %s %v", raw, err)
+	}
+	raw, _ = json.Marshal(Meta{Host: "h", Env: EnvAndroid, Prov: ProvNative})
+	if !strings.Contains(string(raw), `"env":"android"`) || !strings.Contains(string(raw), `"prov":"native"`) {
+		t.Fatalf("线上字段名不符: %s", raw)
 	}
 }
 

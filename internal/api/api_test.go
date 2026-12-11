@@ -446,8 +446,9 @@ func TestAPI_SessionImageAndCredentials(t *testing.T) {
 		t.Fatalf("failed to submit feedback with image: %v", err)
 	}
 
-	// GET 图片端点
-	reqImg := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/v1/sessions/%s/images/0", sess.ID), nil)
+	// GET 图片端点（#366：图片内容哈希就是访问凭据，链接必须带 ?hash=）
+	imgURL := fmt.Sprintf("/api/v1/sessions/%s/images/0?hash=%s", sess.ID, model.ImageContentHash(samplePNG))
+	reqImg := httptest.NewRequest(http.MethodGet, imgURL, nil)
 	wImg := httptest.NewRecorder()
 	srv.Engine().ServeHTTP(wImg, reqImg)
 	if wImg.Code != http.StatusOK {
@@ -468,7 +469,7 @@ func TestAPI_SessionImageAndCredentials(t *testing.T) {
 	}
 
 	// 5. 测试 If-None-Match 304 快速协商
-	req304 := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/v1/sessions/%s/images/0", sess.ID), nil)
+	req304 := httptest.NewRequest(http.MethodGet, imgURL, nil)
 	req304.Header.Set("If-None-Match", etag)
 	w304 := httptest.NewRecorder()
 	srv.Engine().ServeHTTP(w304, req304)
@@ -582,7 +583,7 @@ func TestAPI_ImageRateLimit(t *testing.T) {
 		t.Fatalf("failed to submit feedback: %v", err)
 	}
 
-	reqImg := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/v1/sessions/%s/images/0", sess.ID), nil)
+	reqImg := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/v1/sessions/%s/images/0?hash=%s", sess.ID, model.ImageContentHash(samplePNG)), nil)
 	wImg := httptest.NewRecorder()
 	srv.Engine().ServeHTTP(wImg, reqImg)
 	if wImg.Code != http.StatusOK {

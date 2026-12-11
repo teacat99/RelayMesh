@@ -33,6 +33,10 @@ const HolderCapSSHStore = "ssh_store"
 // 升级只替换 Agent、不会重启会话守护进程，而记录引擎在守护进程里，所以 Hub 靠这个能力位判断一台主机上的设置是否已经生效。
 const HolderCapRecLines = "rec_lines"
 
+// HolderCapRecEnc 声明记录引擎支持「Agent 端信封加密」（Policy.RecEnc，#329 第 2 期）。
+// 同 HolderCapRecLines：记录引擎在会话守护进程里，Agent 升级不会重启它，所以 Hub 靠这个能力位判断一台主机的新记录是否已经加密。
+const HolderCapRecEnc = "rec_enc"
+
 // ssh_op 的操作类型。
 const (
 	SSHOpProbe    = "probe"     // 只做密钥交换取回主机公钥，不发送任何认证信息

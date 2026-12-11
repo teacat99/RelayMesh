@@ -29,6 +29,9 @@ const (
 	// KindBoardStale 是共享任务板上「指派派出后很久没人接」的一次性提醒（#180 B3d）：给用户看的，不属于任何会话。
 	// 受免打扰约束；ntfy 通道默认不推（在「各类消息的优先级」里打开才推）。
 	KindBoardStale Kind = "board_stale"
+	// KindCapsuleDue 是「恢复胶囊该更新了」的轻提醒（#348）：给用户看的，只有 ntfy 通道——网页里的呈现是会话页的黄条，
+	// 不弹桌面通知。受免打扰与会话静音约束；要先在恢复胶囊提醒设置里打开「ntfy 推送」才会产生这类事件。
+	KindCapsuleDue Kind = "capsule_due"
 
 	// 永不通知：任务 / 进展更新与系统行只在界面里体现。
 	KindTaskUpdate  Kind = "task_update"
@@ -52,6 +55,7 @@ var kindSpecs = map[Kind]kindSpec{
 	KindAskCard:          {browser: true, ntfy: true},
 	KindRunEnd:           {ntfy: true},
 	KindBoardStale:       {browser: true, ntfy: true},
+	KindCapsuleDue:       {ntfy: true},
 	KindTaskUpdate:       {never: true},
 	KindSystemEvent:      {never: true},
 }

@@ -121,6 +121,16 @@ type HeadlessRun struct {
 	// Origin 标记预设是怎么来的：空 = 手工建的；HeadlessOriginEnableAgent = 会话页「启用 Agent」自动建的（#176）。
 	// 只用来在启动器清单里给它打标记、以及让「启用 Agent」再次点击时复用同一条预设，不改变运行行为。
 	Origin string `json:"origin,omitempty"`
+	// Engine 是这条预设用哪个引擎运行（#384）：空 / cli = Cursor CLI（默认，命令与之前一个字节都不变）；sdk = Cursor SDK（垫片 relaymesh-sdk-agent）。
+	// 没有新表、没有新列：存进预设的运行配置里，旧版本读到不认识的字段会忽略它（回滚无害），只是那条预设会按 CLI 运行。
+	Engine string `json:"engine,omitempty"`
+	// SDK 是 SDK 引擎的专属开关（模式 / MCP 范围 / 设置层 / 子 Agent / Max / 模型参数 / 智能体名），只有 Engine 为 sdk 时才有意义；nil = 全部默认。
+	SDK *HeadlessSDK `json:"sdk,omitempty"`
+	// ResourceStats 是 CLI 引擎的「记录资源占用」开关（#407，默认关）：打开后这个预设发起的运行，主机上的守护进程每隔几秒量一次运行进程组的
+	// 内存 / 进程数 / CPU，写成 system/rm_stats 行混进运行输出（与 SDK 垫片写的同一种行），Hub 据此画与 SDK 预设同款的资源曲线，并记下运行起点的对话存储大小。
+	// 只有 Linux 主机、且 Agent 已升级到带这个功能的版本才有数据；运行要被监视（填了工作流编号）才有曲线。没有新表、没有新列：存进预设的运行配置里，
+	// 旧版本读到不认识的字段会忽略它（回滚无害）。SDK 引擎的采样归垫片，规整时会清掉这个开关。
+	ResourceStats bool `json:"resource_stats,omitempty"`
 }
 
 // HeadlessOriginEnableAgent 是 HeadlessRun.Origin 的取值：这条预设是会话页「启用 Agent」自动建的。
@@ -149,9 +159,12 @@ const (
 	HeadlessAfterContinue = "continue"
 )
 
-// EffectiveBin 返回实际使用的可执行文件。
+// EffectiveBin 返回实际使用的可执行文件：没填时 CLI 引擎用命令名 agent，SDK 引擎用垫片的约定位置。
 func (r HeadlessRun) EffectiveBin() string {
 	if r.Bin == "" {
+		if r.IsSDK() {
+			return DefaultSDKBin
+		}
 		return DefaultHeadlessBin
 	}
 	return r.Bin
@@ -218,6 +231,10 @@ func (r HeadlessRun) EffectiveAutoResumeOK() time.Duration {
 // EffectiveMaxRunSeconds 是 EffectiveMaxRunMinutes 换算成秒：交给执行通道当这次运行的超时。
 func (r HeadlessRun) EffectiveMaxRunSeconds() int { return r.EffectiveMaxRunMinutes() * 60 }
 
+// HasOwnMaxRun 报告预设自己有没有设「最长运行时间」（#393 C）：没设时生效的是平台单次运行上限（7 天），那不是用户的选择，
+// 写进提示词对模型没有信息量；设了才值得提醒智能体「到点之前先汇报进度」。
+func (r HeadlessRun) HasOwnMaxRun() bool { return r.MaxRunMinutes > 0 }
+
 // normalize 规整各字段：提示词是单行文本，空白折叠成一个空格；其余字段只去掉首尾空白，权限姿态转小写；
 // 最长运行时间超过平台上限的收进上限（负数留给 validate 拒绝）。
 func (r HeadlessRun) normalize() HeadlessRun {
@@ -244,7 +261,7 @@ func (r HeadlessRun) normalize() HeadlessRun {
 	if r.AutoResumeOKMinutes > MaxAutoResumeOKMinutes {
 		r.AutoResumeOKMinutes = MaxAutoResumeOKMinutes
 	}
-	return r
+	return r.normalizeEngine()
 }
 
 // validate 检查一份（已规整的）运行配置；错误信息面向用户，并带上出问题的字段。
@@ -307,7 +324,11 @@ func (r HeadlessRun) validate() error {
 	case HeadlessSourceContinue:
 		switch {
 		case r.ConversationID != "":
-			return fmt.Errorf("%w：「最近会话」由 Cursor CLI 决定接哪个对话，不能再固定对话编号：要固定，就选「指定会话」；要接最近的，就清空对话编号", ErrInvalidLauncher)
+			decider := "Cursor CLI"
+			if r.IsSDK() {
+				decider = "SDK 垫片"
+			}
+			return fmt.Errorf("%w：「最近会话」由 %s 决定接哪个对话，不能再固定对话编号：要固定，就选「指定会话」；要接最近的，就清空对话编号", ErrInvalidLauncher, decider)
 		case r.WorkflowID == "":
 			return fmt.Errorf("%w：「最近会话」需要填工作流编号：它用来归属这次运行、在聊天里记系统行、判断有没有向 RelayMesh 汇报", ErrInvalidLauncher)
 		}
@@ -316,6 +337,9 @@ func (r HeadlessRun) validate() error {
 	case "", HeadlessOriginEnableAgent:
 	default:
 		return fmt.Errorf("%w：不认识的预设来源", ErrInvalidLauncher)
+	}
+	if err := r.validateEngine(); err != nil {
+		return err
 	}
 	if r.Prompt != "" {
 		switch n := utf8.RuneCountInString(r.Prompt); {

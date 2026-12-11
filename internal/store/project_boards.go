@@ -38,11 +38,12 @@ type ProjectBoardView struct {
 	// Members 是项目成员里「有任务、且任务在这张板上」的工作流。
 	Members []string `json:"workflows"`
 	// 下面几个数是整张板的（口径同任务清单的概况）。
-	Total     int       `json:"total"`
-	Active    int       `json:"active"`
-	Doing     int       `json:"doing"`
-	Review    int       `json:"review"`
-	UpdatedAt time.Time `json:"updated_at"`
+	Total      int       `json:"total"`
+	Active     int       `json:"active"`
+	Doing      int       `json:"doing"`
+	Review     int       `json:"review"`
+	UserReview int       `json:"user_review"` // 评审中（球在用户手里，#325）
+	UpdatedAt  time.Time `json:"updated_at"`
 }
 
 // ProjectBoardList 是 ProjectBoardsOf 的结果。
@@ -92,7 +93,7 @@ func (s *Store) ProjectBoardsOf(ctx context.Context, projectID uint) (*ProjectBo
 		}
 		if !counted[st.BoardKey] {
 			counted[st.BoardKey] = true
-			b.Total, b.Active, b.Doing, b.Review, b.UpdatedAt = st.Total, st.Active, st.Doing, st.Review, st.UpdatedAt
+			b.Total, b.Active, b.Doing, b.Review, b.UserReview, b.UpdatedAt = st.Total, st.Active, st.Doing, st.Review, st.UserReview, st.UpdatedAt
 		}
 		// 代表工作流优先取项目成员（页面里以项目为单位，成员更贴切）；板上没有成员时取第一个有任务的工作流。
 		if b.WorkflowID == "" || (memberSet[st.WorkflowID] && !memberSet[b.WorkflowID]) {

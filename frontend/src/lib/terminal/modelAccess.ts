@@ -167,6 +167,27 @@ export function wouldRevoke(rows: readonly AccessToken[], code: string): AccessT
   return rows.filter(t => !t.wildcard && t.hosts.includes(code))
 }
 
+/** 临时主机卡片里令牌清单的一行（#352）：临时主机的授权只放 Hub 内存，不进令牌的主机名单，所以单独算。 */
+export interface TempTokenRow extends AccessToken {
+  /** 这把令牌现在能不能用这台临时主机：被明确授权，或者令牌写的是「全部主机」。 */
+  granted: boolean
+  /** 授权是不是来自「全部主机」通配（这时卡片上不能单独收回，要去令牌上改）。 */
+  viaWildcard: boolean
+}
+
+/** 临时主机卡片里的令牌清单：带终端 / 文件能力的数据库令牌；已授权的排前面，同组按名字。 */
+export function tempTokenRows(creds: readonly CredLike[], grantedIds: readonly number[] | undefined, now: number = Date.now()): TempTokenRow[] {
+  const granted = new Set(grantedIds ?? [])
+  return accessTokens(creds, now)
+    .rows.map(t => ({ ...t, granted: t.wildcard || granted.has(t.id), viaWildcard: t.wildcard }))
+    .sort((a, b) => Number(b.granted) - Number(a.granted) || a.name.localeCompare(b.name, 'zh-Hans-CN') || a.id - b.id)
+}
+
+/** 「授予全部模型令牌」会改动的令牌（与服务端 grantTempHostToModels 同一规则：能力 URL 令牌、通配令牌与已授权的不动）。 */
+export function wouldGrantTemp(rows: readonly TempTokenRow[]): TempTokenRow[] {
+  return rows.filter(t => !t.capability && !t.wildcard && !t.granted)
+}
+
 /** 名单是否超过服务端上限。 */
 export function overLimit(list: readonly string[]): boolean {
   return list.filter(h => h !== ALL_HOSTS).length > MAX_HOSTS_PER_TOKEN

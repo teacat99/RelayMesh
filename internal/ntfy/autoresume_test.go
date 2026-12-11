@@ -30,8 +30,13 @@ func TestBuildAutoResumeMessage_Wording(t *testing.T) {
 			t.Errorf("不该出现 %q：\n%s\n%s", bad, m.Title, m.Body)
 		}
 	}
-	if m.Priority != 4 || m.Click != "https://rm.example.com/" {
+	// 不再自动续跑是 ExecMesh 的事：点开落在终端页，而不是控制台首页（#332）。
+	if m.Priority != 4 || m.Click != "https://rm.example.com/exec" {
 		t.Errorf("优先级 / 点击地址不对：%+v", m)
+	}
+	// 没配点击地址就没有点击动作。
+	if m := BuildAutoResumeMessage(Config{Priority: 4}, gaveUpInfo(), "build-box", 0); m.Click != "" {
+		t.Errorf("没配点击地址时不该有点击动作：%q", m.Click)
 	}
 
 	// 没解析出主机名就不写主机行（更不能拿机器码凑数）。

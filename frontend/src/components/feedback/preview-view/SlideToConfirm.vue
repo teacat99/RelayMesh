@@ -169,7 +169,7 @@ watch(() => props.error, v => {
         <ChevronsRight v-else class="size-4 pointer-coarse:size-5" aria-hidden="true" />
       </div>
     </div>
-    <span :id="hintId" class="sr-only">向右滑动滑块，或按 Enter、向右方向键，确认已收到这条重点通知；确认不会通知智能体。</span>
+    <span :id="hintId" class="sr-only">向右滑动滑块，或按 Enter、向右方向键，确认已收到这条重点通知；确认是静默的，不会打断智能体，它下一次调用工具时才会读到。</span>
     <p v-if="error" class="mt-1 text-[11px] text-destructive" role="alert" data-testid="key-notice-error">{{ error }}</p>
   </div>
 </template>

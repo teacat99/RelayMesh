@@ -132,6 +132,8 @@ func newExternalEnv(t *testing.T) (e *testEnv, la *liveAgent, lh *liveHolder, hd
 	e.openDiscovery(hdr)
 	la = startLiveAgent(t, e, liveOpts{dir: idDir, holder: agent.HolderExternal, holderSocket: lh.socket})
 	e.enrollLive(la, hdr, "holder-box")
+	// 「在线」不等于「已连上守护进程」：等 Hub 看到 ready 再返回，调用方才能放心地立刻开会话。
+	e.waitHolderState(la.code, termproto.HolderReady)
 	return
 }
 

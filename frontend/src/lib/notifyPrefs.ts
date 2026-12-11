@@ -4,6 +4,17 @@
 // 这里只负责：把接口返回的偏好整理成界面用的形状、推断某个会话当前的策略（控件的选中态与提示文案）、
 // 以及生成静音的到期时间。纯函数，便于单元测试。
 
+import {
+  capsuleFallbackDefaults,
+  capsuleFallbackLimits,
+  normalizeCapsuleLimits,
+  normalizeCapsuleOverrides,
+  normalizeCapsuleSettings,
+  type CapsuleLimits,
+  type CapsuleOverride,
+  type CapsuleSettings,
+} from './capsuleSettings'
+
 export type ConvPolicy = 'all' | 'mentions' | 'muted'
 export type PreviewMode = 'auto' | 'always' | 'never'
 
@@ -29,6 +40,14 @@ export interface NotifyPrefs {
   board_stale_after_minutes: number
   /** 出厂默认（分钟）：由服务端给出，界面不抄这个数（这里的 BOARD_STALE_FALLBACK_MINUTES 只在第一次取到之前顶替）。 */
   board_stale_default_minutes: number
+  /**
+   * 恢复胶囊主动提醒（#348）：capsule 是全局配置的生效值（字段齐全），capsule_defaults 是出厂默认（「恢复默认」用），
+   * capsule_limits 是取值范围，capsule_overrides 是单个会话的覆盖（键是工作流编号）。默认与范围只在服务端定义一处，界面不抄。
+   */
+  capsule: CapsuleSettings
+  capsule_defaults: CapsuleSettings
+  capsule_limits: CapsuleLimits
+  capsule_overrides: Record<string, CapsuleOverride>
   /** 只记录与默认策略不同的会话。键：wf:<工作流> / grp:<群>。 */
   conversations: Record<string, ConvPref>
 }
@@ -55,6 +74,10 @@ export function emptyPrefs(): NotifyPrefs {
     board_stale_minutes: 0,
     board_stale_after_minutes: BOARD_STALE_FALLBACK_MINUTES,
     board_stale_default_minutes: BOARD_STALE_FALLBACK_MINUTES,
+    capsule: capsuleFallbackDefaults(),
+    capsule_defaults: capsuleFallbackDefaults(),
+    capsule_limits: capsuleFallbackLimits(),
+    capsule_overrides: {},
     conversations: {},
   }
 }
@@ -121,6 +144,11 @@ export function normalizePrefs(raw: unknown): NotifyPrefs {
     out.board_stale_minutes || out.board_stale_default_minutes,
     false,
   )
+  // 恢复胶囊：先取范围与默认（缺字段退回回退值），再用它们整理生效配置与覆盖——顺序不能反，范围决定一个取值算不算合法
+  out.capsule_limits = normalizeCapsuleLimits(r.capsule_limits)
+  out.capsule_defaults = normalizeCapsuleSettings(r.capsule_defaults, capsuleFallbackDefaults(), out.capsule_limits)
+  out.capsule = normalizeCapsuleSettings(r.capsule, out.capsule_defaults, out.capsule_limits)
+  out.capsule_overrides = normalizeCapsuleOverrides(r.capsule_overrides, out.capsule_limits)
   const convs = r.conversations
   if (convs && typeof convs === 'object') {
     for (const [key, v] of Object.entries(convs as Record<string, unknown>)) {

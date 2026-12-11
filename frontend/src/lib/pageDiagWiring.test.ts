@@ -44,7 +44,11 @@ describe('诊断模式的接线（#290）', () => {
     // 旧路径的三处：探测用 shouldFillNow、滚动每次都探测、补齐不受额度限制——都以 TAIL_BOUNDED 为界
     assert.match(list, /if \(!TAIL_BOUNDED\) \{[\s\S]*?shouldFillNow\(offsetInContainer\(container, first\)\)/)
     assert.match(list, /const movedUp = !TAIL_BOUNDED \|\|/)
-    assert.match(list, /if \(TAIL_BOUNDED && !force && !tailExpandAll\.value\) \{/)
+    // （#353：补齐对所有间隙通用，「全部展开」的标记按间隙记在 gapExpandAll 里）
+    assert.match(list, /if \(TAIL_BOUNDED && !force && !expandAll\) \{/)
+    // 其它间隙的细条同样受 TAIL_BAR 管；窗口只在 GAP_WINDOWED（= TAIL_BOUNDED）时推广到末尾以外的间隙，关掉就回到 #353 之前
+    assert.match(list, /v-if="TAIL_BAR && gapKey !== TIMELINE_TAIL_KEY && gapStartOf\(gapKey\) > 0"/)
+    assert.match(list, /const GAP_WINDOWED = TAIL_BOUNDED/)
     assert.match(list, /if \(TAIL_BOUNDED\) \{\s*\n\s*lastSize = \{/)
   })
 

@@ -80,7 +80,7 @@ func TestAsyncAsk_L2CardIsAcceptedAndSaysNotToExecuteBeforeApproval(t *testing.T
 		}
 		ref, _ := out["ref"].(string)
 		notice, _ := out["l2_notice"].(string)
-		for _, want := range []string{"L2", "绝不执行", "没有答复就是不批准", "没有默认值", "不进批量", "不会自动过期", "「暂缓」", "在等 " + ref} {
+		for _, want := range []string{"L2", "绝不执行", "没有答复就是不批准", "没有默认值", "不进批量", "不会自动过期", "「评审」", "评审不挡收尾", "在等 " + ref} {
 			if !strings.Contains(notice, want) {
 				t.Fatalf("risk=%q 的 l2_notice 缺少 %q: %s", risk, want, notice)
 			}
@@ -440,6 +440,56 @@ func TestAsyncAsk_BadCallsExplainThemselves(t *testing.T) {
 	}
 }
 
+// 备注默认允许（#342，用户 Q251 选 b）：没写 allow_note、写 true 都给备注框，只有显式写 false 才关。
+// 此前默认不允许：没带 allow_note:true 的卡网页上没有备注框、服务端还拒绝备注，用户看到的就是「有的提问卡有备注、有的没有」。
+// 开着的卡接受备注并送达智能体；关着的卡仍拒绝备注（原有的校验没有放松）；智能体用 async_ask get 能读到生效的值。
+func TestAsyncAsk_NoteIsAllowedByDefault(t *testing.T) {
+	srv := setupTestMCPServer(t)
+	wf := "wf-note-default"
+	ctx := context.Background()
+	cases := []struct {
+		title string
+		allow any // nil = 不传这个参数
+		want  bool
+	}{
+		{"没写 allow_note", nil, true},
+		{"写了 allow_note:true", true, true},
+		{"显式写 allow_note:false", false, false},
+	}
+	for i, c := range cases {
+		args := map[string]any{"workflow_id": wf, "title": c.title, "options": twoOptions()}
+		if c.allow != nil {
+			args["allow_note"] = c.allow
+		}
+		askOK(t, srv, args)
+		ref := "Q" + string(rune('1'+i))
+		item, err := srv.store.GetConfirmItemByRef(ctx, wf, ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if item.AllowNote != c.want {
+			t.Fatalf("%s：库里的 allow_note 应为 %v，实际 %v", c.title, c.want, item.AllowNote)
+		}
+		got := askOK(t, srv, map[string]any{"action": "get", "workflow_id": wf, "ref": ref})
+		if v, _ := got["item"].(map[string]any)["allow_note"].(bool); v != c.want {
+			t.Fatalf("%s：async_ask get 应报告生效的 allow_note=%v: %+v", c.title, c.want, got["item"])
+		}
+		_, err = srv.store.AnswerConfirmItem(ctx, wf, ref, store.ConfirmAnswerInput{OptionIDs: []string{"b"}, Note: "我的备注", By: "human"})
+		if c.want {
+			if err != nil {
+				t.Fatalf("%s：开着备注的卡应接受备注: %v", c.title, err)
+			}
+			continue
+		}
+		if err == nil || !strings.Contains(err.Error(), "不接受备注") {
+			t.Fatalf("%s：显式关掉备注的卡应拒绝备注，实际 %v", c.title, err)
+		}
+		if it, _ := srv.store.GetConfirmItemByRef(ctx, wf, ref); it.Status != model.ConfirmStatusPending {
+			t.Fatalf("%s：备注被拒后这张卡应仍待处理: %s", c.title, it.Status)
+		}
+	}
+}
+
 // 用户作答后，答复经收件箱送达：回执提示行、inbox 读取、inbox_peek 都要认得它是「确认项答复」，
 // 而不是「追加指令」；interactive_feedback 的秒回不会把它吞掉（那是 store 层测的，这里验证 MCP 一侧的措辞）。
 func TestAsyncAsk_AnswerReachesTheAgentThroughTheInbox(t *testing.T) {
@@ -636,8 +686,8 @@ func TestAsyncAsk_ToolIsAdvertisedAndPermissioned(t *testing.T) {
 		t.Fatal("tools/list 应包含 async_ask")
 	}
 	for _, want := range []string{"interactive_feedback", "risk=L2", "default_option", "workflow_context(action:\"inbox\")", "30 new items per hour",
-		// #217：L2 卡的说明必须讲清「批准前不执行 / 没有默认值 / 不进批量 / 不过期 / 收尾置暂缓」
-		"do NOT execute the step until the user explicitly approves it", "no answer means not approved", "never part of a batch", "never expires", "shelved"} {
+		// #217 / #325：L2 卡的说明必须讲清「批准前不执行 / 没有默认值 / 不进批量 / 不过期 / 收尾置评审」
+		"do NOT execute the step until the user explicitly approves it", "no answer means not approved", "never part of a batch", "never expires", "user_review"} {
 		if !strings.Contains(found.Description, want) {
 			t.Fatalf("工具说明缺少 %q:\n%s", want, found.Description)
 		}

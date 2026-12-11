@@ -64,9 +64,57 @@ func TestOptionsFingerprint(t *testing.T) {
 	}
 }
 
+func noteFlag(b bool) *bool { return &b }
+
+// 备注默认允许（#342，用户 Q251 选 b）：围栏里不写 note、或写 true 都允许，只有显式写 false 才关。
+func TestFromDecisionCardNoteDefaultsToAllowed(t *testing.T) {
+	base := docs.DecisionCard{ID: "d1", Title: "选哪个", Options: []docs.DecisionOption{{ID: "a", Label: "甲"}, {ID: "b", Label: "乙"}}}
+	for name, tc := range map[string]struct {
+		note *bool
+		want bool
+	}{
+		"没写 note":   {nil, true},
+		"写了 true":   {noteFlag(true), true},
+		"显式写 false": {noteFlag(false), false},
+	} {
+		card := base
+		card.Note = tc.note
+		if _, _, _, got, _ := FromDecisionCard(card); got != tc.want {
+			t.Errorf("%s：允许备注应为 %v，实际 %v", name, tc.want, got)
+		}
+		if got := card.AllowsNote(); got != tc.want {
+			t.Errorf("%s：AllowsNote 应为 %v，实际 %v", name, tc.want, got)
+		}
+	}
+	// 围栏 JSON 里的三种写法经解析后与上面一致；note 省略时序列化也省略，写了 false 原样带出
+	for raw, want := range map[string]bool{
+		`{"id":"d1","title":"t","options":[{"id":"a","label":"甲"},{"id":"b","label":"乙"}]}`:              true,
+		`{"id":"d1","title":"t","note":true,"options":[{"id":"a","label":"甲"},{"id":"b","label":"乙"}]}`:  true,
+		`{"id":"d1","title":"t","note":false,"options":[{"id":"a","label":"甲"},{"id":"b","label":"乙"}]}`: false,
+	} {
+		ps := docs.ParseDecisions("```decision\n" + raw + "\n```")
+		if len(ps) != 1 || len(ps[0].Errors) != 0 {
+			t.Fatalf("围栏应能解析: %+v", ps)
+		}
+		if got := ps[0].Card.AllowsNote(); got != want {
+			t.Errorf("%s：允许备注应为 %v，实际 %v", raw, want, got)
+		}
+	}
+	omitted, _ := json.Marshal(base)
+	if strings.Contains(string(omitted), `"note"`) {
+		t.Errorf("没写 note 时序列化应省略它: %s", omitted)
+	}
+	off := base
+	off.Note = noteFlag(false)
+	explicit, _ := json.Marshal(off)
+	if !strings.Contains(string(explicit), `"note":false`) {
+		t.Errorf("显式 false 要原样带出，前端才分得清「关了」与「没写」: %s", explicit)
+	}
+}
+
 func TestFromDecisionCard(t *testing.T) {
 	card := docs.DecisionCard{
-		ID: "d1", Title: "选哪个", Multi: true, Note: true, Risk: "l2",
+		ID: "d1", Title: "选哪个", Multi: true, Note: noteFlag(true), Risk: "l2",
 		Options: []docs.DecisionOption{
 			{ID: "a", Label: "甲", Detail: "详情", Recommended: false},
 			{ID: "b", Label: "乙", Recommended: true},
@@ -230,6 +278,19 @@ func TestEnrichDecisionsStatuses(t *testing.T) {
 	}
 	if !strings.Contains(got[5].StatusNote, "确认项尚未生成") {
 		t.Errorf("没有对应确认项应提示保存一次文档: %q", got[5].StatusNote)
+	}
+	// 对应确认项上实际存着的「允许备注」随视图带出（界面以它为准，免得界面有备注框、提交却被服务端拒绝）；没有确认项 / 围栏无效时不给
+	byKey["pend"].AllowNote = true
+	byKey["done"].AllowNote = false
+	got = EnrichDecisions(in, byKey)
+	if got[0].AllowNote == nil || !*got[0].AllowNote {
+		t.Errorf("确认项允许备注，视图应带 allow_note=true: %v", got[0].AllowNote)
+	}
+	if got[1].AllowNote == nil || *got[1].AllowNote {
+		t.Errorf("确认项不允许备注（升级前建的老卡），视图应带 allow_note=false 而不是省略: %v", got[1].AllowNote)
+	}
+	if got[5].AllowNote != nil || got[6].AllowNote != nil {
+		t.Errorf("没有确认项 / 围栏无效时不给 allow_note: %v %v", got[5].AllowNote, got[6].AllowNote)
 	}
 	if len(got[6].Errors) != 1 || got[6].ConfirmRef != "" {
 		t.Errorf("围栏校验没过的不挂确认项: %+v", got[6])

@@ -67,6 +67,9 @@ func TestLinuxSelfUninstallerNeedsEverySignOfBeingAService(t *testing.T) {
 		{"没有 systemd-run", func(f *fakeSelfOps) { f.missing["systemd-run"] = true }, false},
 		{"普通用户：看的是用户级单元，系统级单元存在不算", func(f *fakeSelfOps) { f.euid = 1000 }, false},
 		{"普通用户且用户级单元存在", func(f *fakeSelfOps) { f.euid = 1000; f.units = map[bool]bool{true: true} }, true},
+		// #413：root 用 install --user 装在自己的用户级 systemd 里，系统级没有单元——改动前这里是 false
+		{"root 但服务装在自己的用户级 systemd 里（install --user）", func(f *fakeSelfOps) { f.units = map[bool]bool{true: true} }, true},
+		{"root 两级都没装", func(f *fakeSelfOps) { f.units = map[bool]bool{} }, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

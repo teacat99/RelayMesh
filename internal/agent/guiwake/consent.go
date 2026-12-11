@@ -28,6 +28,12 @@ const (
 	DefaultPageURLPattern = `(?i)^vscode-file://vscode-app/.*/cursor/resources/app/`
 )
 
+// ValidMaintain 报告同意文件里 maintain 的取值是否合法（空串等同 off）。maintain 是实验档位，默认 off；observe 只做一件事：
+// Agent 在后台低频率读被唤醒窗口所在进程树的 CPU / 内存 / 运行时长（见 proc.go），用来在「New Agent」前判断这个客户端是否
+// 过载或刚启动。它只读，不执行任何动作、不重启任何东西。取值写错整份同意文件无效（与 allow 里写错动作同一个道理：
+// 不让一个错键悄悄变成别的意思）。
+func ValidMaintain(s string) bool { return s == "" || s == MaintainOff || s == MaintainObserve }
+
 // PageSpec 覆盖窗口识别规则（主机所有者的本机配置；测试里用它指向本机的假页面）。
 type PageSpec struct {
 	Title      string `json:"title,omitempty"`
@@ -49,6 +55,8 @@ type Consent struct {
 	RestoreAfterResume *bool `json:"restore_after_resume,omitempty"`
 	// RestoreAfterNew：新建发送完后，把用户原来选中的会话选回来（默认 false：新会话留在眼前更符合预期）。
 	RestoreAfterNew *bool `json:"restore_after_new,omitempty"`
+	// Maintain 是维护档位：off（缺省）| observe，见 MaintainObserve。
+	Maintain string `json:"maintain,omitempty"`
 }
 
 // 同意文件读取的几类结果。
@@ -96,7 +104,13 @@ type Resolved struct {
 
 	RestoreAfterResume bool
 	RestoreAfterNew    bool
+
+	// Maintain 是规范化后的维护档位（MaintainOff | MaintainObserve），永远非空。
+	Maintain string
 }
+
+// Observes 报告同意文件是否打开了 observe 档（Agent 才会采样进程树）。
+func (r *Resolved) Observes() bool { return r.Maintain == MaintainObserve }
 
 // Allows 报告同意文件是否允许这个动作。
 func (r *Resolved) Allows(op string) bool { return r.Allow[op] }
@@ -147,10 +161,18 @@ func (c Consent) Resolve() (*Resolved, error) {
 	if err != nil {
 		return nil, &ConsentError{Code: termproto.GuiErrDisabled, Msg: "page.url_regexp 不是合法的正则：" + err.Error()}
 	}
+	maintain := MaintainOff
+	if !ValidMaintain(c.Maintain) {
+		return nil, &ConsentError{Code: termproto.GuiErrDisabled, Msg: fmt.Sprintf("maintain 只能是 %s 或 %s，得到 %q", MaintainOff, MaintainObserve, c.Maintain)}
+	}
+	if c.Maintain == MaintainObserve {
+		maintain = MaintainObserve
+	}
 	return &Resolved{
 		Port: port, Endpoint: c.Endpoint, Allow: allow, Selectors: sels, Title: title, URLRegexp: re,
 		RestoreAfterResume: c.RestoreAfterResume == nil || *c.RestoreAfterResume,
 		RestoreAfterNew:    c.RestoreAfterNew != nil && *c.RestoreAfterNew,
+		Maintain:           maintain,
 	}, nil
 }
 

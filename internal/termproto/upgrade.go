@@ -41,7 +41,7 @@ const (
 	UpgradeCodeChecksum     = "checksum"      // 下载内容与 Hub 给出的 SHA-256 不一致
 	UpgradeCodeSignature    = "signature"     // 下载内容没有通过发布签名验证（静默自动升级才要求）
 	UpgradeCodeRecord       = "record"        // 无法在本机记录这次升级尝试（静默自动升级先记尝试再下载）
-	UpgradeCodeVerify       = "verify"        // 新程序无法运行，或报出的版本不是期望的版本
+	UpgradeCodeVerify       = "verify"        // 新程序无法运行、报出的版本不是期望的版本，或升级前预演没通过（连不上 Hub / 被 Hub 拒绝）
 	UpgradeCodeHandoff      = "handoff"       // 无法启动升级进程
 	UpgradeCodeApply        = "apply"         // 升级进程已启动，但没能完成替换或重启（Agent 因此一直活着）
 )
@@ -115,6 +115,9 @@ func (u Upgrade) Validate() error {
 // ValidUpgradeID 判断 id 是否是合规的升级标识（Hub 生成时按它自检）。
 func ValidUpgradeID(id string) bool { return upgradeIDRe.MatchString(id) }
 
+// ValidUpgradeTicket 判断 s 是不是合规的升级票据（32 位小写十六进制）。
+func ValidUpgradeTicket(s string) bool { return upgradeTicketRe.MatchString(s) }
+
 // UpgradeStatus 是 Agent 对升级请求的进展报告。
 type UpgradeStatus struct {
 	T      string `json:"t"`
@@ -140,6 +143,70 @@ func (s UpgradeStatus) Sanitized() (UpgradeStatus, bool) {
 		Stage:  s.Stage,
 		Code:   SanitizeText(s.Code, 24),
 		Detail: SanitizeText(s.Detail, MaxUpgradeDetailRunes),
+	}, true
+}
+
+// 升级进程（relaymesh-agent upgrade --auto-rollback）经「升级窗口票据」向 Hub 上报的步骤名（#338 / M5）。
+// 与 Agent 本地事务日志的状态名一致（internal/agent/upgradetxn.go），Hub 只认这几个。
+//
+// 成功没有对应的步骤：「新版本连上了 Hub」以新版本自己的握手为准（Hub 在握手时同时关闭升级窗口，
+// 此后票据即失效），升级进程不再为它多报一次。
+const (
+	UpgradeStepPrepared    = "prepared"     // 升级进程已接手，已安装的程序没有被改动
+	UpgradeStepBackedUp    = "backed_up"    // 旧程序已备份，已安装的程序仍然没有被改动
+	UpgradeStepSwapped     = "swapped"      // 已装的程序换成了新版本，服务还没有重启
+	UpgradeStepRestarted   = "restarted"    // 已让服务管理器重启服务，等新版本连上 Hub
+	UpgradeStepRollingBack = "rolling_back" // 新版本没有连上（或没能重启），正在还原旧版本
+	UpgradeStepRolledBack  = "rolled_back"  // 终态：已还原为旧版本
+	UpgradeStepInterrupted = "interrupted"  // 终态：在替换之前就被放弃，已安装的程序没有被改动
+	UpgradeStepFailed      = "failed"       // 终态：没能完成、也没能还原，需要人工处理
+)
+
+// MaxUpgradeReportBytes 限制一次上报的请求体大小。
+const MaxUpgradeReportBytes = 4 << 10
+
+// ValidUpgradeStep 判断 step 是不是上报接口认识的步骤。
+func ValidUpgradeStep(step string) bool {
+	switch step {
+	case UpgradeStepPrepared, UpgradeStepBackedUp, UpgradeStepSwapped, UpgradeStepRestarted, UpgradeStepRollingBack,
+		UpgradeStepRolledBack, UpgradeStepInterrupted, UpgradeStepFailed:
+		return true
+	}
+	return false
+}
+
+// UpgradeStepTerminal 判断 step 是否是升级进程的终态步骤（之后不会再有新的步骤）。
+func UpgradeStepTerminal(step string) bool {
+	switch step {
+	case UpgradeStepRolledBack, UpgradeStepInterrupted, UpgradeStepFailed:
+		return true
+	}
+	return false
+}
+
+// UpgradeReport 是升级进程向 Hub 上报的一步：POST /i/<票据>/report。
+// 它是尽力而为的观测：Hub 不据此做任何决定，升级与回滚本身不依赖它送达。
+type UpgradeReport struct {
+	// ID 是这次升级的标识（Hub 在 upgrade 帧里给出的那个）。
+	ID string `json:"id"`
+	// Step 是步骤名（UpgradeStep*）。
+	Step string `json:"step"`
+	// Detail 是给人看的说明（终态时说明原因）。
+	Detail string `json:"detail,omitempty"`
+	// Seq 是单调递增的序号，从 1 开始：Hub 只接受比已记录更大的序号，乱序与重放无害。
+	Seq int64 `json:"seq"`
+}
+
+// Sanitized 返回净化后的副本（全部字段来自对端）；编号、步骤或序号不合规时返回 false。
+func (r UpgradeReport) Sanitized() (UpgradeReport, bool) {
+	if !upgradeIDRe.MatchString(r.ID) || !ValidUpgradeStep(r.Step) || r.Seq < 1 {
+		return UpgradeReport{}, false
+	}
+	return UpgradeReport{
+		ID:     r.ID,
+		Step:   r.Step,
+		Detail: SanitizeText(r.Detail, MaxUpgradeDetailRunes),
+		Seq:    r.Seq,
 	}, true
 }
 

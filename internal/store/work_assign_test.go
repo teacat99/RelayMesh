@@ -456,6 +456,7 @@ func TestMigrationAddsAssignmentColumns(t *testing.T) {
 	for _, q := range []string{
 		"DROP INDEX IF EXISTS idx_work_items_assignee_workflow_id",
 		"DROP INDEX IF EXISTS idx_work_items_assigned_by_workflow_id", // #180 B3a 补的索引；带索引的列删不掉
+		"DROP INDEX IF EXISTS idx_wi_attention",                       // #351 的覆盖索引（含承接者 / 认领状态 / 派发者列），同样挡着删列
 		"ALTER TABLE work_items DROP COLUMN assignee_workflow_id",
 		"ALTER TABLE work_items DROP COLUMN assigned_by_workflow_id",
 		"ALTER TABLE work_items DROP COLUMN claim_state",

@@ -595,7 +595,7 @@ func TestWorkItemProgressDerivation(t *testing.T) {
 	}
 	for i, c := range cases {
 		it := mustCreateWork(t, st, "wf", fmt.Sprintf("case-%d-%s", i, c.state), func(in *WorkItemInput) {
-			in.State, in.Percent = c.state, c.percent
+			in.State, in.Percent, in.ResumeWhen = c.state, c.percent, "等条件"
 		})
 		if it.ProgressPct != c.wantPct || it.ProgressFrom != c.from {
 			t.Fatalf("case %d (%s): 得到 %d/%s，期望 %d/%s", i, c.state, it.ProgressPct, it.ProgressFrom, c.wantPct, c.from)
@@ -634,7 +634,7 @@ func TestWorkModuleStatsCountLeafTasksOnly(t *testing.T) {
 	b := mustModule(t, st, "wf", 0, "B")
 	mk := func(title, state string, module uint, pct *int) *model.WorkItem {
 		return mustCreateWork(t, st, "wf", title, func(in *WorkItemInput) {
-			in.State, in.ModuleID, in.Percent = state, module, pct
+			in.State, in.ModuleID, in.Percent, in.ResumeWhen = state, module, pct, "等条件"
 		})
 	}
 	mk("t1", "todo", x.ID, nil)
@@ -643,6 +643,7 @@ func TestWorkModuleStatsCountLeafTasksOnly(t *testing.T) {
 	mk("t4", "review", b.ID, nil)
 	mk("t5", "shelved", a.ID, nil)
 	mk("t6", "doing", 0, nil)
+	mk("t7", "abandoned", x.ID, nil) // 已废弃（#424）：不进总数与平均，另计个数
 	// 批次任务本身不计入（它的子任务各自计入）。
 	batch := mk("batch", "doing", a.ID, nil)
 	mustCreateWork(t, st, "wf", "子1", func(in *WorkItemInput) { in.ParentID, in.State, in.ModuleID = batch.ID, "done", y.ID })
@@ -655,7 +656,7 @@ func TestWorkModuleStatsCountLeafTasksOnly(t *testing.T) {
 	for _, m := range list.Modules {
 		by[m.Path] = m.Stats
 	}
-	if s := by["A/x"]; s.Total != 2 || s.Todo != 1 || s.Doing != 1 || s.Percent != 30 {
+	if s := by["A/x"]; s.Total != 2 || s.Todo != 1 || s.Doing != 1 || s.Percent != 30 || s.Abandoned != 1 {
 		t.Fatalf("A/x = %+v", s)
 	}
 	if s := by["A/y"]; s.Total != 2 || s.Done != 2 || s.Percent != 100 {
@@ -663,7 +664,7 @@ func TestWorkModuleStatsCountLeafTasksOnly(t *testing.T) {
 	}
 	// A 汇总：A/x(2) + A/y(2) + 直接挂在 A 上的 t5(搁置)；批次本身不计。
 	// 平均进度只算未搁置的叶子任务：(0 + 60 + 100 + 100) / 4 = 65。
-	if s := by["A"]; s.Total != 5 || s.Shelved != 1 || s.Done != 2 || s.Todo != 1 || s.Doing != 1 || s.Open() != 2 || s.Percent != 65 {
+	if s := by["A"]; s.Total != 5 || s.Shelved != 1 || s.Done != 2 || s.Todo != 1 || s.Doing != 1 || s.Open() != 2 || s.Percent != 65 || s.Abandoned != 1 {
 		t.Fatalf("A = %+v", s)
 	}
 	if s := by["B"]; s.Total != 1 || s.Review != 1 || s.Percent != 90 {

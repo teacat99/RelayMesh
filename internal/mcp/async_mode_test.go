@@ -8,6 +8,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/teacat99/RelayMesh/v2/internal/asyncmode"
 	"github.com/teacat99/RelayMesh/v2/internal/model"
 	"github.com/teacat99/RelayMesh/v2/internal/store"
 )
@@ -22,10 +23,12 @@ func asyncCred() *CredentialContext {
 }
 
 // seedRound 发一轮普通汇报（FeedbackTimeoutSeconds=1，所以约 1 秒后以超时回执返回），让工作流存在。
+// 显式写 wait:true：这个帮手要的永远是「阻塞的一轮」——#369 / E1 之后，异步生效的工作流里没写 wait 会发成不阻塞的通知；
+// 同步工作流里 wait:true 与没写完全等价（同一条路径、回执逐字节相同）。
 func seedRound(t *testing.T, srv *Server, wf string) string {
 	t.Helper()
 	res := inboxCall(t, srv, asyncCred(), "interactive_feedback", map[string]any{
-		"workflow_id": wf, "summary": "开工汇报", "title": "开工", "project_directory": asyncTestProject,
+		"workflow_id": wf, "summary": "开工汇报", "title": "开工", "project_directory": asyncTestProject, "wait": true,
 	})
 	return resultText(res)
 }
@@ -96,7 +99,11 @@ func TestAsyncReceiptHeaderWhenEffective(t *testing.T) {
 	if !strings.Contains(text, "\nmode: async") {
 		t.Fatalf("应有 mode: async：\n%s", text)
 	}
-	contract := headerBetween(text, "async:", "auth:")
+	// 契约夹在 async: 与 wrapup: 之间（#376 起异步生效的回执里一定有 wrapup: 行，紧跟在契约后面）
+	if !strings.Contains(text, "\nwrapup: ") {
+		t.Fatalf("异步生效的回执应有 wrapup: 行：\n%s", text)
+	}
+	contract := headerBetween(text, "async:", "wrapup:")
 	if contract == "" {
 		t.Fatalf("应有 async: 契约：\n%s", text)
 	}
@@ -292,7 +299,8 @@ func TestWaitFalseIgnoredWhenNotAsync(t *testing.T) {
 	})
 }
 
-// wait 缺省 / true / 乱写：一律按普通汇报阻塞，也不出现 wait_ignored（INV-2：不改变同步行为）。
+// wait 写成 true / 乱写：一律按普通汇报阻塞，也不出现 wait_ignored、wait_default（INV-2：不改变同步行为）。
+// 「没写 wait」不在这里——#369 / E1 之后它在异步生效时会发成通知，见 async_default_test.go。
 func TestWaitOtherValuesBlockAsUsual(t *testing.T) {
 	srv := setupTestMCPServer(t)
 	const wf = "wf-wait-others"
@@ -302,8 +310,8 @@ func TestWaitOtherValuesBlockAsUsual(t *testing.T) {
 		text := resultText(inboxCall(t, srv, asyncCred(), "interactive_feedback", map[string]any{
 			"workflow_id": wf, "summary": "要回复", "project_directory": asyncTestProject, "wait": v,
 		}))
-		if strings.Contains(text, "已发布（不阻塞）") || strings.Contains(text, "wait_ignored:") {
-			t.Fatalf("wait=%#v 应照常阻塞且不报忽略：\n%s", v, text)
+		if strings.Contains(text, "已发布（不阻塞）") || strings.Contains(text, "wait_ignored:") || strings.Contains(text, "wait_default:") {
+			t.Fatalf("wait=%#v 应照常阻塞且不报忽略、也不套用默认值：\n%s", v, text)
 		}
 	}
 }
@@ -321,6 +329,21 @@ func TestExplicitFalseParsing(t *testing.T) {
 }
 
 // 模式变化只提醒一次：开启、关闭、换档位各一次，之后的调用不重复。
+// 没有档位可用时（不应出现）回执用保守档位，与设置页预览的兜底是同一个 asyncmode.FallbackProfile，不在 mcp 层再写一份（#374）。
+func TestAuthProfileOfNilIsTheFallbackProfile(t *testing.T) {
+	if got, want := authProfileOf(nil), asyncmode.FallbackProfile(); got != want {
+		t.Fatalf("authProfileOf(nil) = %+v，应与 asyncmode.FallbackProfile() 一致 %+v", got, want)
+	}
+	if line := asyncmode.AuthLine(authProfileOf(nil)); !strings.HasPrefix(line, "auth: 默认 [L1]") {
+		t.Fatalf("没有档位时回执里的 auth: 行应是保守的 L1：%q", line)
+	}
+	// 有档位时照档位的名称 / 等级 / 规则写，不被兜底盖住
+	p := &model.AuthProfile{Name: "谨慎", Level: model.AuthLevelL0, Rules: "只读"}
+	if got := authProfileOf(p); got != (asyncmode.Profile{Name: "谨慎", Level: model.AuthLevelL0, Rules: "只读"}) {
+		t.Fatalf("有档位时应按档位写：%+v", got)
+	}
+}
+
 func TestModeChangeBlockIsSentOnce(t *testing.T) {
 	srv := setupTestMCPServer(t)
 	cred := asyncCred()
@@ -338,6 +361,14 @@ func TestModeChangeBlockIsSentOnce(t *testing.T) {
 	blocks := modeBlocks(call())
 	if len(blocks) != 1 || !strings.HasPrefix(blocks[0], "mode: async") || !strings.Contains(blocks[0], "auth:") {
 		t.Fatalf("开启后应有一次 mode: async 提醒：%v", blocks)
+	}
+	// 补发的说明由 asyncmode.NoticeText 写，设置页「异步对话」一组的只读预览（#374）用的是同一个函数：逐字一致。
+	info, err := srv.store.WorkflowModeInfo(context.Background(), wf, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := asyncmode.NoticeText(info.State, authProfileOf(info.Profile)); blocks[0] != want {
+		t.Fatalf("补发的说明应与 asyncmode.NoticeText 逐字一致：\n%q\n%q", blocks[0], want)
 	}
 	if blocks := modeBlocks(call()); len(blocks) != 0 {
 		t.Fatalf("同一状态不该重复提醒：%v", blocks)

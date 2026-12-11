@@ -1,7 +1,9 @@
 import { test, describe } from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  SESSION_RULES_TABS,
   SETTINGS_CATEGORIES,
+  legacyCategory,
   categoryById,
   categoriesOwnedBy,
   visibleCategories,
@@ -30,10 +32,10 @@ describe('分类注册表', () => {
     }
   })
 
-  test('预期的归属：通用 6 个、RelayMesh 8 个、ExecMesh 3 个', () => {
+  test('预期的归属：通用 6 个、RelayMesh 7 个、ExecMesh 3 个', () => {
     // 「诊断」（#290）是通用分类：两个模块的页面都可能崩，排查入口不该只在其中一个里
     assert.deepEqual(categoriesOwnedBy('common').map(c => c.id), ['appearance', 'security', 'oauth', 'backup', 'diagnostics', 'about'])
-    assert.deepEqual(categoriesOwnedBy('relay').map(c => c.id), ['waiting', 'prompts', 'speech', 'presets', 'authProfiles', 'sessionPrompts', 'search', 'sessionData'])
+    assert.deepEqual(categoriesOwnedBy('relay').map(c => c.id), ['waiting', 'prompts', 'speech', 'presets', 'sessionRules', 'search', 'sessionData'])
     assert.deepEqual(categoriesOwnedBy('exec').map(c => c.id), ['termPrefs', 'modelAccess', 'retention'])
   })
 })
@@ -89,5 +91,37 @@ describe('标题与跳转按钮', () => {
   test('跳转按钮指向对方模块', () => {
     assert.equal(jumpLabel('relay'), '去 ExecMesh 的设置')
     assert.equal(jumpLabel('exec'), '去 RelayMesh 的设置')
+  })
+})
+
+describe('会话规范（#422 改进：「授权档位」「会话提示词」合并）', () => {
+  test('RelayMesh 窗口里只有一个「会话规范」分类，不再有单列的授权档位与会话提示词', () => {
+    assert.equal(categoryById('sessionRules')?.label, '会话规范')
+    assert.equal(categoryById('sessionRules')?.owner, 'relay')
+    assert.equal(categoryById('authProfiles'), undefined)
+    assert.equal(categoryById('sessionPrompts'), undefined)
+    assert.ok(!SETTINGS_CATEGORIES.some(c => c.label === '授权档位' || c.label === '会话提示词'))
+  })
+
+  test('三个页签与会话里「会话规范」弹窗一致：授权 / 常驻规则 / 唤醒词', () => {
+    assert.deepEqual(SESSION_RULES_TABS.map(t => t.id), ['auth', 'resident', 'wake'])
+    assert.deepEqual(SESSION_RULES_TABS.map(t => t.label), ['授权档位', '常驻规则', '唤醒词'])
+  })
+
+  test('旧分类 id 仍然有效：落到「会话规范」，并带上原来那一页对应的页签', () => {
+    assert.deepEqual(legacyCategory('authProfiles'), { id: 'sessionRules', tab: 'auth' })
+    assert.deepEqual(legacyCategory('sessionPrompts'), { id: 'sessionRules', tab: 'resident' })
+    assert.equal(resolveCategory('relay', 'authProfiles'), 'sessionRules')
+    assert.equal(resolveCategory('relay', 'sessionPrompts'), 'sessionRules')
+    assert.equal(resolveCategory('relay', 'sessionRules'), 'sessionRules')
+  })
+
+  test('旧 id 在 ExecMesh 窗口里仍回到本模块的第一个分类；不会把原型属性当成旧 id', () => {
+    assert.equal(resolveCategory('exec', 'authProfiles'), 'termPrefs')
+    assert.equal(resolveCategory('exec', 'sessionPrompts'), 'termPrefs')
+    assert.equal(legacyCategory('toString'), undefined)
+    assert.equal(legacyCategory('constructor'), undefined)
+    assert.equal(legacyCategory(''), undefined)
+    assert.equal(legacyCategory(undefined), undefined)
   })
 })

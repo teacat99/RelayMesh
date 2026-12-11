@@ -8,6 +8,9 @@ import (
 	"time"
 )
 
+// maxStopLoops 是 stop 追问的客户端硬上限（#376）：Hub 最多追问两次（loop_count 0 和 1），第三次起一律不拦。
+const maxStopLoops = 3
+
 // RunHook 执行一个 hook 事件（子命令名见 eventSpecs）；任何异常都静默放行，输出该事件的默认输出（多数是空对象）。
 //
 //   - post-tool-use / stop：同步，要把 Hub 的回复（提醒 / 拦一次）交还给 Cursor，同时顺带上报运行情况；
@@ -30,6 +33,13 @@ func RunHook(event string, stdin []byte) (out map[string]any) {
 // runHook 是 RunHook 的主体；返回 nil 表示「没什么要说的」，由 RunHook 补上事件的默认输出。
 func runHook(spec *eventSpec, stdin []byte) map[string]any {
 	payload := readPayload(stdin)
+	// 客户端类型只由翻译层（Grok 方言）写入，Cursor 路径不接受 stdin 带来的这个键。
+	delete(payload, payloadClientKind)
+	return runHookPayload(spec, payload)
+}
+
+// runHookPayload 处理一份已经是 Cursor 形状的载荷（Grok 方言翻译之后也走这里，见 grok.go）；返回值约定同 runHook。
+func runHookPayload(spec *eventSpec, payload map[string]any) map[string]any {
 	cfgPath := findConfig(payload, mustWd())
 	if cfgPath == "" {
 		return nil
@@ -76,13 +86,19 @@ func runHook(spec *eventSpec, stdin []byte) map[string]any {
 		return nil
 
 	case "stop":
+		// 只有正常结束的轮才可能被拦：被中断 / 出错的轮不追问。
 		mayBlock := true
-		st := payload["status"]
-		if st != nil && st != "completed" {
+		if st := payload["status"]; st != nil && st != "completed" {
 			mayBlock = false
 		}
-		if lc, ok := toInt(payload["loop_count"]); ok && lc >= 1 {
-			mayBlock = false
+		lc, _ := toInt(payload["loop_count"]) // 没带 = 这一轮链上的第一次 stop
+		if lc >= maxStopLoops {
+			mayBlock = false // 硬上限：无论 Hub 说什么，都不能把编辑器拖进追问死循环
+		}
+		if mayBlock {
+			// 带上已追问次数，请 Hub 按收尾判定决定还要不要再拦一次（回复里的 stop_followup，#376）；
+			// 旧版 Hub 不认识它，只回 stop_message（见下面的兜底）。
+			report["loop_count"] = lc
 		}
 		data, err := peek(ctx, ep, workflow, false, "hook", report)
 		if err != nil {
@@ -91,6 +107,17 @@ func runHook(spec *eventSpec, stdin []byte) map[string]any {
 		}
 		clearReportFailure(workflow, ep.URL)
 		if !mayBlock {
+			return nil
+		}
+		if fu, ok := data["stop_followup"].(map[string]any); ok {
+			// 新版 Hub：文案与轮数都由服务端定（收件箱 + 没做完的任务 + 没接上的答复）；message 为空就是「这次不拦」。
+			if msg, _ := fu["message"].(string); strings.TrimSpace(msg) != "" {
+				return map[string]any{"followup_message": msg}
+			}
+			return nil
+		}
+		// 旧版 Hub：沿用原口径——只管收件箱，且整条链最多拦一次。
+		if lc >= 1 {
 			return nil
 		}
 		msg, _ := data["stop_message"].(string)

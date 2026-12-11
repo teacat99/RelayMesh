@@ -206,11 +206,30 @@ func (s *snapshot) repoGroups(repo string) []snapRepo {
 	return out
 }
 
+// orphanEditors 返回可见的、编号属性为空的输入框个数：界面上残留的新会话输入框，无法确认它属于哪个仓库。
+func (s *snapshot) orphanEditors() int {
+	n := 0
+	for _, e := range s.Editors {
+		if e.ID == "" && e.Visible {
+			n++
+		}
+	}
+	return n
+}
+
 // probeOf 把快照整理成 Hub 能看的只读摘要（不含标题与聊天内容）。conv 非空时只保留那一行与它的输入框。
 func probeOf(s *snapshot, sel Selectors, pages int, browser, conv string) *termproto.GuiProbe {
-	p := &termproto.GuiProbe{Reachable: true, Browser: browser, Pages: pages, Selectors: sel.Version, Blockers: s.Blockers}
+	p := &termproto.GuiProbe{
+		Reachable: true, Browser: browser, Pages: pages, Selectors: sel.Version, Blockers: s.Blockers,
+		Level: termproto.GuiProbeLevel, ReposTotal: len(s.Repos),
+	}
 	if cur := s.selectedRows(); len(cur) == 1 {
 		p.Selected = cur[0].ID
+	}
+	for _, r := range s.Rows {
+		if r.State == sel.StateRunning {
+			p.Running++
+		}
 	}
 	mounted := map[string]bool{}
 	for _, sh := range s.Shells {
@@ -224,7 +243,7 @@ func probeOf(s *snapshot, sel Selectors, pages int, browser, conv string) *termp
 		p.Rows = append(p.Rows, termproto.GuiProbeRow{ID: r.ID, Repo: r.Repo, State: r.State, Selected: r.Selected, Mounted: mounted[r.ID]})
 	}
 	for _, r := range s.Repos {
-		p.Repos = append(p.Repos, termproto.GuiProbeRepo{Repo: r.Repo, Rows: r.Rows, NewAgents: r.NewAgents})
+		p.Repos = append(p.Repos, termproto.GuiProbeRepo{Repo: r.Repo, Rows: r.Rows, NewAgents: r.NewAgents, NewEnabled: r.NewEnabled})
 	}
 	for _, e := range s.Editors {
 		id := e.ID
@@ -272,5 +291,14 @@ func probeOf(s *snapshot, sel Selectors, pages int, browser, conv string) *termp
 	check("editors", ">=0", len(s.Editors), true)
 	check("submit", fmt.Sprintf("=%d", len(s.Editors)), withSubmit, withSubmit == len(s.Editors))
 	check("blockers", "=0", s.Blockers, s.Blockers == 0)
+	// 新建会话就绪度要用的两项事实（Level 1）：与 newPrecheck 的口径一致，由 Agent 在完整快照上算好再报，
+	// 不让 Hub 去猜（输入框摘要有条数上限，截断后推不出）。
+	orphans := s.orphanEditors()
+	check("orphan_editors", "=0", orphans, orphans == 0)
+	fgDraft := 0
+	if s.foregroundDraft("") {
+		fgDraft = 1
+	}
+	check("foreground_draft", "=0", fgDraft, fgDraft == 0)
 	return p
 }

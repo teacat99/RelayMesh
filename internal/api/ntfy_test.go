@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -341,8 +342,15 @@ func TestNtfyAPI_NewRequestIsPushed(t *testing.T) {
 	posts := fake.waitFor(t, 1)
 	p := posts[0]
 	msg, _ := p.Body["message"].(string)
-	if p.Body["topic"] != "rm-e2e" || p.Auth != "Bearer tk_e2e" || p.Body["click"] != "https://rm.example.com/" {
-		t.Fatalf("推送的主题 / 认证 / 点击地址不对：%+v", p)
+	if p.Body["topic"] != "rm-e2e" || p.Auth != "Bearer tk_e2e" {
+		t.Fatalf("推送的主题 / 认证不对：%+v", p)
+	}
+	// 点击地址 = 对外地址 + 这条请求所在的工作流与会话（#332）：只给控制台地址时，落点是全库最新待答复，可能是别的工作流。
+	click, _ := p.Body["click"].(string)
+	cu, cerr := url.Parse(click)
+	if cerr != nil || cu.Host != "rm.example.com" || cu.Path != "/" || cu.Query().Get("wf") != "wf-push" ||
+		!strings.HasPrefix(cu.Query().Get("s"), "sess-") {
+		t.Fatalf("点击地址应指向这条请求的工作流与会话：%q", click)
 	}
 	if !strings.Contains(msg, "请确认方案") || !strings.Contains(msg, "项目：Demo") {
 		t.Fatalf("推送正文应含会话标题与项目：%q", msg)

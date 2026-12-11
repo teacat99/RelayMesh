@@ -37,6 +37,8 @@ func (h *Hub) mountExec(login, unlocked *gin.RouterGroup) {
 	// 把一台主机写入现有模型令牌的主机名单：先预览（只读，登录即可），再执行（解锁）。
 	login.GET("/hosts/:code/grant-models", h.handleGrantModelsPreview)
 	unlocked.POST("/hosts/:code/grant-models", h.handleGrantModels)
+	// 临时主机的令牌授权只放内存（#352）：逐个令牌授权 / 收回；持久主机的授权写在令牌自己的主机名单里，不走这里。
+	unlocked.PUT("/hosts/:code/model-tokens", h.handleTempModelToken)
 }
 
 // ExecStatus 是模型执行的整体状态（供界面决定显示什么入口与提示）。
@@ -55,7 +57,7 @@ type ExecStatus struct {
 
 // Status 汇总模型执行的状态。
 func (s *ExecService) Status(ctx context.Context) ExecStatus {
-	st := ExecStatus{Enabled: s.enabled, FilesEnabled: s.h.files.enabled, RetentionDays: int(execRetention.Hours() / 24), Subscribers: s.bus.count()}
+	st := ExecStatus{Enabled: s.enabled, FilesEnabled: s.h.files.enabled, RetentionDays: s.h.runRetentionDays(ctx), Subscribers: s.bus.count()}
 	switch {
 	case !s.enabled:
 		st.Reason = "exec_off"
@@ -401,6 +403,13 @@ func (h *Hub) handleHostModel(c *gin.Context) {
 			return
 		}
 	}
+	if req.DefaultForNewModels != nil && store.HostDefaultState(*req.DefaultForNewModels) == model.HostDefaultAllow {
+		// 临时主机会随进程消失，没有「以后新建的令牌」可言（#352）；改令牌授权请用 model-tokens。
+		if _, temp := h.temps.get(code, h.now()); temp {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "临时主机不支持「新模型默认授予」：它会随主机一起消失；要让某把令牌用它，请在这台主机上逐个授权令牌", "code": "bad_request"})
+			return
+		}
+	}
 	upd := store.HostModelUpdate{AllowModel: req.AllowModel, ExecMode: req.ExecMode, DefaultForNewModels: req.DefaultForNewModels}
 	if _, err := h.exec.ModelSettings(c.Request.Context(), code, upd, subjectOf(c), c.ClientIP()); err != nil {
 		h.execFail(c, err)
@@ -414,7 +423,8 @@ func (h *Hub) handleHostModel(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"host": view})
 }
 
-// grantableHost 取出一台可以被授予给模型令牌的主机：必须是已启用的持久主机（临时主机只存在内存里，不写进令牌名单）。
+// grantableHost 取出一台可以被授予给模型令牌的、写进令牌主机名单的主机：必须是已启用的持久主机。
+// 临时主机只存在内存里，不写进令牌名单（它的授权走 grantTempHostToModels / SetTempModelToken，只放内存，#352），调用方先分流。
 func (h *Hub) grantableHost(c *gin.Context, code string) bool {
 	rec, err := h.store.GetTerminalHost(c.Request.Context(), code)
 	if err != nil {
@@ -435,6 +445,16 @@ func (h *Hub) handleGrantModelsPreview(c *gin.Context) {
 	if !ok {
 		return
 	}
+	if t, temp := h.temps.get(code, h.now()); temp {
+		// 临时主机：只算会改动哪些令牌，授权本身只放内存（#352）。
+		res, err := h.grantTempHostToModels(c.Request.Context(), t, true, subjectOf(c), c.ClientIP())
+		if err != nil {
+			h.fail(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"grant": res})
+		return
+	}
 	if e, pending := h.pending.get(code); !(pending && e.Meta.Kind != termproto.KindTemporary) && !h.grantableHost(c, code) {
 		return
 	}
@@ -449,7 +469,20 @@ func (h *Hub) handleGrantModelsPreview(c *gin.Context) {
 // handleGrantModels 把这台主机写入现有模型令牌的主机名单（只增不减；已有授权与通配令牌不动）。
 func (h *Hub) handleGrantModels(c *gin.Context) {
 	code, ok := machineCodeParam(c)
-	if !ok || !h.grantableHost(c, code) {
+	if !ok {
+		return
+	}
+	if t, temp := h.temps.get(code, h.now()); temp {
+		// 临时主机：授权给现有的、参与默认授予的模型令牌，只放内存，随主机一起消失（#352）。
+		res, err := h.grantTempHostToModels(c.Request.Context(), t, false, subjectOf(c), c.ClientIP())
+		if err != nil {
+			h.fail(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"grant": res})
+		return
+	}
+	if !h.grantableHost(c, code) {
 		return
 	}
 	res, err := h.grantHostToModels(c.Request.Context(), code, "manual", subjectOf(c), c.ClientIP())
@@ -458,6 +491,42 @@ func (h *Hub) handleGrantModels(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"grant": res})
+}
+
+type tempModelTokenRequest struct {
+	CredentialID uint  `json:"credential_id"`
+	Granted      *bool `json:"granted"`
+}
+
+// handleTempModelToken 授权 / 收回一把令牌使用一台临时主机（#352）：只放内存，随主机一起消失；需要解锁。
+// 持久主机的令牌授权写在令牌自己的主机名单里（模型执行与权限矩阵），不走这里。
+func (h *Hub) handleTempModelToken(c *gin.Context) {
+	code, ok := machineCodeParam(c)
+	if !ok {
+		return
+	}
+	var req tempModelTokenRequest
+	if !bindJSON(c, &req) {
+		return
+	}
+	if req.CredentialID == 0 || req.Granted == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "需要 credential_id 与 granted", "code": "bad_request"})
+		return
+	}
+	view, err := h.SetTempModelToken(c.Request.Context(), code, req.CredentialID, *req.Granted, subjectOf(c), c.ClientIP())
+	var appErr *store.AppError
+	switch {
+	case err == nil:
+		c.JSON(http.StatusOK, gin.H{"host": view})
+	case errors.Is(err, ErrTempHostOnly):
+		c.JSON(http.StatusConflict, gin.H{"error": "持久主机的令牌授权写在令牌自己的主机名单里，请在「模型执行与权限」里设置", "code": "temp_only"})
+	case errors.Is(err, ErrTokenNoTerminal):
+		c.JSON(http.StatusBadRequest, gin.H{"error": "这把令牌没有终端或文件权限，不能授权给主机", "code": "bad_request"})
+	case errors.As(err, &appErr) && appErr.Kind == store.ErrNotFound:
+		c.JSON(http.StatusNotFound, gin.H{"error": "令牌不存在", "code": "credential_not_found"})
+	default:
+		h.fail(c, err)
+	}
 }
 
 // ReadOutput 供人类读取某次运行的完整输出的一页（不经过数据库，原样来自主机；仅做 UTF-8 规整）。
@@ -482,6 +551,8 @@ func (s *ExecService) ReadOutput(ctx context.Context, runID, stream string, off 
 			return nil, "", execErr(termexec.CodeOutputGone, "主机上已找不到这次运行的输出（可能已过保留期被清理）")
 		case errors.Is(err, errRunReadBusy):
 			return nil, "", execErr(termexec.CodeBusy, "主机正忙于读取其他输出，请稍后重试")
+		case errors.Is(err, errRecordUnreadable):
+			return nil, "", execErr(termexec.CodeOutputGone, "%s", unreadableRunMessage(unreadableReason(err)))
 		}
 		return nil, "", execErr(termexec.CodeOutputGone, "读取输出失败：%v", err)
 	}

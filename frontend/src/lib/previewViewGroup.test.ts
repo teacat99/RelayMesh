@@ -416,9 +416,11 @@ describe('预览视图阶段 E-d3：群未读与「@我」角标（侧栏与群�
     assert.match(sidebar, /v-if="g\.mentioned > 0"[^>]*data-testid="sidebar-group-item-mentioned">@我 \{\{ g\.mentioned > 99 \? '99\+' : g\.mentioned \}\}<\/span>\s*<span v-else-if="g\.unread > 0"[^>]*data-testid="sidebar-group-item-unread">\{\{ g\.unread > 99 \? '99\+' : g\.unread \}\}<\/span>/)
   })
 
-  it('侧栏总入口：被点名的总数优先于未读总数（沿用）', () => {
-    assert.match(sidebar, /v-if="groups\.totals\.mentioned > 0"[^>]*data-testid="sidebar-group-mentioned">@我 \{\{ groups\.totals\.mentioned \}\}/)
-    assert.match(sidebar, /v-else-if="badge > 0"[^>]*data-testid="sidebar-group-unread"/)
+  it('侧栏群聊格（#403 起在分类栏里）：被点名的总数优先于未读总数（沿用，口径在 lib/sidebarCategory 的 groupsBadge）', () => {
+    const bar = code(read('components/sidebar/SidebarCategoryBar.vue'))
+    assert.match(bar, /v-if="badge\.kind === 'mentioned'"[\s\S]{0,260}data-testid="sidebar-group-mentioned"\s*>\{\{ badge\.text \}\}/)
+    assert.match(bar, /<span\s+v-else[\s\S]{0,260}data-testid="sidebar-group-unread"\s*>\{\{ badge\.text \}\}/)
+    assert.match(bar, /groupsBadge\(groups\.totals\)/)
   })
 
   it('群列表每一行：同口径（「@我 N」优先、否则未读数 99+ 封顶），角标数据只来自服务端摘要', () => {

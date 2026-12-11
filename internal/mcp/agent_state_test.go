@@ -325,6 +325,7 @@ func TestIsQueryCall(t *testing.T) {
 		{"workflow_context", "checkpoint_save", false},
 		{"workflow_context", "", false},
 		{"task_board", "overview", true},
+		{"task_board", "digest", true}, // #330：只读摘要
 		{"task_board", "batch", false},
 		{"project_docs", "export", true},
 		{"project_docs", "get", true},

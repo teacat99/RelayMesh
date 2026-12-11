@@ -136,6 +136,10 @@ func TestWholeFSGrantNeedsAFreshPasswordAndIsAudited(t *testing.T) {
 		if res.Code != http.StatusForbidden || res.str("code") != "unlock_fresh_required" {
 			t.Fatalf("应 403 unlock_fresh_required: %d %s", res.Code, res.Raw)
 		}
+		// 拒绝要说清楚是哪件事、该怎么办（界面直接把它显示给人看）。
+		if msg := res.str("error"); !strings.Contains(msg, "允许整个文件系统") || !strings.Contains(msg, "重新输入") || !strings.Contains(msg, "密码") {
+			t.Fatalf("拒绝的说明文字应点名「允许整个文件系统」并说明要重新输入密码: %s", res.Raw)
+		}
 		res = wiredCall(srv, "POST", "/api/v1/credentials", filesCred(whole), unlocked...)
 		if res.Code != http.StatusForbidden || res.str("code") != "unlock_fresh_required" {
 			t.Fatalf("新建同样应 403 unlock_fresh_required: %d %s", res.Code, res.Raw)

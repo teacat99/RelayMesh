@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -33,6 +34,7 @@ type chromeEnv struct {
 	port int
 	srv  *httptest.Server
 	srvU *url.URL
+	done chan struct{} // Chrome 主进程退出（cmd.Wait 返回）后关闭
 }
 
 var (
@@ -40,6 +42,16 @@ var (
 	chromeVal  *chromeEnv
 	chromeSkip string // 非空 = 跳过的理由
 	chromeFail error
+
+	chromeFailReported sync.Once // 启动失败只在第一个用例里写完整原因，其余用例只指路，别把同一大段日志重复几十遍
+)
+
+// 等 Chrome 写出调试端口文件的上限与尝试次数。托管 CI 的磁盘与 CPU 都是共享的，冷启动一个几百 MB 的浏览器可能很慢：
+// 2.2.0 发布后公开库 main 的 CI 第一次在 Ubuntu 26.04 的 runner 上跑这组用例，20 秒没等到端口、整包红了，
+// 而当时日志目录在报错前就被删了，什么线索都没留下——所以放宽、换一份全新的用户目录再试一次，并且失败时把日志末尾带进错误。
+const (
+	chromeStartWait     = 45 * time.Second
+	chromeStartAttempts = 2
 )
 
 func findChrome() string {
@@ -60,11 +72,35 @@ func startChrome() (*chromeEnv, error) {
 		chromeSkip = "没有找到 Chrome（设 RM_TEST_CHROME 或把 google-chrome / chromium 放进 PATH）"
 		return nil, nil
 	}
+	return startChromeWithRetry(bin, chromeStartWait, chromeStartAttempts)
+}
+
+// startChromeWithRetry 最多试 attempts 次，每次换一份全新的用户目录；全部失败时，每一次的原因（含 Chrome 日志末尾）都带在错误里。
+func startChromeWithRetry(bin string, wait time.Duration, attempts int) (*chromeEnv, error) {
+	var msgs []string
+	for i := 1; i <= attempts; i++ {
+		env, err := launchChrome(bin, wait)
+		if err == nil {
+			return env, nil
+		}
+		msgs = append(msgs, fmt.Sprintf("[第 %d/%d 次] %v", i, attempts, err))
+	}
+	return nil, errors.New(strings.Join(msgs, "\n"))
+}
+
+// launchChrome 启动一个无头 Chrome，等它写出调试端口文件，再起一个只提供测试页的本机 HTTP 服务。
+// 启动失败、中途退出、超时都会清理现场，并把 Chrome 的版本与日志末尾写进错误——日志目录马上就被删，只能在这里读。
+func launchChrome(bin string, wait time.Duration) (*chromeEnv, error) {
 	dir, err := os.MkdirTemp("", "rm-guiwake-chrome-")
 	if err != nil {
 		return nil, err
 	}
-	logf, _ := os.Create(filepath.Join(dir, "chrome.log"))
+	logPath := filepath.Join(dir, "chrome.log")
+	logf, err := os.Create(logPath)
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		return nil, err
+	}
 	cmd := exec.Command(bin,
 		"--headless=new", "--remote-debugging-port=0", "--user-data-dir="+filepath.Join(dir, "profile"),
 		"--no-first-run", "--no-default-browser-check", "--disable-gpu", "--disable-extensions",
@@ -74,27 +110,34 @@ func startChrome() (*chromeEnv, error) {
 	cmd.Stdout, cmd.Stderr = logf, logf
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
+		_ = logf.Close()
 		_ = os.RemoveAll(dir)
-		return nil, err
+		return nil, fmt.Errorf("启动 %s 失败：%w", bin, err)
 	}
-	env := &chromeEnv{cmd: cmd, dir: dir}
-	deadline := time.Now().Add(20 * time.Second)
-	for time.Now().Before(deadline) {
-		f, err := os.Open(filepath.Join(dir, "profile", "DevToolsActivePort"))
-		if err == nil {
-			line, _ := bufio.NewReader(f).ReadString('\n')
-			_ = f.Close()
-			if port, perr := strconv.Atoi(strings.TrimSpace(line)); perr == nil && port > 0 {
-				env.port = port
-				break
-			}
+	_ = logf.Close() // 子进程已经带着自己的那份描述符
+	env := &chromeEnv{cmd: cmd, dir: dir, done: make(chan struct{})}
+	var waitErr error // 只在 done 关闭之后读
+	go func() {
+		waitErr = cmd.Wait()
+		close(env.done)
+	}()
+
+	portFile := filepath.Join(dir, "profile", "DevToolsActivePort")
+	deadline := time.NewTimer(wait)
+	defer deadline.Stop()
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	for env.port == 0 {
+		select {
+		case <-env.done:
+			return nil, env.failure(fmt.Sprintf("Chrome 在给出调试端口之前就退出了（%v）", waitErr), bin, logPath)
+		case <-deadline.C:
+			return nil, env.failure(fmt.Sprintf("Chrome 没有在 %v 内给出调试端口（进程还在运行）", wait), bin, logPath)
+		case <-tick.C:
+			env.port = readDevToolsPort(portFile)
 		}
-		time.Sleep(50 * time.Millisecond)
 	}
-	if env.port == 0 {
-		env.stop()
-		return nil, fmt.Errorf("Chrome 没有在 20 秒内给出调试端口（日志在 %s）", filepath.Join(dir, "chrome.log"))
-	}
+
 	page, err := os.ReadFile("testdata/fake-agents.html")
 	if err != nil {
 		env.stop()
@@ -112,13 +155,77 @@ func startChrome() (*chromeEnv, error) {
 	return env, nil
 }
 
+// readDevToolsPort 读 Chrome 写在用户目录里的 DevToolsActivePort 第一行；还没写出或内容不对返回 0。
+func readDevToolsPort(path string) int {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0
+	}
+	defer f.Close()
+	line, _ := bufio.NewReader(f).ReadString('\n')
+	if port, err := strconv.Atoi(strings.TrimSpace(line)); err == nil && port > 0 {
+		return port
+	}
+	return 0
+}
+
+// failure 把原因、Chrome 版本与日志末尾拼成错误，然后清理（杀进程组、删目录）。
+func (e *chromeEnv) failure(reason, bin, logPath string) error {
+	tail := logTail(logPath, 40, 6000)
+	ver := chromeVersion(bin)
+	e.stop()
+	return fmt.Errorf("%s\nChrome：%s（%s）\nchrome.log 末尾：\n%s", reason, bin, ver, tail)
+}
+
+// logTail 取日志文件最后 maxLines 行、不超过 maxBytes 字节；读不到或为空也给一句话，免得错误里只剩空白。
+func logTail(path string, maxLines, maxBytes int) string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "（读不到日志：" + err.Error() + "）"
+	}
+	if len(data) == 0 {
+		return "（日志是空的：Chrome 什么都没输出）"
+	}
+	if len(data) > maxBytes {
+		data = data[len(data)-maxBytes:]
+	}
+	lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+	if len(lines) > maxLines {
+		lines = lines[len(lines)-maxLines:]
+	}
+	return strings.Join(lines, "\n")
+}
+
+// chromeVersion 问一下 Chrome 自己的版本（只在失败时调用，最多等 5 秒）。
+func chromeVersion(bin string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, bin, "--version").CombinedOutput()
+	s := strings.TrimSpace(string(out))
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		s = s[:i]
+	}
+	if s == "" {
+		if err != nil {
+			return "取版本失败：" + err.Error()
+		}
+		return "没有输出版本"
+	}
+	return s
+}
+
 func (e *chromeEnv) stop() {
 	if e.srv != nil {
 		e.srv.Close()
 	}
 	if e.cmd != nil && e.cmd.Process != nil {
 		_ = syscall.Kill(-e.cmd.Process.Pid, syscall.SIGKILL) // 只杀自己启动的进程组
-		_, _ = e.cmd.Process.Wait()
+		if e.done != nil {
+			select {
+			case <-e.done:
+			case <-time.After(10 * time.Second):
+			}
+		}
 	}
 	_ = os.RemoveAll(e.dir)
 }
@@ -135,7 +242,12 @@ func sharedChrome(t *testing.T) *chromeEnv {
 	t.Helper()
 	chromeOnce.Do(func() { chromeVal, chromeFail = startChrome() })
 	if chromeFail != nil {
-		t.Fatalf("启动 Chrome 失败：%v", chromeFail)
+		first := false
+		chromeFailReported.Do(func() { first = true })
+		if first {
+			t.Fatalf("启动共用的 Chrome 失败（本包里要用 Chrome 的用例都会因此失败）：\n%v", chromeFail)
+		}
+		t.Fatalf("共用的 Chrome 没能启动（原因见本包里第一个失败的用例的输出）")
 	}
 	if chromeVal == nil {
 		t.Skip(chromeSkip)
@@ -166,6 +278,15 @@ type fakeState struct {
 	NewComposer *struct{ Repo string } `json:"newComposer"`
 	Drafts      map[string]string      `json:"drafts"`
 	Convs       []fakeConv             `json:"convs"`
+	// Picker：新会话工具栏（cfg.picker，只读勘察的测试用）里当前展开的弹层与被点过的次数。
+	Picker struct {
+		Popup  *string `json:"popup"`
+		Attach int     `json:"attach"`
+		Add    int     `json:"add"`
+		Option int     `json:"option"`
+		Share  int     `json:"share"`
+		Folder string  `json:"folder"`
+	} `json:"picker"`
 }
 
 type scene struct {

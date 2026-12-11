@@ -11,7 +11,7 @@
 // 终端不可用时服务端把放宽的项压回原值、其余照存，这里把原因写给用户。撤销只要登录。
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { toast } from 'vue-sonner'
-import { ArrowUpRight, ChevronDown, ChevronRight, Copy, GitBranch, Lock, Plus } from 'lucide-vue-next'
+import { ArrowUpRight, ChevronDown, ChevronRight, Copy, GitBranch, Lock, Plus, Settings2 } from 'lucide-vue-next'
 import { settleDialogHistory } from '../../composables/useDialogBackGesture'
 import Dialog from '../ui/dialog/Dialog.vue'
 import DialogContent from '../ui/dialog/DialogContent.vue'
@@ -21,6 +21,7 @@ import Button from '../ui/button/Button.vue'
 import { branchErrorMessage, useBranchStore } from '../../stores/branches'
 import { useAgentStateStore } from '../../stores/agentState'
 import { useTerminalStore } from '../../stores/terminal'
+import { useRunPanelStore } from '../../stores/runPanel'
 import { UnlockCancelled } from '../../api/terminal'
 import type { BranchBrief, BranchExpose, BranchParamEvent, BranchPreset, UpdateBranchRequest } from '../../api/branches'
 import {
@@ -37,6 +38,8 @@ import {
   canCreateBranch,
   clampedNotice,
   exposeSummary,
+  launchConfigEntries,
+  launchTargetLabel,
   openTaskTotal,
   openTasksText,
   paramEventKind,
@@ -51,6 +54,7 @@ import {
 } from '../../lib/branch'
 import { dotToneClass, stateView, textToneClass, type AgentStateView } from '../../lib/agentState'
 import { copyText } from '../../lib/terminal/clipboard'
+import { visibleMethods } from '../../lib/terminal/runMethods'
 import { relativeTime } from '../../lib/workItems'
 
 const props = defineProps<{ open: boolean; workflowId: string }>()
@@ -63,6 +67,7 @@ const emit = defineEmits<{
 
 const branchStore = useBranchStore()
 const terminalStore = useTerminalStore()
+const runPanel = useRunPanelStore()
 const agentStore = useAgentStateStore()
 
 const asBranch = computed(() => branchStore.asBranch(props.workflowId))
@@ -102,6 +107,22 @@ async function startNew() {
   await nextTick()
   await settleDialogHistory()
   emit('new-branch')
+}
+
+// 启动方式的配置入口（#383 二期 B1）：分支页的「启动方式」块里每种方式一个「配置…」按钮，主会话页上每个进行中的分支行有一个「启动方式」按钮，
+// 都是打开运行面板并落在这个分支的对应方式上（openRun({ workflowId, method, label })），不用先跑去分支的会话页再找页头的「运行」。
+// 运行面板与页头的「运行」按钮同一个前提：服务端终端总闸开着。
+const canConfigureLaunch = computed(() => terminalStore.gateOpen)
+const launchMethods = computed(() => visibleMethods({ hasWorkflow: true }))
+/**
+ * 关掉分支面板，等它压在浏览器历史里的哨兵记录弹完，再打开运行面板——与 startNew 同一个顺序，两个弹窗的系统返回手势才不会互相串（useDialogBackGesture）。
+ * label 只在配的不是当前页面的会话（主会话页上的某个分支）时给，面板标题栏写明配的是谁。
+ */
+async function configureLaunch(workflowId: string, method?: string, label?: string) {
+  emit('update:open', false)
+  await nextTick()
+  await settleDialogHistory()
+  runPanel.openRun({ workflowId, method, label })
 }
 
 /**
@@ -430,6 +451,24 @@ const optionOff = 'border-border/80 bg-background text-muted-foreground hover:te
                 >{{ ownLaunch.label }}</span>
               </div>
               <p class="text-[10px] text-muted-foreground leading-normal" data-testid="branch-panel-launch-hint">{{ ownLaunch.hint }}</p>
+              <!-- 配置入口：运行面板里每种启动方式一个按钮，点开直接落在那个方式上 -->
+              <div v-if="canConfigureLaunch" class="flex flex-wrap items-center gap-1.5 pt-0.5" data-testid="branch-panel-launch-config">
+                <span class="text-[10px] text-muted-foreground">配置：</span>
+                <Button
+                  v-for="e in launchConfigEntries(asBranch, launchMethods)"
+                  :key="e.id"
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  class="h-6 gap-1 px-2 text-[11px]"
+                  :title="e.title"
+                  :data-testid="`branch-panel-launch-config-${e.id}`"
+                  @click="configureLaunch(props.workflowId, e.id)"
+                >
+                  <Settings2 class="w-3 h-3" />
+                  {{ e.text }}
+                </Button>
+              </div>
             </div>
 
             <!-- 任务派单：主会话的智能体能不能把它自己建的任务派给这个分支（「任务」开着没有 + 两边是不是同一张任务板），以及下一步 -->
@@ -739,6 +778,19 @@ const optionOff = 'border-border/80 bg-background text-muted-foreground hover:te
                 >
                   <Copy class="w-3 h-3" />
                   编号
+                </Button>
+                <Button
+                  v-if="b.status === 'active' && canConfigureLaunch"
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  class="h-6 gap-1 px-2 text-[11px]"
+                  title="打开运行面板，为这个分支配置 Cursor CLI / Cursor SDK / Cursor GUI"
+                  :data-testid="`branch-panel-launch-open-${b.branch_workflow_id}`"
+                  @click="configureLaunch(b.branch_workflow_id, undefined, launchTargetLabel(b))"
+                >
+                  <Settings2 class="w-3 h-3" />
+                  启动方式…
                 </Button>
                 <Button
                   v-if="b.status === 'active'"

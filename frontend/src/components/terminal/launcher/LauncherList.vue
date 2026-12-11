@@ -1,13 +1,15 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref } from 'vue'
-import { Bot, ExternalLink, Info, Loader2, Pencil, Play, Plus, RefreshCw, Server, SquareTerminal, Trash2 } from 'lucide-vue-next'
+import { Bot, ChartLine, Check, Copy, Cpu, ExternalLink, Info, Loader2, Pencil, Play, Plus, RefreshCw, Server, Square, SquareTerminal, Trash2 } from 'lucide-vue-next'
 import Button from '../../ui/button/Button.vue'
 import BrailleSpinner from '../../ui/spinner/BrailleSpinner.vue'
+import LauncherCurveDialog from './LauncherCurveDialog.vue'
 import LauncherOtherRuns from './LauncherOtherRuns.vue'
-import type { HostView, LauncherOtherRun, LauncherRunView, SessionLauncherSuggest, TerminalLauncher } from '../../../api/terminal'
+import type { HostView, LauncherEngine, LauncherOtherRun, LauncherRunView, SessionLauncherSuggest, TerminalLauncher } from '../../../api/terminal'
 import { hostTitle, shortCode } from '../../../lib/terminal/format'
-import { LEGACY_PRESET_BADGE, LEGACY_PRESET_HINT, hostReadiness, isHeadlessPreset, isLegacyPreset, type LauncherLimits } from '../../../lib/terminal/launcher'
-import { RUN_TONE_DOT, RUN_TONE_TEXT, autoResumeLine, runFailureLine, runHint, runMeta, runReadiness, runStatus, runSummary } from '../../../lib/terminal/launcherRun'
+import { LEGACY_PRESET_BADGE, LEGACY_PRESET_HINT, hostReadiness, isHeadlessPreset, isLegacyPreset, isSdkPreset, isStatsPreset, launcherValveText, presetHasCurve, presetPhrase, type LauncherLimits } from '../../../lib/terminal/launcher'
+import { copyText } from '../../../lib/terminal/clipboard'
+import { RUN_TONE_DOT, RUN_TONE_TEXT, STOP_ARM_MS, autoResumeLine, runFailureLine, runHint, runMeta, runReadiness, runStatus, runStoppable, runSummary, sdkResourceHead, sdkResourceInfo, stopButtonText, stopButtonTitle, stopPhase, type StopPhase, type StopRequests } from '../../../lib/terminal/launcherRun'
 import { inProject, othersInView, projectName, resolveTab, suggestSummary, tabCounts, type ListTab, type ProjectScope, type TabChoice } from '../../../lib/terminal/sessionLaunchers'
 
 /**
@@ -35,6 +37,8 @@ const props = defineProps<{
   cancelBusyId?: string
   /** 正在取消自动续跑的出事运行的编号（#151）。 */
   autoBusyId?: string
+  /** 发出过「停止」的预设运行（运行编号 → 发出的时刻，#408）：按钮据此写「停止中…」；与会话页底部的「停止」共用同一份。 */
+  stopRequests?: StopRequests
   /** 「本项目」的范围（会话的项目目录与主机）；没有（不是从会话页打开、或 Hub 太旧）就不分标签。 */
   scope?: ProjectScope | null
   /** 当前标签的选择：auto = 用户还没选过，按默认规则（本项目里有预设或有建议就看本项目，否则看全部）。 */
@@ -44,6 +48,13 @@ const props = defineProps<{
   suggestReason?: string
   /** 正在创建建议的预设（要先解锁、再等服务端保存）。 */
   suggestBusy?: boolean
+  /**
+   * 这一页管哪个引擎的预设（#384）：cli（默认）= 续聊预设；sdk = Cursor SDK 预设。launchers 由外面按引擎筛好再传进来，
+   * 这里只决定文案（空状态、建议卡、新建按钮）与建议的内容。
+   */
+  engine?: LauncherEngine
+  /** 全部预设的个数（所有引擎合计）：上限按它算；不给就是 launchers 的个数（没有按引擎筛过）。 */
+  total?: number
 }>()
 
 const emit = defineEmits<{
@@ -51,6 +62,8 @@ const emit = defineEmits<{
   (e: 'open-thread', key: string): void
   (e: 'cancel-run', run: LauncherOtherRun): void
   (e: 'cancel-auto', run: LauncherRunView): void
+  /** 停止预设正在进行的运行（#408）：已经过了两步确认。 */
+  (e: 'stop-run', run: LauncherRunView): void
   (e: 'edit', l: TerminalLauncher): void
   (e: 'remove', l: TerminalLauncher): void
   (e: 'create-headless'): void
@@ -77,6 +90,14 @@ const rows = computed(() =>
       last,
       runReady: isRun ? runReadiness(host, last) : null,
       runStat: last ? runStatus(last) : null,
+      // Cursor SDK 引擎（#384）：引擎标签、资源占用一行、SDK 会话编号（agentId）。CLI 预设这三项都是空。
+      isSdk: isRun && isSdkPreset(l),
+      // Cursor API Key 由 Hub 保管（#384 二期）：只有明写 hub 才算；旧预设与主机上的 Key 没有这个标签
+      keyHub: isRun && isSdkPreset(l) && l.run?.sdk?.key_source === 'hub',
+      // 资源曲线入口（#401 SDK 预设；#407 开了「记录资源占用」的 CLI 预设）与运行里的资源一行（CLI 预设开着采样时，进行中的运行在读到第一次数据前给等待说明）
+      hasCurve: isRun && presetHasCurve(l),
+      sdkRes: last ? sdkResourceInfo(last, { sampling: isStatsPreset(l) }) : null,
+      sdkSession: last?.engine === 'sdk' ? (last.conversation ?? '') : '',
       // 异常退出的失败说明与自动续跑的安排（#151）；倒计时随每次轮询刷新。
       runFailure: last ? runFailureLine(last) : null,
       runAuto: last ? autoResumeLine(last) : null,
@@ -100,7 +121,32 @@ const showSuggest = computed(() => !!props.suggest && (!tabsShown.value || activ
 const showReason = computed(() => !props.suggest && !!props.suggestReason && (!tabsShown.value || activeTab.value === 'project'))
 const projectLabel = computed(() => projectName(props.scope ?? null))
 
-const atLimit = computed(() => props.launchers.length >= props.limits.max)
+const sdkPage = computed(() => props.engine === 'sdk')
+/** 这一页里「<动词><预设叫法>」的句子：SDK 页叫「SDK 预设」，续聊预设页叫「续聊预设」。 */
+const phrase = (verb: string) => presetPhrase(verb, props.engine)
+const totalPresets = computed(() => props.total ?? props.launchers.length)
+// 预设数量没有额度（#399）：界面平时不显示「x / N」；limits.max 只是防自动化失控的安全阀，顶到它才置灰「新建」并给一句话
+const atLimit = computed(() => totalPresets.value >= props.limits.max)
+const valveText = computed(() => launcherValveText(totalPresets.value, props.limits.max))
+
+// 预设的资源占用曲线（SDK 预设 #401；开了「记录资源占用」的 CLI 预设 #407）：点卡片上的曲线图标打开；预设留着不清空，弹窗关闭的动画期间标题不会闪空。
+const curveOpen = ref(false)
+const curveFor = ref<TerminalLauncher | null>(null)
+function openCurve(l: TerminalLauncher) {
+  curveFor.value = l
+  curveOpen.value = true
+}
+
+// 复制 SDK 会话编号：复制成功后图标变成对勾，1.5 秒后恢复。
+const copiedId = ref('')
+let copiedTimer: ReturnType<typeof setTimeout> | undefined
+async function copySession(presetId: string, text: string) {
+  if (!text || !(await copyText(text))) return
+  copiedId.value = presetId
+  clearTimeout(copiedTimer)
+  copiedTimer = setTimeout(() => (copiedId.value = ''), 1500)
+}
+onBeforeUnmount(() => clearTimeout(copiedTimer))
 
 // 删除要点两次：第一次变成「确认删除」，几秒内没有再点就恢复，免得手滑。
 const confirmId = ref('')
@@ -117,6 +163,28 @@ function askRemove(l: TerminalLauncher) {
   confirmTimer = setTimeout(() => (confirmId.value = ''), 4000)
 }
 onBeforeUnmount(() => clearTimeout(confirmTimer))
+
+// 停止预设正在进行的运行（#408）：同样要点两次——第一次变成「确认停止」，几秒内没有再点就恢复，免得误点掐掉一次跑了很久的运行。
+// 发出之后写「停止中…」（登记在 store 里，与会话页底部的「停止」共用），直到这次运行不再进行。
+const armedStopId = ref('')
+let armedStopTimer: ReturnType<typeof setTimeout> | undefined
+/** 这次运行的「停止」按钮此刻在哪一步（按渲染时的时间判断；运行进行中时轮询会让清单一直在刷新）。 */
+function stopPhaseOf(run: LauncherRunView): StopPhase {
+  return stopPhase(run.run_id, armedStopId.value, props.stopRequests ?? {}, Date.now())
+}
+function askStop(run: LauncherRunView) {
+  const phase = stopPhaseOf(run)
+  if (phase === 'stopping') return
+  clearTimeout(armedStopTimer)
+  if (phase === 'armed') {
+    armedStopId.value = ''
+    emit('stop-run', run)
+    return
+  }
+  armedStopId.value = run.run_id
+  armedStopTimer = setTimeout(() => (armedStopId.value = ''), STOP_ARM_MS)
+}
+onBeforeUnmount(() => clearTimeout(armedStopTimer))
 </script>
 
 <template>
@@ -170,8 +238,8 @@ onBeforeUnmount(() => clearTimeout(confirmTimer))
       <div class="flex items-start gap-2">
         <Bot class="mt-0.5 size-4 shrink-0 text-violet-600 dark:text-violet-400" aria-hidden="true" />
         <div class="min-w-0 flex-1 space-y-1">
-          <p class="text-[13px] font-medium text-foreground">为这个会话创建续聊预设</p>
-          <p class="break-all font-mono text-[11px] leading-relaxed text-muted-foreground" data-testid="launcher-suggest-summary">{{ suggestSummary(suggest) }}</p>
+          <p class="text-[13px] font-medium text-foreground">{{ phrase('为这个会话创建') }}</p>
+          <p class="break-all font-mono text-[11px] leading-relaxed text-muted-foreground" data-testid="launcher-suggest-summary">{{ suggestSummary(suggest, engine) }}</p>
           <p class="text-[11px] leading-relaxed text-muted-foreground">
             创建后，这个会话停下来时输入区底部会出现「运行」按钮：一点就在这台主机上接着这个对话运行一次（不开终端），运行前会先请你确认。
           </p>
@@ -190,7 +258,7 @@ onBeforeUnmount(() => clearTimeout(confirmTimer))
           size="sm"
           class="h-8 gap-1 text-xs"
           :disabled="suggestBusy || atLimit"
-          :title="atLimit ? `最多 ${limits.max} 个预设` : '按上面的内容创建这条预设（需要再次验证密码）'"
+          :title="atLimit ? valveText : '按上面的内容创建这条预设（需要再次验证密码）'"
           data-testid="launcher-suggest-create"
           @click="emit('create-suggested')"
         >
@@ -208,7 +276,7 @@ onBeforeUnmount(() => clearTimeout(confirmTimer))
       data-testid="launcher-suggest-reason"
     >
       <Info class="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
-      <span class="min-w-0 break-words">没法为这个会话创建续聊预设：{{ suggestReason }}</span>
+      <span class="min-w-0 break-words">{{ phrase('没法为这个会话创建') }}：{{ suggestReason }}</span>
     </p>
 
     <!-- 本项目里没有预设（也没有建议卡可看）：指向「全部」 -->
@@ -228,8 +296,16 @@ onBeforeUnmount(() => clearTimeout(confirmTimer))
       class="flex flex-col items-center gap-3 rounded-md border border-dashed border-border/80 bg-muted/10 px-4 py-8 text-center"
       data-testid="launcher-empty"
     >
-      <SquareTerminal class="size-6 text-muted-foreground" aria-hidden="true" />
-      <div class="space-y-1">
+      <Cpu v-if="sdkPage" class="size-6 text-muted-foreground" aria-hidden="true" />
+      <SquareTerminal v-else class="size-6 text-muted-foreground" aria-hidden="true" />
+      <div v-if="sdkPage" class="space-y-1" data-testid="launcher-empty-sdk">
+        <p class="text-[13px] font-medium text-foreground">还没有 SDK 预设</p>
+        <p class="text-xs leading-relaxed text-muted-foreground">
+          SDK 预设和续聊预设一样记住「哪台主机、哪个目录、接着哪个对话」，只是点「运行」时由主机上的 relaymesh-sdk-agent 垫片（Cursor SDK）接着原对话运行一次，
+          而不是 agent 命令；结果同样显示在预设下面，不打开终端。SDK 会话与 CLI 会话互不通用。
+        </p>
+      </div>
+      <div v-else class="space-y-1">
         <p class="text-[13px] font-medium text-foreground">还没有续聊预设</p>
         <p class="text-xs leading-relaxed text-muted-foreground">
           预设记住「哪台主机、哪个目录、接着哪个对话」。点「运行」由 Hub 在那台主机上接着原对话运行一次（不打开终端），结果显示在预设下面。
@@ -237,8 +313,8 @@ onBeforeUnmount(() => clearTimeout(confirmTimer))
         </p>
       </div>
       <div v-if="limits.runSupported" class="flex flex-wrap items-center justify-center gap-2">
-        <Button type="button" size="sm" class="h-8 gap-1 text-xs" data-testid="launcher-create-headless" @click="emit('create-headless')">
-          <Bot class="size-3.5" />新建非交互续聊
+        <Button type="button" size="sm" class="h-8 gap-1 text-xs" :disabled="atLimit" :title="atLimit ? valveText : ''" data-testid="launcher-create-headless" @click="emit('create-headless')">
+          <Cpu v-if="sdkPage" class="size-3.5" /><Bot v-else class="size-3.5" />{{ sdkPage ? '新建 SDK 预设' : '新建非交互续聊' }}
         </Button>
       </div>
       <p v-else class="text-xs leading-relaxed text-muted-foreground" data-testid="launcher-create-unsupported">这台 Hub 的版本还不能新建预设。</p>
@@ -266,11 +342,24 @@ onBeforeUnmount(() => clearTimeout(confirmTimer))
                 {{ r.ready.ok ? '在线' : r.ready.text }}
               </span>
               <span
-                v-if="r.isRun"
+                v-if="r.isRun && !r.isSdk"
                 class="inline-flex shrink-0 items-center gap-0.5 rounded-xs border border-violet-500/40 bg-violet-500/10 px-1 py-px text-[9px] text-violet-700 dark:text-violet-400"
                 title="非交互续聊：点「运行」由 Hub 在主机上接着原对话运行一次，不打开终端"
                 data-testid="launcher-run-badge"
               ><Bot class="size-2.5" aria-hidden="true" />非交互续聊</span>
+              <span
+                v-else-if="r.isRun"
+                class="inline-flex shrink-0 items-center gap-0.5 rounded-xs border border-sky-500/40 bg-sky-500/10 px-1 py-px text-[9px] text-sky-700 dark:text-sky-400"
+                title="Cursor SDK：点「运行」由 Hub 在主机上用 relaymesh-sdk-agent 垫片接着原对话运行一次，不打开终端"
+                data-testid="launcher-run-badge"
+                data-engine="sdk"
+              ><Cpu class="size-2.5" aria-hidden="true" />Cursor SDK</span>
+              <span
+                v-if="r.keyHub"
+                class="inline-flex shrink-0 items-center rounded-xs border border-amber-500/40 bg-amber-500/10 px-1 py-px text-[9px] text-amber-700 dark:text-amber-400"
+                title="Cursor API Key 由 Hub 保管：运行时 Hub 给主机一张一次性票据，垫片凭票据现取 Key、只放内存（设置在「Cursor SDK → 环境与设置」）"
+                data-testid="launcher-key-hub-badge"
+              >Key 由 Hub 保管</span>
               <span
                 v-if="r.isRun && r.l.run?.origin === 'enable_agent'"
                 class="inline-flex shrink-0 items-center rounded-xs border border-primary/40 bg-primary/10 px-1 py-px text-[9px] text-primary"
@@ -328,6 +417,32 @@ onBeforeUnmount(() => clearTimeout(confirmTimer))
                   :title="r.last.reply"
                   :data-testid="`run-reply-${r.l.id}`"
                 >{{ r.last.reply }}</p>
+                <!-- 运行的资源占用（只有 Linux 主机）：SDK 运行（#384）是桥进程组，垫片每隔几秒采样；开了「记录资源占用」的 CLI 运行（#407）是运行进程树，由主机守护进程采样，另带对话存储大小；之后是 SDK 会话编号 -->
+                <p
+                  v-if="r.sdkRes"
+                  class="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-muted-foreground"
+                  :data-testid="`run-sdk-resources-${r.l.id}`"
+                  :data-live="r.sdkRes.label === '实时' ? 'true' : undefined"
+                >
+                  <Cpu class="size-3 shrink-0" aria-hidden="true" />
+                  <span class="shrink-0">{{ sdkResourceHead(r.sdkRes.label) }}</span>
+                  <span class="min-w-0 break-words font-mono text-foreground/80">{{ r.sdkRes.text }}</span>
+                </p>
+                <p v-if="r.sdkSession" class="flex min-w-0 items-center gap-1.5 text-[11px] text-muted-foreground" :data-testid="`run-sdk-session-${r.l.id}`">
+                  <span class="shrink-0">SDK 会话</span>
+                  <code class="min-w-0 truncate font-mono text-foreground/80" :title="r.sdkSession">{{ r.sdkSession }}</code>
+                  <button
+                    type="button"
+                    class="inline-flex shrink-0 cursor-pointer items-center rounded-xs p-0.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                    aria-label="复制 SDK 会话编号"
+                    title="复制 SDK 会话编号（agentId）"
+                    :data-testid="`run-sdk-session-copy-${r.l.id}`"
+                    @click="copySession(r.l.id, r.sdkSession)"
+                  >
+                    <Check v-if="copiedId === r.l.id" class="size-3 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                    <Copy v-else class="size-3" aria-hidden="true" />
+                  </button>
+                </p>
                 <p v-if="runHint(r.last)" class="text-[11px] leading-relaxed" :class="RUN_TONE_TEXT[r.runStat.tone === 'bad' ? 'bad' : 'warn']" :data-testid="`run-hint-${r.l.id}`">{{ runHint(r.last) }}</p>
                 <!-- 失败原因：Cursor CLI 自己报的错误类别（可重试 / 要你处理 / 不可重试），以及你可以怎么办（#151） -->
                 <div
@@ -386,6 +501,37 @@ onBeforeUnmount(() => clearTimeout(confirmTimer))
               <Play v-else class="size-3.5" />
               {{ runBusyId === r.l.id ? '提交中…' : r.last?.active ? '运行中…' : '运行' }}
             </Button>
+            <!-- 停止这次进行中的运行（#408）：对话本身不受影响，之后「运行」会回来；待批准的叫「撤回」 -->
+            <Button
+              v-if="r.isRun && r.last && runStoppable(r.last)"
+              type="button"
+              variant="outline"
+              size="sm"
+              class="h-8 gap-1 text-xs"
+              :class="stopPhaseOf(r.last) === 'armed' ? 'border-destructive/60 bg-destructive/10 font-medium text-destructive hover:bg-destructive/10 hover:text-destructive' : 'border-destructive/40 text-destructive hover:bg-destructive/10 hover:text-destructive'"
+              :disabled="stopPhaseOf(r.last) === 'stopping'"
+              :title="stopButtonTitle(stopPhaseOf(r.last), r.last.state, r.last.engine ?? (r.isSdk ? 'sdk' : undefined))"
+              :data-testid="`launcher-stop-${r.l.id}`"
+              :data-phase="stopPhaseOf(r.last)"
+              @click="askStop(r.last)"
+            >
+              <Loader2 v-if="stopPhaseOf(r.last) === 'stopping'" class="size-3.5 animate-spin" />
+              <Square v-else class="size-3.5" />
+              {{ stopButtonText(stopPhaseOf(r.last), r.last.state) }}
+            </Button>
+            <Button
+              v-if="r.hasCurve"
+              type="button"
+              variant="ghost"
+              size="icon"
+              class="size-8"
+              aria-label="资源占用曲线"
+              title="资源占用曲线：内存、进程数、CPU（近 3 小时 / 24 小时 / 7 日）"
+              :data-testid="`launcher-curve-${r.l.id}`"
+              @click="openCurve(r.l)"
+            >
+              <ChartLine class="size-3.5" />
+            </Button>
             <Button
               v-if="r.isRun"
               type="button"
@@ -420,12 +566,15 @@ onBeforeUnmount(() => clearTimeout(confirmTimer))
 
     <div v-if="launchers.length" class="flex flex-wrap items-center justify-between gap-2">
       <p v-if="!hostsLoaded" class="flex items-center gap-1 text-[11px] text-muted-foreground"><Loader2 class="size-3 animate-spin" />正在读取主机状态…</p>
-      <p v-else class="text-[11px] text-muted-foreground">{{ launchers.length }} / {{ limits.max }} 个预设</p>
+      <p v-else-if="atLimit" class="text-[11px] text-amber-600 dark:text-amber-400" data-testid="launcher-valve">{{ valveText }}</p>
+      <p v-else class="text-[11px] text-muted-foreground" :title="totalPresets !== launchers.length ? '所有引擎的预设合计' : undefined" data-testid="launcher-count">共 {{ totalPresets }} 个预设</p>
       <div class="flex flex-wrap items-center gap-2">
-        <Button v-if="limits.runSupported" type="button" variant="outline" size="sm" class="h-8 gap-1 text-xs" :disabled="atLimit" :title="atLimit ? `最多 ${limits.max} 个预设` : '新建一个由 Hub 在主机上接着原对话运行一次的预设（不打开终端）'" data-testid="launcher-create-headless" @click="emit('create-headless')">
-          <Plus class="size-3.5" />新建非交互续聊
+        <Button v-if="limits.runSupported" type="button" variant="outline" size="sm" class="h-8 gap-1 text-xs" :disabled="atLimit" :title="atLimit ? valveText : sdkPage ? '新建一个由 Hub 在主机上用 SDK 垫片接着原对话运行一次的预设（不打开终端）' : '新建一个由 Hub 在主机上接着原对话运行一次的预设（不打开终端）'" data-testid="launcher-create-headless" @click="emit('create-headless')">
+          <Plus class="size-3.5" />{{ sdkPage ? '新建 SDK 预设' : '新建非交互续聊' }}
         </Button>
       </div>
     </div>
+
+    <LauncherCurveDialog v-model:open="curveOpen" :launcher="curveFor" />
   </div>
 </template>

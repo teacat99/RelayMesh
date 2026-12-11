@@ -1,10 +1,13 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
+import { toast } from 'vue-sonner'
 import type { AgentLiveView, AsyncModeView, FeedbackSession, InboxConfigView, InboxSummary, QueuedFeedback, SessionBody, SessionImage } from '../api/types'
 import { authApi, sessionsApi, workflowsApi } from '../api/client'
+import { noteDataChanged } from '../api/resilience'
 import type { CreateWorkflowRequest } from '../api/client'
 import { useNotifyBusStore } from './notifyBus'
 import { useNotifyPrefsStore } from './notifyPrefs'
+import { useCapsuleReminderStore } from './capsuleReminder'
 import { useSidebarOrderStore } from './sidebarOrder'
 import { useChatStore } from './chat'
 import { useGroupStore } from './groups'
@@ -33,8 +36,11 @@ import {
   type ResolvedSyncScope,
   type SyncScope,
 } from '../utils/sessionSync'
+import { asyncSwitchOn } from '../lib/asyncMode'
 import { watchPageLifecycle } from '../lib/pageLifecycle'
 import { BODY_CHUNK, applyBodies, chunk, isLightRow, lightIdsAfter, preserveFullBodies } from '../lib/lightRows'
+import { diag } from '../lib/pageDiag'
+import type { SelectionSource } from '../lib/sessionRoute'
 import { createRequestAnnouncer } from '../lib/requestAnnouncer'
 import { buildSessionHashIndex } from '../lib/replyRef'
 import { mergeWorkflowAggregates, patchPendingCount, type WorkflowAggregates } from '../lib/sidebarStatus'
@@ -282,8 +288,10 @@ export const useSessionStore = defineStore('session', () => {
       activeWorkflowLoads++
       loadingWorkflowSessions.value = true
       try {
-        // 取「索引优先」的轻量表（较早的行只带首行预览，正文按需补，#169 第二期）
-        const res = await sessionsApi.getWorkflowSessions(workflowId, { light: true })
+        // 取「索引优先」的轻量表（较早的行只带首行预览，正文按需补，#169 第二期）。
+        // 间隙窗口开着（跟随有界渲染 tailfill，#353）时取 light=2：只有最新的若干行与最新的若干轮带正文，间隙里成百上千张通知不再整段带正文；
+        // ?rm_diag=off 关掉有界渲染时仍取 light=1（与 #353 之前一致）。
+        const res = await sessionsApi.getWorkflowSessions(workflowId, { light: diag.on('tailfill') ? 2 : true })
         if (res && Array.isArray(res.sessions)) {
           const local = workflowSessionsCache.value[workflowId]
           // 再取一次表不能丢已经取过的正文：轻量行里本地有同版本完整行的，把正文接回来
@@ -418,7 +426,15 @@ export const useSessionStore = defineStore('session', () => {
     void loadWorkflowSessions(workflowId)
   }
 
-  function selectSession(session: FeedbackSession | null) {
+  // 最近一次选中是谁发起的（#353 C1，见 lib/sessionRoute.ts）：用户点的 → 地址新增一条历史；程序兜底的（默认选中、归档后回退）→ 只改写当前历史；
+  // 由地址驱动的（刷新、后退 / 前进、站内深链）→ 地址本来就对，不写。默认 user：调用方不声明就按「用户点的」。
+  let lastSelectionSource: SelectionSource = 'user'
+  function selectionSource(): SelectionSource {
+    return lastSelectionSource
+  }
+
+  function selectSession(session: FeedbackSession | null, opts: { source?: SelectionSource } = {}) {
+    lastSelectionSource = opts.source ?? 'user'
     selectedSession.value = session
     if (session) {
       const wId = session.workflow_id || session.session_id
@@ -693,10 +709,11 @@ export const useSessionStore = defineStore('session', () => {
       sessions.value = mergeFetchedList(sessions.value, res.sessions, touched, { localOnlyPosition: 'start' })
       if (!status) sessionsListLoaded.value = true
       if (!selectedSession.value) {
+        // 默认选中（页面刚打开、还没有人点过）：程序兜底，不是用户的选择（地址只改写、不新增历史）
         if (currentSession.value) {
-          selectSession(currentSession.value)
+          selectSession(currentSession.value, { source: 'auto' })
         } else if (res.sessions.length > 0) {
-          selectSession(res.sessions[0])
+          selectSession(res.sessions[0], { source: 'auto' })
         }
       } else {
         // 如果已经选中了某个会话，在 sessions 列表中找到最新对象并同步状态（例如已完成、已更新）
@@ -714,7 +731,11 @@ export const useSessionStore = defineStore('session', () => {
     }
   }
 
-  async function submitFeedback(sessionId: string, text: string, userMessages: string[] = [], images: SessionImage[] = []) {
+  /**
+   * 提交一轮回复。onAccepted：服务器确认收到（POST 返回）的那一刻调用，早于后面的本地补丁与校准——
+   * 调用方（发送队列，#345）据此判断「这条已经落库」，之后任何本地环节出错都不该把内容放回输入框。
+   */
+  async function submitFeedback(sessionId: string, text: string, userMessages: string[] = [], images: SessionImage[] = [], opts: { onAccepted?: () => void } = {}) {
     try {
       submitting.value = true
       const res = await sessionsApi.submit(sessionId, {
@@ -722,6 +743,7 @@ export const useSessionStore = defineStore('session', () => {
         user_messages: userMessages,
         images: images
       })
+      opts.onAccepted?.()
       if (res.session) {
         // 提交接口返回该会话提交后的权威状态，本地补丁即可，界面不必等待任何整表重拉；
         // 后续的 session_completed 事件会把 currentSession 等衔接好，SSE 不在线时才退回整表校准
@@ -762,7 +784,7 @@ export const useSessionStore = defineStore('session', () => {
   /**
    * 确认一条重点通知「已收到」（#275）。成功后把返回的会话补丁进各级缓存（卡片换成「已确认」），并按响应里的总数校准侧栏徽标；
    * 失败（网络、服务端拒绝）原样抛出，由滑块复位并提示——不乐观更新：确认没成功就不该显示成已确认。
-   * 确认只是网页侧的记录，智能体不会收到任何通知。
+   * 确认是静默回执（#377）：不进收件箱，智能体的下一次工具调用才会读到一次；之后服务端广播带 ack_told_at 的 session_updated，卡片再换成「智能体已知晓」。
    */
   async function ackKeyNotice(sessionId: string) {
     const res = await sessionsApi.ack(sessionId)
@@ -984,10 +1006,14 @@ export const useSessionStore = defineStore('session', () => {
 
   async function unarchiveSession(idOrWorkflow: string) {
     const res = await sessionsApi.unarchive(idOrWorkflow)
+    // 编号被改回了原编号（#322）：旧编号（带 .arch- 后缀）下缓存着的几轮已经不存在，先丢掉，下面的整表重取会带回新编号下的它们
+    if (res.renamed_from) dropWorkflowLocal(res.renamed_from)
     const targetWId = res.session.workflow_id || res.session.session_id
     if (selectedSession.value && (selectedSession.value.session_id === res.session.session_id || selectedSession.value.workflow_id === targetWId)) {
       selectedSession.value = res.session
     }
+    // 编号上发生了变化：原样告诉用户（改回了原编号，或原编号被占用、用现在的编号恢复）
+    if (res.notice) toast.info(res.notice, { duration: 8000 })
     await fetchSessions()
     return res.session
   }
@@ -1026,12 +1052,13 @@ export const useSessionStore = defineStore('session', () => {
     }
   }
 
-  // 严格收尾门（#232 D2）：任务一变，挡着收尾的名单与个数就变了（窗口本身没变，服务端不会广播 workflow_mode_updated）。
-  // 只在异步生效且门开着的会话里，把状态顺带重取一次（去抖，成批写入只取一次）。
+  // 收尾判定（#232 D2；#376）：任务一变，挡着收尾的名单与个数就变了（经 MCP 改任务时服务端会广播 workflow_mode_updated，
+  // 但你在网页上改任务不经过那条路）。只在异步开关开着的会话里，把状态顺带重取一次（去抖，成批写入只取一次）。
+  // 按开关而不是 effective 判断（#421）：智能体离线时收尾门芯片照常显示，它的个数也要跟着任务变。
   let gateRefreshTimer: ReturnType<typeof setTimeout> | null = null
   function scheduleGateRefresh() {
     const m = asyncMode.value
-    if (!m?.effective || m.strict_wrapup !== true) return
+    if (!asyncSwitchOn(m)) return
     if (gateRefreshTimer) clearTimeout(gateRefreshTimer)
     gateRefreshTimer = setTimeout(() => {
       gateRefreshTimer = null
@@ -1062,6 +1089,7 @@ export const useSessionStore = defineStore('session', () => {
       hooks: patch.hooks,
       prompt_clause: patch.prompt_clause,
       hook_install_hint: patch.hook_install_hint,
+      retention_hours: patch.retention_hours,
     })
     inboxConfig.value = res
     return res
@@ -1111,7 +1139,7 @@ export const useSessionStore = defineStore('session', () => {
     return res
   }
 
-  async function appendWorkflowFeedback(workflowId: string, text: string, userMessages: string[] = [], images: SessionImage[] = [], hostName = '', projectDir = '') {
+  async function appendWorkflowFeedback(workflowId: string, text: string, userMessages: string[] = [], images: SessionImage[] = [], hostName = '', projectDir = '', opts: { onAccepted?: () => void } = {}) {
     try {
       submitting.value = true
       const res = await sessionsApi.appendWorkflowFeedback(workflowId, {
@@ -1121,6 +1149,8 @@ export const useSessionStore = defineStore('session', () => {
         host_name: hostName,
         project_directory: projectDir
       })
+      // 服务器已经收下：先告诉调用方（发送队列据此移除备份），后面的跟进请求再慢也不影响
+      opts.onAccepted?.()
       if (res.session) {
         applySessionPayload(res.session)
       }
@@ -1145,6 +1175,18 @@ export const useSessionStore = defineStore('session', () => {
     }
   }
 
+  /** 已过期、智能体始终没读到的追加重新排队（Q257 c）：服务端复制成一条新的追加，这里只负责刷新排队列表。 */
+  async function requeueQueuedFeedback(queuedId: number, workflowId?: string) {
+    try {
+      submitting.value = true
+      const res = await sessionsApi.requeueQueued(queuedId)
+      await fetchQueuedFeedbacks(workflowId, { urgent: true })
+      return res.requeued
+    } finally {
+      submitting.value = false
+    }
+  }
+
   function parseSSEEventData(e: MessageEvent): any {
     if (!e.data) return null
     try {
@@ -1155,6 +1197,8 @@ export const useSessionStore = defineStore('session', () => {
   }
 
   function kickWatchdog() {
+    // 实时流上的每个事件（含 ping、重连）都经过这里：告诉抗压层「数据可能变了」，之后的重 GET 不再搭变化之前发出的在途请求（api/resilience.ts）
+    noteDataChanged()
     if (watchdogTimer) {
       window.clearTimeout(watchdogTimer)
     }
@@ -1327,6 +1371,8 @@ export const useSessionStore = defineStore('session', () => {
       useAgentStateStore().onConnected()
       // 通知偏好（免打扰 / 会话静音 / 预览模式）：首次连上取一次，重连后再校准一次
       useNotifyPrefsStore().onConnected()
+      // 恢复胶囊提醒（#348）：断线期间可能错过状态变化，正在看的会话与打开着的清单各重取一次（没有在看 / 没有打开就什么都不做）
+      useCapsuleReminderStore().onConnected()
       // 聊天与群聊：页面载入到连上之间、断线期间的消息事件没人听见，也不会补发——打开着的会话补取最新一页，侧栏的未读数与群列表重取（#204）
       useChatStore().onConnected()
       useGroupStore().onConnected()
@@ -1392,6 +1438,14 @@ export const useSessionStore = defineStore('session', () => {
       kickWatchdog()
       debouncedRefresh()
       useTrashStore().onServerEvent()
+    })
+    // 编号懒释放（#322）：一个编号上已归档的旧会话被整体改名腾出编号（新会话用了它），或取消归档时被改回原编号——
+    // 这几个编号名下本地缓存的轮次已经对不上了：丢掉它们，整表重取（只补丁一条会话会把旧编号下的几轮留在缓存里）
+    eventSource.addEventListener('workflow_ids_changed', (e: MessageEvent) => {
+      kickWatchdog()
+      const ids = parseSSEEventData(e)?.workflow_ids
+      if (Array.isArray(ids)) for (const id of ids) if (typeof id === 'string' && id) dropWorkflowLocal(id)
+      debouncedRefresh()
     })
     // 群聊回收站（#321）：别处把一个已归档的群聊移进了回收站，或从回收站恢复了——「最近删除」随之刷新（只刷新取过的）；
     // 群列表与侧栏的群聊由随后的 conversation_updated 事件校准（服务端同时广播了 conversation_changed），这里不重复取
@@ -1541,6 +1595,15 @@ export const useSessionStore = defineStore('session', () => {
     eventSource.addEventListener('notify_prefs_updated', () => {
       kickWatchdog()
       useNotifyPrefsStore().onServerEvent()
+      // 恢复胶囊提醒的判定依赖配置（总开关、规则、时段、渠道、各会话的单独设置）：服务端保存之后才广播，
+      // 正在看的会话的黄条与打开着的设置页清单据此重取（没有在看 / 没有打开就什么都不做）
+      useCapsuleReminderStore().onServerEvent()
+    })
+    // 恢复胶囊的主动提醒（#348）：某个会话的判定变了（后台扫描发现进入 / 离开「到点」，或在别处点了稍后 / 提醒智能体 / 改了单独设置）：
+    // 正在看的那个会话的黄条与打开着的设置页清单各重取一次
+    eventSource.addEventListener('capsule_reminder_changed', (e: MessageEvent) => {
+      kickWatchdog()
+      useCapsuleReminderStore().onServerEvent(parseSSEEventData(e))
     })
     // 侧栏手动顺序在别处被改了（#318）：载荷带新版本，不比本地新的是自己写回的回声，仓库里会直接忽略
     eventSource.addEventListener('sidebar_order_updated', (e: MessageEvent) => {
@@ -1572,6 +1635,11 @@ export const useSessionStore = defineStore('session', () => {
           revision: Number(payload.revision) || 0,
           timestamp: Date.now()
         }
+        // 恢复胶囊提醒（#395）：「该不该提醒」看的就是最近一份胶囊，保存之后黄条应当场收起。不能只等后台扫描的
+        // capsule_reminder_changed：扫描 60 秒才一遍，而且只在它自己记着「正在显示」的会话进出时才广播——黄条是被
+        // 「取消稍后」之类的处理函数点亮的、扫描还没记下就保存了胶囊，就一直没有「离开」事件，要等 3 分钟的兜底刷新。
+        // 只有正在看的就是这个会话、或设置页的实时清单开着时才会重取；默认配置下什么都不取。
+        useCapsuleReminderStore().onServerEvent(payload)
       }
     })
     eventSource.addEventListener('workflow_sheet_updated', (e: MessageEvent) => {
@@ -1713,6 +1781,7 @@ export const useSessionStore = defineStore('session', () => {
     ensureAllBodies,
     queueSessionBody,
     selectSession,
+    selectionSource,
     fetchCurrentSession,
     fetchSessions,
     fetchQueuedFeedbacks,
@@ -1723,6 +1792,7 @@ export const useSessionStore = defineStore('session', () => {
     appendWorkflowFeedback,
     createWorkflow,
     revokeQueuedFeedback,
+    requeueQueuedFeedback,
     cancelSession,
     deleteSession,
     restoreSession,

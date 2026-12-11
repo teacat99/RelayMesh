@@ -86,6 +86,19 @@ func RunStatus(project string, jsonOut bool) int {
 		}
 		v.Hooks[label] = describeRegistered(core, extra)
 	}
+	// Grok 主机（#411）：用户级（$GROK_HOME/hooks）与项目级（<项目>/.grok/hooks）的 relaymesh.json。
+	grokRoot := filepath.Dir(filepath.Dir(cfgPath))
+	for _, gf := range []struct{ label, path string }{
+		{"Grok 用户", grokHooksPath("", true)},
+		{"Grok 项目", grokHooksPath(grokRoot, false)},
+	} {
+		doc, err := readGrokDoc(gf.path)
+		if err != nil {
+			v.Hooks[gf.label] = "无法解析（" + gf.path + "）"
+			continue
+		}
+		v.Hooks[gf.label] = describeGrokRegistered(doc)
+	}
 
 	if v.OK {
 		data, err := peek(context.Background(), ep, workflow, false, "check", nil)
@@ -121,6 +134,9 @@ func RunStatus(project string, jsonOut bool) int {
 	}
 	for _, label := range []string{"项目", "用户"} {
 		fmt.Printf("%s级 hooks.json：%s\n", label, v.Hooks[label])
+	}
+	for _, label := range []string{"Grok 用户", "Grok 项目"} {
+		fmt.Printf("%s级 hook：%s\n", label, v.Hooks[label])
 	}
 	if v.Error != "" {
 		fmt.Println(v.Error)

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch, onMounted, onUnmounted } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import dayjs from 'dayjs'
 import { useSessionStore } from '../stores/session'
 import { useTaskStore } from '../stores/task'
@@ -37,10 +37,11 @@ import { useSharedNow } from '../composables/useSessionTimer'
 import { useSidebarSessionStatus } from '../composables/useSidebarSessionStatus'
 import { keyNoticeCountOf } from '../lib/keyNotice'
 import { workflowRoundStatus } from '../lib/newSession'
-import SidebarSessions from './sidebar/SidebarSessions.vue'
+import SidebarCategoryBar from './sidebar/SidebarCategoryBar.vue'
 import SidebarGroups from './sidebar/SidebarGroups.vue'
 import SidebarProjects from './sidebar/SidebarProjects.vue'
 import { summarizeCounts } from '../lib/workItems'
+import { categoryForRoute, compactWorkSummary, matchesQuery, searchPlaceholder, type SidebarCategory } from '../lib/sidebarCategory'
 import { displayRounds } from '../lib/workflowRounds'
 import Button from './ui/button/Button.vue'
 import Badge from './ui/badge/Badge.vue'
@@ -80,6 +81,7 @@ import {
   Copy,
   Check,
   ChevronDown,
+  ChevronRight,
   X,
   PanelLeftClose,
   Hash,
@@ -132,7 +134,10 @@ const terminalStore = useTerminalStore()
 const workStore = useWorkItemStore()
 const agentStateStore = useAgentStateStore()
 const workSummary = computed(() => summarizeCounts(workStore.globalCounts))
+// 窄屏上任务清单入口只留名称与进行中的数量（一行不换行）；宽屏仍是完整概览
+const workSummaryCompact = computed(() => compactWorkSummary(workStore.globalCounts))
 const router = useRouter()
+const route = useRoute()
 const globalSearchStore = useGlobalSearchStore()
 const searchContext = useSearchContext()
 
@@ -197,7 +202,16 @@ const emit = defineEmits<{
 const newSessionOpen = ref(false)
 
 const searchQuery = ref('')
-const filterType = ref<'all' | 'pending' | 'feedback' | 'task' | 'completed' | 'archived'>('all')
+
+// 侧栏分类（#403）：会话 | 群聊 | 项目。点分类格只换下面的列表，不跳页、不收抽屉；打开某个页面（深链接、浏览器后退、点列表里的某一项）时
+// 分类按路由对齐。所以它是侧栏自己的浏览状态，不进路由、不持久化（刷新后由当前页面决定）。
+const category = ref<SidebarCategory>(categoryForRoute(route.name))
+watch(
+  () => route.name,
+  name => {
+    category.value = categoryForRoute(name)
+  }
+)
 
 // Pinned Session IDs (localStorage managed)
 const pinnedIds = ref<string[]>(JSON.parse(localStorage.getItem('relaymesh_pinned_ids') || '[]'))
@@ -306,11 +320,7 @@ async function handleContextArchive() {
   const item = contextMenu.value.item
   closeContextMenu()
   if (!item || item.type !== 'feedback') return
-  // 在「已归档」过滤下右键同一个位置是「取消归档」：直接放回日常列表，不需要确认
-  if (item.status === 'archived') {
-    await sessionStore.unarchiveSession(item.id)
-    return
-  }
+  // 已归档的会话不在这份列表里（取消归档在整页的归档库里做），所以这里只有「归档」
   if (confirm(`确认归档 "${item.title}"？`)) {
     await sessionStore.archiveSession(item.id)
   }
@@ -364,7 +374,8 @@ const unsortedItems = computed<UnifiedItem[]>(() => {
     }
   }
 
-  // 已归档的会话不混在日常列表里，只在过滤芯片「已归档」下出现（#156 批 1；整页的归档库与底部归档图标仍保留）
+  // 已归档的会话不混在日常列表里（#403 起侧栏不再有「已归档」芯片，入口在列表尾部的「已归档的会话」与底部归档图标，整页的归档库里可取消归档）；
+  // 它们仍进这份全量条目：手动顺序的键要覆盖到它们，取消归档后回到原来的位置
   const archivedGroups = new Map<string, FeedbackSession[]>()
   for (const s of allFeedbackList) {
     const bucket = s.status === 'archived' ? archivedGroups : feedbackGroups
@@ -490,42 +501,15 @@ async function handleNewSessionOpened(session: FeedbackSession) {
   if (item) emit('selectItem', item)
 }
 
-const filteredItems = computed(() => {
-  return allItems.value.filter(item => {
-    // 已归档只在「已归档」芯片下出现；别的过滤一律不含它们（与原来「归档的不进列表」一致）
-    const archived = item.type === 'feedback' && item.status === 'archived'
-    if (filterType.value === 'archived') {
-      if (!archived) return false
-    } else if (archived) {
-      return false
-    }
-    // Type/Status filter
-    if (filterType.value === 'pending') {
-      if (item.type === 'feedback' && item.status !== 'pending') return false
-      if (item.type === 'task' && (item.unread_count || 0) === 0) return false
-    } else if (filterType.value === 'feedback') {
-      if (item.type !== 'feedback') return false
-    } else if (filterType.value === 'task') {
-      if (item.type !== 'task') return false
-    } else if (filterType.value === 'completed') {
-      if (item.type === 'feedback' && item.status !== 'completed' && item.status !== 'cancelled' && item.status !== 'timeout') return false
-      if (item.type === 'task' && item.status !== 'completed') return false
-    }
-
-    // Search text filter
-    if (searchQuery.value.trim()) {
-      const q = searchQuery.value.toLowerCase()
-      const title = item.title.toLowerCase()
-      const summary = item.summary.toLowerCase()
-      const dir = (item.project_directory || '').toLowerCase()
-      const id = item.id.toLowerCase()
-      const wf = (item.workflow_id || '').toLowerCase()
-      return title.includes(q) || summary.includes(q) || dir.includes(q) || id.includes(q) || wf.includes(q)
-    }
-
-    return true
+// 会话分类下的列表（#403）：只有一个分类——所有未归档的会话和托管自驾工单，原来的「待处理 / 工作流 / 托管自驾 / 已完成 / 已归档」芯片都没有了；
+// 找待答复的会话靠卡上的状态与列表边缘的「在等你」提示条。搜索照旧。
+const filteredItems = computed(() =>
+  allItems.value.filter(item => {
+    // 已归档的会话不进日常列表
+    if (item.type === 'feedback' && item.status === 'archived') return false
+    return matchesQuery(searchQuery.value, [item.title, item.summary, item.project_directory, item.id, item.workflow_id])
   })
-})
+)
 
 // （条目的状态徽标与「我的状态」提示点由 SidebarItemCard 渲染，这里不再保留一份重复实现）
 
@@ -544,7 +528,7 @@ const displayedItems = computed(() => {
   return listItems.value.slice(0, visibleCount.value)
 })
 
-watch(() => [searchQuery.value, filterType.value], () => {
+watch(() => searchQuery.value, () => {
   visibleCount.value = 25
 })
 
@@ -568,8 +552,8 @@ function handleListScroll(e: Event) {
 }
 
 // ───────────────────────── 拖动排序与菜单移动（#318）─────────────────────────
-// 只在「全部」且没有搜索时可重排：过滤 / 搜索结果里的「兄弟」不完整，落点没有明确含义。
-const canReorder = computed(() => orderStore.active && filterType.value === 'all' && !searchQuery.value.trim())
+// 只在会话分类下且没有搜索时可重排：搜索结果里的「兄弟」不完整，落点没有明确含义。
+const canReorder = computed(() => orderStore.active && category.value === 'sessions' && !searchQuery.value.trim())
 
 // 手机 / 粗指针：整张卡上的触摸要留给列表滚动与长按菜单（Android 的长按会触发 contextmenu），所以用「整理」模式显示把手，触摸只能从把手拖
 const compactLayout = ref(false)
@@ -859,8 +843,9 @@ onUnmounted(() => {
   <aside
     class="sidebar-container fixed inset-y-0 left-0 z-50 h-full h-[100dvh] flex flex-col bg-card/95 backdrop-blur-md md:static md:z-10 md:bg-muted/15 md:h-full shrink-0 select-none overflow-hidden border-r border-border/70"
     :class="[
-      // 抽屉宽度：手机上占屏幕的 85%、最宽 18rem；md 以上由 globals.css 的 .sidebar-container 固定宽度接管（max-w-none 放开上限）。
-      'w-[85vw] max-w-72 md:max-w-none',
+      // 抽屉宽度（#403）：手机上占屏幕的 80%、最宽 26rem（360px 的屏 288px、400px 的屏 320px、430px 的屏 344px，平板竖屏封顶 416px）；
+      // md 以上由 globals.css 的 .sidebar-container 固定宽度接管（max-w-none 放开上限）。
+      'w-[80vw] max-w-[26rem] md:max-w-none',
       props.mobileOpen ? 'translate-x-0 shadow-float' : '-translate-x-full md:translate-x-0',
       props.collapsed ? 'is-collapsed' : ''
     ]"
@@ -868,7 +853,8 @@ onUnmounted(() => {
     <!-- 内层始终撑满侧栏自己的宽度：侧栏宽度恒定（折叠只动 margin-left），折叠 / 展开动画里内容不会重排；也避免了「内层比侧栏窄」造成的右侧空白。 -->
     <div class="w-full h-full flex flex-col shrink-0">
       <!-- 1. Top Brand & App Title (高度 h-14 与主工作区顶栏严格一致) -->
-      <div class="h-14 px-3.5 border-b border-border/60 flex items-center justify-between shrink-0">
+      <!-- 低高度的抽屉（手机横屏）里矮一点（h-11）：留给会话列表的高度更多；常驻侧栏（宽 ≥ 768）要与主区顶栏对齐，不变 -->
+      <div class="h-14 low:max-md:h-11 px-3.5 border-b border-border/60 flex items-center justify-between shrink-0">
         <!-- 品牌区同时是项目切换器（RelayMesh | ExecMesh）：仅终端总闸开启时可切换，总闸关闭时与以前完全一致 -->
         <ProjectSwitcher @switched="emit('closeMobile')">
           <template #extra>
@@ -910,14 +896,15 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <!-- 任务清单入口：独立于会话的工作清单；常驻一句进度概览（进行中 / 验证中） -->
-      <!-- 导航：会话 / 任务清单 / 群聊 / 项目 四项并列，当前所在的一项高亮；手机上点哪一项都先收起抽屉（#156 批 1） -->
-      <SidebarSessions @navigate="emit('closeMobile')" />
+      <!-- 分类栏（#403）：会话 | 群聊 | 项目，三格等宽；点一格只换下面的列表，不跳页、不收抽屉（点列表里的某一项才进入页面） -->
+      <SidebarCategoryBar v-model="category" />
 
-      <div class="px-2.5 pt-1.5">
+      <!-- 任务清单入口：不是分类，是分类栏下面的一行紧凑入口（独立于会话的工作清单；常驻一句进度概览）。
+           窄屏只留名称与进行中的数量，一行不换行（#403） -->
+      <div class="px-2.5 pt-1.5 low:pt-1">
         <button
           type="button"
-          class="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-sm border text-xs transition-colors cursor-pointer"
+          class="w-full flex items-center gap-2 px-2.5 py-1.5 low:py-1 rounded-sm border text-xs transition-colors cursor-pointer"
           :aria-current="props.workActive ? 'page' : undefined"
           :class="props.workActive
             ? 'bg-primary/10 border-primary/30 text-foreground'
@@ -927,68 +914,31 @@ onUnmounted(() => {
           @click="handleOpenWork"
         >
           <ListChecks class="w-3.5 h-3.5 shrink-0" />
-          <span class="font-medium">任务清单</span>
-          <span v-if="workSummary" class="ml-auto font-mono text-[10px] text-muted-foreground" data-testid="sidebar-work-summary">{{ workSummary }}</span>
+          <span class="font-medium whitespace-nowrap">任务清单</span>
+          <span v-if="workSummary" class="ml-auto min-w-0 truncate whitespace-nowrap font-mono text-[10px] text-muted-foreground compact:hidden" data-testid="sidebar-work-summary">{{ workSummary }}</span>
+          <span v-if="workSummaryCompact" class="ml-auto hidden min-w-0 truncate whitespace-nowrap font-mono text-[10px] text-muted-foreground compact:inline" data-testid="sidebar-work-summary-compact">{{ workSummaryCompact }}</span>
         </button>
       </div>
 
-      <!-- 群聊入口：总入口 + 最近有动静的几个群 -->
-      <SidebarGroups @navigate="emit('closeMobile')" />
-      <SidebarProjects @navigate="emit('closeMobile')" />
-
-      <!-- 2. Search & Category Filter Bar (替代独立分页，融于统一列表) -->
-      <div class="p-2.5 border-b border-border/60 space-y-2">
-        <!-- Search Input -->
-        <div class="relative">
-          <Search class="w-3.5 h-3.5 absolute left-2.5 top-2 text-muted-foreground" />
-          <input
-            v-model="searchQuery"
-            type="text"
-            placeholder="搜索 Workflow / 工单..."
-            class="w-full pl-7 pr-3 py-1 text-xs bg-background border border-border/70 rounded-sm focus:outline-none focus:ring-1 focus:ring-primary/30 placeholder:text-muted-foreground"
-          />
-        </div>
-
-        <!-- Quick Filter Pills -->
-        <div class="flex flex-wrap gap-1">
-          <button
-            v-for="ft in [
-              { id: 'all', label: '全部' },
-              { id: 'pending', label: '待处理' },
-              { id: 'feedback', label: '工作流' },
-              { id: 'task', label: '托管自驾' },
-              { id: 'completed', label: '已完成' },
-              { id: 'archived', label: '已归档' }
-            ]"
-            :key="ft.id"
-            type="button"
-            class="text-[10px] px-2 py-0.5 rounded-xs transition-all font-medium"
-            :data-testid="`sidebar-filter-${ft.id}`"
-            :class="filterType === ft.id
-              ? 'bg-primary text-primary-foreground font-medium shadow-2xs'
-              : 'text-muted-foreground hover:bg-muted/70'"
-            @click="filterType = ft.id as any"
-          >
-            {{ ft.label }}
-          </button>
-          <!-- 顺序没能保存到服务器（网络 / 服务器错误）：已在本机生效，会自动重试（#318） -->
-          <span
-            v-if="orderStore.unsynced"
-            class="ml-auto inline-flex items-center gap-1 text-[10px] px-1 py-0.5 text-amber-700 dark:text-amber-400"
-            data-testid="sidebar-order-unsynced"
-            title="会话顺序还没有保存到服务器：已在本机生效，会自动重试。重试用完仍失败时，再拖动一次即可重新保存。"
-          >
-            <i class="size-1.5 rounded-full bg-amber-500" aria-hidden="true" />顺序未同步
-          </span>
+      <!-- 2. 搜索：按当前分类过滤下面的列表（会话 / 群聊 / 项目）；手机 / 粗指针在会话分类下多一个「整理」按钮（#403 起筛选芯片已去掉） -->
+      <div class="p-2.5 low:py-1.5 border-b border-border/60 space-y-1.5">
+        <div class="flex items-center gap-1.5">
+          <div class="relative min-w-0 flex-1">
+            <Search class="w-3.5 h-3.5 absolute left-2.5 top-2 text-muted-foreground" />
+            <input
+              v-model="searchQuery"
+              type="text"
+              :placeholder="searchPlaceholder(category)"
+              data-testid="sidebar-search"
+              class="w-full pl-7 pr-3 py-1 text-xs bg-background border border-border/70 rounded-sm focus:outline-none focus:ring-1 focus:ring-primary/30 placeholder:text-muted-foreground"
+            />
+          </div>
           <!-- 手机 / 粗指针：「整理」模式显示把手，触摸只能从把手拖（整张卡上的触摸留给滚动与长按菜单）。桌面直接拖卡片，不需要它 -->
           <button
             v-if="canReorder && compactLayout"
             type="button"
-            class="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-xs transition-all font-medium"
-            :class="[
-              orderStore.unsynced ? '' : 'ml-auto',
-              reorderMode ? 'bg-primary text-primary-foreground shadow-2xs' : 'text-muted-foreground hover:bg-muted/70'
-            ]"
+            class="inline-flex shrink-0 items-center gap-1 text-[10px] px-2 py-1.5 rounded-xs transition-all font-medium"
+            :class="reorderMode ? 'bg-primary text-primary-foreground shadow-2xs' : 'text-muted-foreground hover:bg-muted/70'"
             data-testid="sidebar-reorder-toggle"
             :aria-pressed="reorderMode"
             title="整理顺序：显示把手，拖动把手调整会话的顺序"
@@ -997,11 +947,21 @@ onUnmounted(() => {
             <ArrowUpDown class="w-3 h-3" />{{ reorderMode ? '完成' : '整理' }}
           </button>
         </div>
+        <!-- 顺序没能保存到服务器（网络 / 服务器错误）：已在本机生效，会自动重试（#318）。平时不占高度 -->
+        <span
+          v-if="category === 'sessions' && orderStore.unsynced"
+          class="inline-flex items-center gap-1 text-[10px] px-1 py-0.5 text-amber-700 dark:text-amber-400"
+          data-testid="sidebar-order-unsynced"
+          title="会话顺序还没有保存到服务器：已在本机生效，会自动重试。重试用完仍失败时，再拖动一次即可重新保存。"
+        >
+          <i class="size-1.5 rounded-full bg-amber-500" aria-hidden="true" />顺序未同步
+        </span>
       </div>
 
       <!-- 3. Scrollable Unified Sessions & Tasks List (支持动态分批加载，待确认会话在其专属卡片右侧提供精准取消) -->
       <!-- 外层 relative：拖动时的落点指示线、列表上 / 下边缘的「在等你」提示条都画在它上面，不随列表滚动（#318） -->
-      <div ref="listWrapper" class="relative flex-1 min-h-0 flex flex-col">
+      <!-- 会话分类的列表区用 v-show：切到群聊 / 项目再切回来，滚动位置与边缘提醒的度量都还在 -->
+      <div v-show="category === 'sessions'" ref="listWrapper" class="relative flex-1 min-h-0 flex flex-col">
       <div
         ref="listScroller"
         data-testid="sidebar-list"
@@ -1064,6 +1024,19 @@ onUnmounted(() => {
             已加载全部 {{ listItems.length }} 条记录
           </span>
         </div>
+
+        <!-- 已归档的会话（#403）：原来的「已归档」芯片没了，入口放在列表尾部（底部工具栏的归档图标仍在）；取消归档在归档库里做 -->
+        <button
+          type="button"
+          class="mt-1 flex w-full cursor-pointer items-center gap-2 rounded-sm px-2.5 py-1.5 text-[11px] text-muted-foreground transition-colors hover:bg-muted/50 hover:text-foreground"
+          title="已归档会话库：查看、取消归档"
+          data-testid="sidebar-archive-link"
+          @click="handleOpenArchive"
+        >
+          <Archive class="size-3.5 shrink-0" />
+          <span>已归档的会话</span>
+          <ChevronRight class="ml-auto size-3.5 shrink-0 opacity-60" />
+        </button>
       </div>
 
       <!-- 看不见的「在等你」提示条（#318，用户 #5364 备注）：手动顺序不再把在等你的会话顶到前面，沉下去 / 滚出可视区的由这里提醒；点一下滚到最近的那个。拖动中不显示 -->
@@ -1108,6 +1081,17 @@ onUnmounted(() => {
         data-testid="sidebar-drop-indicator"
         aria-hidden="true"
       ></div>
+      </div>
+
+      <!-- 群聊 / 项目分类下的列表（#403）：与会话列表占同一块位置、同样的滚动区；搜索框里的词按当前分类过滤 -->
+      <div
+        v-if="category !== 'sessions'"
+        class="flex-1 min-h-0 overflow-y-auto p-2 no-scrollbar scrollbar-none"
+        data-testid="sidebar-category-list"
+        :data-category="category"
+      >
+        <SidebarGroups v-if="category === 'groups'" :query="searchQuery" @navigate="emit('closeMobile')" />
+        <SidebarProjects v-else :query="searchQuery" @navigate="emit('closeMobile')" />
       </div>
 
     <!-- Custom Context Menu for Session Items (Teleported to body to guarantee max z-index and zero clipping) -->
@@ -1206,7 +1190,7 @@ onUnmounted(() => {
           @click="handleContextArchive"
         >
           <Archive class="w-3.5 h-3.5 text-muted-foreground" />
-          <span>{{ contextMenu.item.status === 'archived' ? '取消归档' : '归档' }}</span>
+          <span>归档</span>
         </button>
 
         <div class="h-[1px] bg-border/60 my-1"></div>
@@ -1280,7 +1264,7 @@ onUnmounted(() => {
     />
 
       <!-- 5. Bottom Utility Bar: Settings on left, Utilities + Archive on right -->
-      <div class="p-2 border-t border-border/60 flex items-center justify-between bg-card/50">
+      <div class="p-2 low:py-1 border-t border-border/60 flex items-center justify-between bg-card/50">
         <!-- Settings Button (调到最左边) -->
         <Button
           variant="ghost"
@@ -1294,7 +1278,8 @@ onUnmounted(() => {
         </Button>
 
         <!-- Right Utility Actions (按用户指定顺序：①通知 -> ②声音 -> ③明暗 -> ④归档；#174 在最左边加「新建会话」) -->
-        <div class="flex items-center gap-1">
+        <!-- 视口宽 < 319px（折叠屏的外屏 280px 等，抽屉只有 224px）时一行放不下八个按钮、会横向溢出 29px：这一档允许折成两行（#403）；320px 及以上照旧一行 -->
+        <div class="flex items-center gap-1 max-[319px]:min-w-0 max-[319px]:flex-wrap max-[319px]:justify-end">
           <!-- 0a. 全局搜索（#266）：一次搜文档 / 任务 / 确认项 / 会话 / 群聊；快捷键 Ctrl+K（⌘K） -->
           <Button
             variant="ghost"

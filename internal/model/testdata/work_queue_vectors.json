@@ -1,0 +1,208 @@
+{
+  "_说明": "任务队列视图（#378）的规则表测试向量：每个 case 给出一批任务（只写原始字段，派生状态由测试按 now 调 ApplySchedule 算）与期望的「分段 / 段内名次 / 理由 / 是否陈旧」；expect 里值为 null 表示这条任务不在队列里。改排序规则必须同时改这里，并在决策记录里写明理由。",
+  "now": "2026-12-04T12:00:00+08:00",
+  "cases": [
+    {
+      "name": "类型权重：缺陷 > 改进 > 功能 > 运维 > 调研，不认识的类型排最后；前 5 个是「下一步」，其余是「排队」",
+      "module_order": {},
+      "items": [
+        {"id": 1, "seq": 1, "state": "todo", "kind": "research"},
+        {"id": 2, "seq": 2, "state": "todo", "kind": "ops"},
+        {"id": 3, "seq": 3, "state": "todo", "kind": "feature"},
+        {"id": 4, "seq": 4, "state": "todo", "kind": "improve"},
+        {"id": 5, "seq": 5, "state": "todo", "kind": "bug"},
+        {"id": 6, "seq": 6, "state": "todo", "kind": "misc"}
+      ],
+      "expect": {
+        "5": {"seg": "next", "rank": 1, "why": "缺陷优先"},
+        "4": {"seg": "next", "rank": 2, "why": "改进排在新功能前"},
+        "3": {"seg": "next", "rank": 3, "why": "按规划顺序"},
+        "2": {"seg": "next", "rank": 4, "why": "运维排在功能之后"},
+        "1": {"seg": "next", "rank": 5, "why": "调研排在最后"},
+        "6": {"seg": "queued", "rank": 6, "why": "按编号"}
+      }
+    },
+    {
+      "name": "同一类型里按模块的规划顺序，没归类的排最后，同模块按编号",
+      "module_order": {"1": 0, "2": 1},
+      "items": [
+        {"id": 10, "seq": 3, "state": "todo", "kind": "feature", "module_id": 2},
+        {"id": 11, "seq": 2, "state": "todo", "kind": "feature", "module_id": 1},
+        {"id": 12, "seq": 1, "state": "todo", "kind": "feature"},
+        {"id": 13, "seq": 4, "state": "todo", "kind": "feature", "module_id": 1},
+        {"id": 14, "seq": 5, "state": "todo", "kind": "feature", "module_id": 99}
+      ],
+      "expect": {
+        "11": {"seg": "next", "rank": 1, "why": "按规划顺序"},
+        "13": {"seg": "next", "rank": 2, "why": "按规划顺序"},
+        "10": {"seg": "next", "rank": 3, "why": "按规划顺序"},
+        "12": {"seg": "next", "rank": 4, "why": "按规划顺序"},
+        "14": {"seg": "next", "rank": 5, "why": "按规划顺序"}
+      }
+    },
+    {
+      "name": "截止压过类型：逾期（最久的在前）→ 临近（最快到期的在前）→ 其余按类型；离截止还远的不算",
+      "module_order": {},
+      "items": [
+        {"id": 20, "seq": 1, "state": "todo", "kind": "research", "due_at": "2026-12-02T12:00:00+08:00"},
+        {"id": 21, "seq": 2, "state": "todo", "kind": "feature", "due_at": "2026-12-04T09:00:00+08:00"},
+        {"id": 22, "seq": 3, "state": "todo", "kind": "research", "due_at": "2026-12-04T14:00:00+08:00"},
+        {"id": 23, "seq": 4, "state": "todo", "kind": "bug", "due_at": "2026-12-04T22:00:00+08:00"},
+        {"id": 24, "seq": 5, "state": "todo", "kind": "bug"},
+        {"id": 25, "seq": 6, "state": "todo", "kind": "feature", "due_at": "2026-12-07T12:00:00+08:00"}
+      ],
+      "expect": {
+        "20": {"seg": "next", "rank": 1, "why": "已逾期 2 天"},
+        "21": {"seg": "next", "rank": 2, "why": "已逾期 3 小时"},
+        "22": {"seg": "next", "rank": 3, "why": "2 小时内到期"},
+        "23": {"seg": "next", "rank": 4, "why": "10 小时内到期"},
+        "24": {"seg": "next", "rank": 5, "why": "缺陷优先"},
+        "25": {"seg": "queued", "rank": 6, "why": "按规划顺序"}
+      }
+    },
+    {
+      "name": "受阻 / 稍后 / 条件已满足：前置没满足 → 受阻（同时有不早于也算受阻）；不早于没到 → 稍后；条件都满足的待办照常排队并注明",
+      "module_order": {},
+      "items": [
+        {"id": 30, "seq": 1, "state": "todo", "kind": "feature", "blocked_by": ["#12", "Q23"], "unmet": ["#12", "Q23"]},
+        {"id": 31, "seq": 2, "state": "todo", "kind": "feature", "blocked_by": ["#5"], "unmet": []},
+        {"id": 32, "seq": 3, "state": "todo", "kind": "feature", "not_before": "2026-12-05T09:00:00+08:00"},
+        {"id": 33, "seq": 4, "state": "todo", "kind": "feature", "not_before": "2026-12-06T10:00:00+08:00"},
+        {"id": 34, "seq": 5, "state": "todo", "kind": "feature", "blocked_by": ["#9"], "unmet": ["#9"], "not_before": "2026-12-09T10:00:00+08:00"},
+        {"id": 35, "seq": 6, "state": "todo", "kind": "bug", "not_before": "2026-12-04T08:00:00+08:00"}
+      ],
+      "expect": {
+        "30": {"seg": "blocked", "rank": 1, "why": "等 #12、Q23"},
+        "34": {"seg": "blocked", "rank": 2, "why": "等 #9"},
+        "32": {"seg": "later", "rank": 1, "why": "不早于 12-05 09:00"},
+        "33": {"seg": "later", "rank": 2, "why": "不早于 12-06 10:00"},
+        "35": {"seg": "next", "rank": 1, "why": "缺陷优先；等的条件已满足"},
+        "31": {"seg": "next", "rank": 2, "why": "按规划顺序；等的条件已满足"}
+      }
+    },
+    {
+      "name": "现在：进行中在前、验证中在后，各自最近更新的在前；超过 3 小时没更新标陈旧（恰好 3 小时不算）；理由为空（界面按更新时间自己算，列表内容不随分钟变）",
+      "module_order": {},
+      "items": [
+        {"id": 40, "seq": 1, "state": "doing", "kind": "feature", "updated_at": "2026-12-04T08:00:00+08:00"},
+        {"id": 41, "seq": 2, "state": "review", "kind": "feature", "updated_at": "2026-12-04T11:55:00+08:00"},
+        {"id": 42, "seq": 3, "state": "doing", "kind": "feature", "updated_at": "2026-12-04T11:59:50+08:00"},
+        {"id": 43, "seq": 4, "state": "review", "kind": "feature", "updated_at": "2026-12-04T08:59:00+08:00"},
+        {"id": 44, "seq": 5, "state": "doing", "kind": "feature", "updated_at": "2026-12-04T09:00:00+08:00"}
+      ],
+      "expect": {
+        "42": {"seg": "now", "rank": 1},
+        "44": {"seg": "now", "rank": 2},
+        "40": {"seg": "now", "rank": 3, "stale": true},
+        "41": {"seg": "now", "rank": 4},
+        "43": {"seg": "now", "rank": 5, "stale": true}
+      }
+    },
+    {
+      "name": "等你：等得最久的在前；确认项编号先看前置里的 Q，再看进展里写的 Q，都没有就写等用户评审；理由里不带已等多久",
+      "module_order": {},
+      "items": [
+        {"id": 50, "seq": 5, "state": "user_review", "kind": "feature", "updated_at": "2026-12-01T12:00:00+08:00", "progress": "等 Q322 拍板"},
+        {"id": 51, "seq": 6, "state": "user_review", "kind": "feature", "updated_at": "2026-12-04T11:30:00+08:00", "blocked_by": ["Q401"], "unmet": ["Q401"], "progress": "见 Q999"},
+        {"id": 52, "seq": 7, "state": "user_review", "kind": "feature", "updated_at": "2026-12-04T11:00:00+08:00", "progress": "没有编号"},
+        {"id": 53, "seq": 8, "state": "user_review", "kind": "feature", "updated_at": "2026-12-04T11:59:40+08:00"}
+      ],
+      "expect": {
+        "50": {"seg": "wait_user", "rank": 1, "why": "等 Q322"},
+        "52": {"seg": "wait_user", "rank": 2, "why": "等用户评审"},
+        "51": {"seg": "wait_user", "rank": 3, "why": "等 Q401"},
+        "53": {"seg": "wait_user", "rank": 4, "why": "等用户评审"}
+      }
+    },
+    {
+      "name": "最近完成与暂缓：24 小时内完成的才在队列里（恰好 24 小时算在里面，多 1 秒就不在了；没有完成时间的用更新时间），更早的不在；暂缓的都在，没有理由文字",
+      "module_order": {},
+      "items": [
+        {"id": 60, "seq": 8, "state": "done", "kind": "feature", "closed_at": "2026-12-04T10:00:00+08:00", "updated_at": "2026-12-04T10:00:00+08:00"},
+        {"id": 61, "seq": 9, "state": "done", "kind": "feature", "closed_at": "2026-12-03T13:00:00+08:00", "updated_at": "2026-12-03T13:00:00+08:00"},
+        {"id": 62, "seq": 10, "state": "done", "kind": "feature", "closed_at": "2026-12-03T11:00:00+08:00", "updated_at": "2026-12-03T11:00:00+08:00"},
+        {"id": 63, "seq": 11, "state": "done", "kind": "feature", "updated_at": "2026-12-04T11:00:00+08:00"},
+        {"id": 64, "seq": 12, "state": "done", "kind": "feature"},
+        {"id": 65, "seq": 15, "state": "done", "kind": "feature", "closed_at": "2026-12-03T12:00:00+08:00", "updated_at": "2026-12-03T12:00:00+08:00"},
+        {"id": 66, "seq": 16, "state": "done", "kind": "feature", "closed_at": "2026-12-03T11:59:59+08:00", "updated_at": "2026-12-03T11:59:59+08:00"},
+        {"id": 70, "seq": 13, "state": "shelved", "kind": "feature", "updated_at": "2026-12-02T12:00:00+08:00"},
+        {"id": 71, "seq": 14, "state": "shelved", "kind": "feature", "updated_at": "2026-12-03T12:00:00+08:00"}
+      ],
+      "expect": {
+        "63": {"seg": "recent", "rank": 1},
+        "60": {"seg": "recent", "rank": 2},
+        "61": {"seg": "recent", "rank": 3},
+        "65": {"seg": "recent", "rank": 4},
+        "62": null,
+        "64": null,
+        "66": null,
+        "71": {"seg": "shelved", "rank": 1},
+        "70": {"seg": "shelved", "rank": 2}
+      }
+    },
+    {
+      "name": "下一步只放 5 个，其余可开工的待办接着往下排队",
+      "module_order": {},
+      "items": [
+        {"id": 80, "seq": 1, "state": "todo", "kind": "feature"},
+        {"id": 81, "seq": 2, "state": "todo", "kind": "feature"},
+        {"id": 82, "seq": 3, "state": "todo", "kind": "feature"},
+        {"id": 83, "seq": 4, "state": "todo", "kind": "feature"},
+        {"id": 84, "seq": 5, "state": "todo", "kind": "feature"},
+        {"id": 85, "seq": 6, "state": "todo", "kind": "feature"},
+        {"id": 86, "seq": 7, "state": "todo", "kind": "feature"}
+      ],
+      "expect": {
+        "80": {"seg": "next", "rank": 1, "why": "按规划顺序"},
+        "81": {"seg": "next", "rank": 2, "why": "按规划顺序"},
+        "82": {"seg": "next", "rank": 3, "why": "按规划顺序"},
+        "83": {"seg": "next", "rank": 4, "why": "按规划顺序"},
+        "84": {"seg": "next", "rank": 5, "why": "按规划顺序"},
+        "85": {"seg": "queued", "rank": 6, "why": "按规划顺序"},
+        "86": {"seg": "queued", "rank": 7, "why": "按规划顺序"}
+      }
+    },
+    {
+      "name": "不到 1 小时的截止：逾期写「已逾期不到 1 小时」，临近写「1 小时内到期」（理由文字按小时变、不按分钟变）；恰好此刻到期算临近",
+      "module_order": {},
+      "items": [
+        {"id": 90, "seq": 1, "state": "todo", "kind": "feature", "due_at": "2026-12-04T11:30:00+08:00"},
+        {"id": 91, "seq": 2, "state": "todo", "kind": "feature", "due_at": "2026-12-04T12:30:00+08:00"},
+        {"id": 92, "seq": 3, "state": "todo", "kind": "feature", "due_at": "2026-12-04T12:00:00+08:00"}
+      ],
+      "expect": {
+        "90": {"seg": "next", "rank": 1, "why": "已逾期不到 1 小时"},
+        "92": {"seg": "next", "rank": 2, "why": "1 小时内到期"},
+        "91": {"seg": "next", "rank": 3, "why": "1 小时内到期"}
+      }
+    },
+    {
+      "name": "临近截止的小时数向上取整（剩 1 小时整 → 1，1 小时零 1 秒 → 2，2 小时半 → 3，22 小时半 → 23）；逾期的小时数向下取整（逾期 1 小时多 → 1，47 小时整 → 47，48 小时整 → 2 天），两边都不夸大紧迫程度",
+      "module_order": {},
+      "items": [
+        {"id": 93, "seq": 1, "state": "todo", "kind": "feature", "due_at": "2026-12-04T13:00:00+08:00"},
+        {"id": 94, "seq": 2, "state": "todo", "kind": "feature", "due_at": "2026-12-04T13:00:01+08:00"},
+        {"id": 95, "seq": 3, "state": "todo", "kind": "feature", "due_at": "2026-12-04T14:30:00+08:00"},
+        {"id": 96, "seq": 4, "state": "todo", "kind": "feature", "due_at": "2026-12-05T10:30:00+08:00"},
+        {"id": 97, "seq": 5, "state": "todo", "kind": "feature", "due_at": "2026-12-04T10:58:59+08:00"},
+        {"id": 98, "seq": 6, "state": "todo", "kind": "feature", "due_at": "2026-12-02T12:00:00+08:00"},
+        {"id": 99, "seq": 7, "state": "todo", "kind": "feature", "due_at": "2026-12-02T13:00:00+08:00"}
+      ],
+      "expect": {
+        "98": {"seg": "next", "rank": 1, "why": "已逾期 2 天"},
+        "99": {"seg": "next", "rank": 2, "why": "已逾期 47 小时"},
+        "97": {"seg": "next", "rank": 3, "why": "已逾期 1 小时"},
+        "93": {"seg": "next", "rank": 4, "why": "1 小时内到期"},
+        "94": {"seg": "next", "rank": 5, "why": "2 小时内到期"},
+        "95": {"seg": "queued", "rank": 6, "why": "3 小时内到期"},
+        "96": {"seg": "queued", "rank": 7, "why": "23 小时内到期"}
+      }
+    },
+    {
+      "name": "没有任务：队列是空的",
+      "module_order": {},
+      "items": [],
+      "expect": {}
+    }
+  ]
+}

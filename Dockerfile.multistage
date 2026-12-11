@@ -64,6 +64,10 @@ RUN go mod download
 COPY . .
 
 ARG VERSION=dev
+# Cursor SDK 垫片（relaymesh-sdk-agent）只在「私有部署」的镜像里带：公开发行物不分发它。默认关闭——公开仓库的 CI、
+# publish-docker.sh、release-gate.sh 都不传这个参数，镜像内容与以前完全一样；scripts/deploy-direct.sh 显式传
+# --build-arg WITH_SDK_SHIM=1，垫片才会进 /out（再由 Hub 的 /sdk/cursor/ 分发）。只有 linux / darwin：垫片与 Cursor SDK 桥都没有 Windows 版。
+ARG WITH_SDK_SHIM=0
 # 版本号跟着整个仓库的构建走（每次热更服务端都变），「Agent 侧代码指纹」只在 Agent 依赖的代码真的变了才变（算法见 internal/agentrev）。
 # 它既编进各平台的 Agent（-X main.rev），也写进 /out/REV：服务端据此判断主机要不要升级——指纹一致就不提醒，
 # 而不是每次热更服务端都让所有主机亮「可升级」。算指纹在构建机原生平台上 go run，不受下面 GOOS/GOARCH 影响；
@@ -80,6 +84,11 @@ RUN set -eu; \
         CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" go build -trimpath \
             -ldflags="-s -w -X main.version=${VERSION}" \
             -o "/out/relaymesh-hook-${os}-${arch}${ext}" ./cmd/relaymesh-hook; \
+        if [ "${WITH_SDK_SHIM}" = "1" ] && [ "${os}" != "windows" ]; then \
+            CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" go build -trimpath \
+                -ldflags="-s -w" \
+                -o "/out/relaymesh-sdk-agent-${os}-${arch}" ./cmd/relaymesh-sdk-agent; \
+        fi; \
     done; \
     printf '%s\n' "${VERSION}" > /out/VERSION; \
     printf '%s\n' "${REV}" > /out/REV

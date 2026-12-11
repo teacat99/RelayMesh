@@ -10,9 +10,10 @@ import { LIVE_CAP_DEFAULT, LIVE_CAP_MAX, LIVE_CAP_MIN } from '@/lib/terminal/liv
 import { Switch } from '../ui/switch'
 import ExecFixedWidthPref from './ExecFixedWidthPref.vue'
 import AgentAutoUpgradePref from './AgentAutoUpgradePref.vue'
+import ExecAgentRunLimitsPref from './ExecAgentRunLimitsPref.vue'
 
 // ExecMesh 的「终端偏好」：字号、粘贴确认、同时保持连接的会话数只影响这个浏览器，保存在本地；
-// 固定终端宽度保存在服务端、所有设备共用（各区块标题旁标明了生效范围）。
+// 固定终端宽度、Agent 自动升级总闸、运行频率限额（#385）保存在服务端、所有设备共用（各区块标题旁标明了生效范围）。
 const exec = useExecStore()
 const terminal = useTerminalStore()
 onMounted(() => {
@@ -129,5 +130,8 @@ const pasteConfirm = useTerminalPasteConfirm()
         只让最近用过的几个会话保持连接，其余的先断开，节省浏览器内存与连接数；会话仍在主机上运行，再点开时接着回放。可选 {{ LIVE_CAP_MIN }}–{{ LIVE_CAP_MAX }}，默认 {{ LIVE_CAP_DEFAULT }}。
       </p>
     </section>
+
+    <!-- 运行频率限额：智能体发起的运行 / GUI 唤醒 / 自动续跑（#385，服务端保存，所有项目共用；旧版服务端整块不显示） -->
+    <ExecAgentRunLimitsPref />
   </div>
 </template>

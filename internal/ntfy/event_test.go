@@ -122,23 +122,29 @@ func TestBuildEventMessage_BodyVariants(t *testing.T) {
 	}
 }
 
-func TestEventClick(t *testing.T) {
-	cases := []struct{ base, link, want string }{
-		{"", "/?wf=a", ""},
-		{"https://rm.example.com", "", "https://rm.example.com"},
-		{"https://rm.example.com/", "/?wf=a&s=b", "https://rm.example.com/?wf=a&s=b"},
-		{"https://rm.example.com", "/?wf=a", "https://rm.example.com/?wf=a"},
-		{"https://rm.example.com/app/", "/?wf=a", "https://rm.example.com/app/?wf=a"},
-		{"https://rm.example.com/app", "/docs/x?y=1", "https://rm.example.com/app/docs/x?y=1"},
-		{"https://rm.example.com/?lang=zh", "/?wf=a", "https://rm.example.com/?lang=zh&wf=a"},
-		{"https://rm.example.com/", "relative", "https://rm.example.com/"},
-		{"  https://rm.example.com/  ", "/?wf=a", "https://rm.example.com/?wf=a"},
-		{"%zz", "/?wf=a", "%zz"}, // 解析失败：原样返回，不拼接
+// 点击地址 = 对外地址 + 站内深链。含百分号转义的深链（带空格 / 中文 / 斜杠的工作流编号）不能被二次转义：
+// 老实现把 %E9 变成 %25E9，点开后工作流编号对不上，落在「找不到」的页面（#332）。
+func TestBuildEventMessage_ClickKeepsEscapedLinks(t *testing.T) {
+	cases := []struct {
+		name, base, link, want string
+	}{
+		{"没有深链", "https://rm.example.com/", "", "https://rm.example.com/"},
+		{"没有对外地址", "", "/?wf=demo", ""},
+		{"带转义的任务页深链", "https://rm.example.com/", "/work/wf%20b%2F%E4%B8%AD?quick=offered",
+			"https://rm.example.com/work/wf%20b%2F%E4%B8%AD?quick=offered"},
+		{"群聊页深链", "https://rm.example.com/", "/group/g%2F1%20%E4%B8%AD", "https://rm.example.com/group/g%2F1%20%E4%B8%AD"},
+		{"路径前缀 + 深链", "https://rm.example.com/app/", "/exec", "https://rm.example.com/app/exec"},
+		{"不是站内路径的深链被忽略", "https://rm.example.com/", "//evil.example/x", "https://rm.example.com/"},
 	}
-	for _, c := range cases {
-		if got := eventClick(c.base, c.link); got != c.want {
-			t.Errorf("eventClick(%q, %q) = %q，期望 %q", c.base, c.link, got, c.want)
-		}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Config{Priority: 3, ClickURL: tc.base}.Normalize()
+			in := evInfo("e1", "wf:demo", "x")
+			in.DeepLink = tc.link
+			if got := BuildEventMessage(cfg, in, 1, 0).Click; got != tc.want {
+				t.Errorf("点击地址不对：%q，想要 %q", got, tc.want)
+			}
+		})
 	}
 }
 

@@ -92,7 +92,7 @@ const supported = computed(() => view.value?.wake_resume !== undefined)
       Hub 在<b class="text-foreground">叫醒</b>这个会话的智能体时，会发一段话给它。这里可以给<b class="text-foreground">这一个会话</b>单独写；
       留空就用下一层。优先级从高到低：
       <b class="text-foreground">启动器预设里自己写的正文</b> → <b class="text-foreground">这里的会话模板</b> →
-      <b class="text-foreground">设置 › 会话提示词 里的全局覆盖</b> → <b class="text-foreground">内置默认</b>。
+      <b class="text-foreground">设置 › 会话规范 › 唤醒词 里的全局覆盖</b> → <b class="text-foreground">内置默认</b>。
       文字里可以用 <code class="px-1 rounded-xs bg-muted">%变量</code>，发出那一刻由 Hub 换成这个会话当时的真实情况（常驻规则、未读追加、未完成任务、下一步……）。
       授权档位不会因此放宽：回执里的 auth 行永远以更严的为准。
     </p>

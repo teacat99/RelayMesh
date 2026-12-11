@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -63,11 +64,25 @@ type headlessCmd struct {
 	Model    string // 可空：不带 --model
 	// Windows 为真时按 Windows 主机拼 PowerShell 写法的命令（#178，见 headless_powershell.go）；零值（Linux / macOS）的拼法一个字节都没变。
 	Windows bool
+	// SDK 不为空表示这是 Cursor SDK 引擎的运行（#384）：在命令里 `--output-format stream-json` 之后、提示词之前追加 SDK 专属参数（见 sdkArgs）。
+	// 为空（CLI 引擎）时命令的每一个字节都与加这个字段之前相同（golden 测试把关）。里面的开关要已补齐默认值（store.HeadlessRun.EffectiveSDK）。
+	SDK *store.HeadlessSDK
+	// KeyTicket / KeyURL 是 Hub 保管的 Key 的取法（#384 二期，Q347 a）：一次性票据，与主机访问本 Hub 用的地址（https，或环回地址的 http）。
+	// 只有 SDK 引擎的命令可以带，并且两个一起给；命令里只有这两样，没有 Key 本身——垫片拿票据来 Hub 兑换，Key 只放它的内存。
+	// 都为空（默认）时命令与加这两个字段之前逐字节相同（Key 在主机上）。
+	KeyTicket string
+	KeyURL    string
 }
 
 // build 拼出非交互运行的一整行命令。所有动态部分（对话编号、目录、模型、提示词）都经过校验与单引号包裹。
 func (c headlessCmd) build() (string, error) {
+	if c.SDK == nil && (c.KeyTicket != "" || c.KeyURL != "") {
+		return "", errors.New("取 Key 的票据只用于 Cursor SDK 引擎")
+	}
 	if c.Windows {
+		if c.SDK != nil {
+			return "", errors.New("Cursor SDK 引擎暂不支持 Windows 主机（Hub 还没有 SDK 命令的 PowerShell 写法，垫片与桥在 Windows 上也没有实测过）：请改用 Cursor CLI 引擎")
+		}
 		return c.buildWindows()
 	}
 	switch {
@@ -103,8 +118,59 @@ func (c headlessCmd) build() (string, error) {
 	if c.Posture == store.HeadlessPostureForce {
 		parts = append(parts, "--force")
 	}
-	parts = append(parts, "--workspace", shellQuote(c.Dir), "--output-format", "stream-json", shellQuote(c.Prompt))
+	parts = append(parts, "--workspace", shellQuote(c.Dir), "--output-format", "stream-json")
+	if c.SDK != nil {
+		args, err := c.sdkArgs()
+		if err != nil {
+			return "", err
+		}
+		parts = append(parts, args...)
+	}
+	parts = append(parts, shellQuote(c.Prompt))
 	return strings.Join(parts, " "), nil
+}
+
+// sdkArgs 拼 Cursor SDK 引擎专属的参数：模式、MCP 转发范围、设置层、子 Agent 四个开关与桥内存上限总是明写（运行记录里一眼能看出这次开了什么，
+// 也不受主机上 RELAYMESH_SDK_* 环境变量的影响），Max、模型参数、智能体名有值才带。
+//
+// 值都是有限枚举，或经 store 校验的有限字符集；这里再校验一次（第二道关），自由文本（模型参数、智能体名）一律单引号包裹——
+// 所以 SDK 开关不会给命令引入新的注入面。
+func (c headlessCmd) sdkArgs() ([]string, error) {
+	s := *c.SDK
+	if err := s.Validate(); err != nil {
+		return nil, errors.New(strings.TrimPrefix(err.Error(), store.ErrInvalidLauncher.Error()+"："))
+	}
+	onOff := func(b bool) string {
+		if b {
+			return "on"
+		}
+		return "off"
+	}
+	args := []string{
+		"--mode", s.EffectiveMode(),
+		"--mcp", s.EffectiveMCP(),
+		"--settings", onOff(s.SettingsOn()),
+		"--sub-agents", onOff(s.SubAgents),
+		// 桥内存上限（#400）：也总是明写——已经装在主机上的旧垫片默认只有 1536 MB，不写就按旧默认取消运行；写明之后也不受主机环境变量影响。
+		"--rss-limit-mb", strconv.Itoa(s.EffectiveRSSLimitMB()),
+	}
+	if s.Max {
+		args = append(args, "--max", "on")
+	}
+	for _, p := range s.ModelParams {
+		args = append(args, "--model-param", shellQuote(p))
+	}
+	if s.Name != "" {
+		args = append(args, "--name", shellQuote(s.Name))
+	}
+	// Hub 保管的 Key：票据与地址放在最后（isSDKCommand 只认 --output-format stream-json 之后紧跟 --mode，别的开关的位置不影响它）。
+	if c.KeyTicket != "" || c.KeyURL != "" {
+		if err := checkKeyTicketArgs(c.KeyTicket, c.KeyURL); err != nil {
+			return nil, err
+		}
+		args = append(args, "--key-ticket", shellQuote(c.KeyTicket), "--key-url", shellQuote(c.KeyURL))
+	}
+	return args, nil
 }
 
 // headlessSubmit 是提交一次内部非交互运行的全部输入。
@@ -132,7 +198,14 @@ type headlessSubmit struct {
 	// TimeoutSec 是这次运行的最长运行时间（秒）；没给（0 或负数）= headlessTimeoutSec（平台单次运行上限），
 	// 超过上限的收进上限。预设里的值已经按分钟校验过，这里是最后一道防线。
 	TimeoutSec int
+	// ResourceStats 表示这次运行要记录资源占用（#407：CLI 预设的「记录资源占用」开关，SDK 引擎不用它，垫片自己采样）。
+	// 只有这次运行会被监视（有工作流编号，且有对话 / 新开 / 最近会话，见 runWatchTarget.watchable）才真的让主机采样：
+	// 没人读输出的运行，白白往里写资源行、占主机的 CPU 都没有意义。
+	ResourceStats bool
 }
+
+// resourceStatsSeconds 是 CLI 运行里主机的采样间隔（run 帧的 stats_sec）：与 SDK 垫片的默认间隔（5 秒）一致，所以两边的曲线分辨率相同。
+const resourceStatsSeconds = 5
 
 // timeout 返回这次提交实际使用的超时（秒）。
 func (in headlessSubmit) timeout() int {
@@ -158,9 +231,18 @@ func (s *ExecService) submitHeadless(ctx context.Context, in headlessSubmit) (*t
 		UserAgent:      in.UserAgent,
 	}
 	timeout := in.timeout()
+	target := runWatchTarget{
+		Machine: in.Machine, WorkflowID: strings.TrimSpace(in.Workflow), Conversation: strings.TrimSpace(in.Conversation),
+		Learn: in.NewConversation, LearnAfter: in.AfterNew, Peek: in.ContinueConversation, SDK: isSDKCommand(in.Command),
+		Launcher: launcherOfRun(in.Caller, in.Thread),
+		Timeout:  time.Duration(timeout) * time.Second,
+		Dir:      strings.TrimSpace(in.Cwd),
+	}
 	out, err := s.Exec(ctx, caller, termexec.ExecRequest{
 		Target: in.Machine, Command: in.Command, Shell: in.Shell, Description: in.Description, WorkflowID: in.Workflow, Thread: in.Thread,
 		Cwd: in.Cwd, TimeoutSeconds: timeout, WaitSet: true, WaitSeconds: 0,
+		KillGraceSeconds: killGraceFor(in.Command),
+		StatsSeconds:     statsSecondsFor(in, target),
 	})
 	if err != nil {
 		return nil, err
@@ -169,12 +251,18 @@ func (s *ExecService) submitHeadless(ctx context.Context, in headlessSubmit) (*t
 	if !ok || res == nil {
 		return nil, errors.New("提交运行失败：返回值不认识")
 	}
-	s.watch.start(runWatchTarget{
-		RunID: res.RunID, Machine: in.Machine, WorkflowID: strings.TrimSpace(in.Workflow), Conversation: strings.TrimSpace(in.Conversation),
-		Learn: in.NewConversation, LearnAfter: in.AfterNew, Peek: in.ContinueConversation,
-		Timeout: time.Duration(timeout) * time.Second,
-	})
+	target.RunID = res.RunID
+	s.watch.start(target)
 	return res, nil
+}
+
+// statsSecondsFor 决定这次运行的 run 帧要不要带 stats_sec（#407）：要记录资源占用、不是 SDK 命令（SDK 的采样在垫片里）、
+// 而且这次运行会被监视（有人读输出、曲线才有地方落）才带 resourceStatsSeconds，其余一律 0（run 帧一个字节都不变）。
+func statsSecondsFor(in headlessSubmit, target runWatchTarget) int {
+	if !in.ResourceStats || target.SDK || !target.watchable() {
+		return 0
+	}
+	return resourceStatsSeconds
 }
 
 // headlessToken 是内部身份用的随机串：只为通过「令牌强度」检查，不对应任何真实凭据，也从不记录。
@@ -261,6 +349,11 @@ func (g *guardService) onRunEnded(rec model.TerminalRun) {
 		}
 	}()
 	wf := strings.TrimSpace(rec.WorkflowID)
+	if rec.CredentialName == launcherRunCaller || rec.CredentialName == sessionRunCaller {
+		// SDK 运行因为「找不到要续接的 SDK 会话」失败：忘掉工作流记着的那个对话，免得之后一直拿它续接（#396）。
+		// 最先登记 = defer 里最后执行：聊天里先是「已结束：失败」那一行，再是「已删掉记着的对话」这一行；自带 panic 保护。
+		defer g.forgetStaleSDKConversation(rec)
+	}
 	if rec.CredentialName == launcherRunCaller {
 		// 预设的运行异常退出时，看要不要自动续跑（#151）。放在结束行之后（defer），且与有没有工作流无关；它自带 panic 保护。
 		defer g.autoResumeOnEnded(rec)

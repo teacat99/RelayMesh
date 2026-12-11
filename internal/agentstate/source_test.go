@@ -128,7 +128,8 @@ func TestEvaluateRunSourceNeverSuspectsApproval(t *testing.T) {
 		s := working("tool:Shell", now.Add(-ran-time.Second), now.Add(-ran))
 		s.ToolStartedAt = now.Add(-ran)
 		s.Source = src
-		return EvalInput{Snap: s, Now: now}
+		// 运行来源：监视协程还在读它的输出（运行权威有效）；hook 来源：MCP 刚有过调用——否则静默满 2 小时会先判离线。
+		return EvalInput{Snap: s, Now: now, RunLive: src == SourceRun, LastMCPAt: now.Add(-time.Minute)}
 	}
 
 	// hook 来源：工具跑过 20 秒，纯 hook 只能怀疑它在等批准。
@@ -139,9 +140,57 @@ func TestEvaluateRunSourceNeverSuspectsApproval(t *testing.T) {
 	if v := Evaluate(mk(SourceRun, 45*time.Second), th); v.ApprovalSuspected || v.Reason != "" || v.Stalled {
 		t.Fatalf("run source must not suspect approval: %+v", v)
 	}
-	// 但超过工具类型上限照样算卡住（shell 是长工具，60 分钟）。
-	if v := Evaluate(mk(SourceRun, 61*time.Minute), th); !v.Stalled || v.Reason != ReasonToolOverrun {
-		t.Fatalf("run source overrun: %+v", v)
+	// 超过工具类型上限（shell 是长工具，60 分钟）：运行输出里工具开始到结束之间本来就没有行，
+	// 跑得久只是跑得久（#409，用户现场：Shell 跑了 2 小时 23 分、实际正常，却显示红色「疑似卡住」并会推送）——
+	// 只给原因 tool_long，不带任何卡住 / 疑似批准标志。
+	for _, ran := range []time.Duration{61 * time.Minute, 2*time.Hour + 23*time.Minute, th.RunToolMax} {
+		v := Evaluate(mk(SourceRun, ran), th)
+		if v.Stalled || v.StalledSoft || v.ApprovalSuspected || v.Reason != ReasonToolLong || v.State != StateWorking {
+			t.Fatalf("run source long tool at %v must be neutral: %+v", ran, v)
+		}
+	}
+	// 超过运行的硬上限才算卡住。
+	if v := Evaluate(mk(SourceRun, th.RunToolMax+time.Minute), th); !v.Stalled || v.Reason != ReasonToolOverrun {
+		t.Fatalf("run source beyond RunToolMax: %+v", v)
+	}
+	// 同样的时长，hook 来源仍然是硬卡住：编辑器里的工具超过类型上限没有这层宽限。
+	if v := Evaluate(mk(SourceHook, 2*time.Hour+23*time.Minute), th); !v.Stalled || v.Reason != ReasonToolOverrun {
+		t.Fatalf("hook source overrun: %+v", v)
+	}
+	// RunToolMax 为 0 = 不启用：运行来源也按类型上限判（旧行为）。
+	off := th
+	off.RunToolMax = 0
+	if v := Evaluate(mk(SourceRun, 61*time.Minute), off); !v.Stalled || v.Reason != ReasonToolOverrun {
+		t.Fatalf("RunToolMax=0 must keep the old behaviour: %+v", v)
+	}
+}
+
+// 非交互运行里一般工具（不是 shell 那类长工具）超过 10 分钟也只是跑得久：同样不标卡住（#409）。
+func TestEvaluateRunSourceRegularToolIsNeutralUntilRunToolMax(t *testing.T) {
+	th := DefaultThresholds()
+	now := t0.Add(10 * time.Hour)
+	mk := func(ran time.Duration) EvalInput {
+		s := working("tool:Read", now.Add(-ran-time.Second), now.Add(-ran))
+		s.ToolStartedAt = now.Add(-ran)
+		s.Source = SourceRun
+		return EvalInput{Snap: s, Now: now, RunLive: true}
+	}
+	if v := Evaluate(mk(9*time.Minute), th); v.Reason != "" || v.Stalled {
+		t.Fatalf("under the regular limit nothing is reported: %+v", v)
+	}
+	if v := Evaluate(mk(11*time.Minute), th); v.Stalled || v.StalledSoft || v.Reason != ReasonToolLong {
+		t.Fatalf("over the regular limit a run tool is only long: %+v", v)
+	}
+	if v := Evaluate(mk(th.RunToolMax+time.Second), th); !v.Stalled || v.Reason != ReasonToolOverrun {
+		t.Fatalf("beyond RunToolMax: %+v", v)
+	}
+}
+
+// 默认阈值要守住几个相互依赖的数：运行的硬上限必须大于长工具上限，否则 tool_long 这一档永远走不到。
+func TestDefaultThresholdsRunToolMaxIsAboveLongToolMax(t *testing.T) {
+	th := DefaultThresholds()
+	if th.RunToolMax <= th.LongToolMax || th.LongToolMax <= th.ToolMax {
+		t.Fatalf("ToolMax %v < LongToolMax %v < RunToolMax %v must hold", th.ToolMax, th.LongToolMax, th.RunToolMax)
 	}
 }
 
@@ -154,5 +203,25 @@ func TestDurableEqualCoversSource(t *testing.T) {
 	b.Source = SourceRun
 	if durableEqual(a, b) {
 		t.Fatal("a source change must count as durable")
+	}
+}
+
+// Hub 正在读运行输出（RunLive）时，事件静默满 2 小时也不判离线：运行还活着，只是工具开始到结束之间没有行（#409）；
+// 没有人在读（运行结束、监视退出、权威过期）时，残留在「工作中」的会话照旧靠静默判离线。
+func TestEvaluateRunLiveBlocksOfflineButOnlyWhileLive(t *testing.T) {
+	th := DefaultThresholds()
+	now := t0.Add(10 * time.Hour)
+	ran := 3 * time.Hour
+	s := working("tool:Shell", now.Add(-ran-time.Second), now.Add(-ran))
+	s.ToolStartedAt = now.Add(-ran)
+	s.Source = SourceRun
+
+	live := Evaluate(EvalInput{Snap: s, Now: now, RunLive: true}, th)
+	if live.State != StateWorking || live.Reason != ReasonToolLong || live.Stalled || live.StalledSoft {
+		t.Fatalf("live run: %+v", live)
+	}
+	gone := Evaluate(EvalInput{Snap: s, Now: now}, th)
+	if gone.State != StateOffline || gone.Base != StateWorking {
+		t.Fatalf("nobody reads the run any more: %+v", gone)
 	}
 }

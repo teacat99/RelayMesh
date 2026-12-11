@@ -25,6 +25,12 @@ const (
 	holderMaxBackoff = 15 * time.Second
 	// holderSlowRetry 是被取代 / 版本不兼容这类「重试也没用」情形下的重试间隔。
 	holderSlowRetry = 30 * time.Second
+
+	// slowIOLogAfter 是「写一帧算卡顿」的门槛：向 Hub 或守护进程写一帧用了这么久就留一行日志（#426）。
+	// 正常的写入是微秒到毫秒级；手机上网络切换 / 代理抖动时，上行可能卡住几十秒，而设备日志里原本什么都看不出来。
+	slowIOLogAfter = time.Second
+	// slowIOLogEvery 限制这类日志的频率：上行卡住时同时有许多帧在排队写，只需要留一行。
+	slowIOLogEvery = 10 * time.Second
 )
 
 // holderSource 提供到会话守护进程的控制连接。
@@ -48,6 +54,8 @@ type relay struct {
 	onOnline func()
 	closed   atomic.Bool
 	started  sync.Once
+	// slowLogAt 是最近一次写「写入卡顿」日志的时刻（UnixNano），用来限频，见 noteSlowIO。
+	slowLogAt atomic.Int64
 
 	records recordSource // 本机终端记录的来源；nil 表示不提供
 	recSem  chan struct{}
@@ -61,6 +69,8 @@ type relay struct {
 	upgrader *upgrader
 	// auto 非 nil 才处理 Hub 对自动升级检查的回答；检查本身由 Agent 在这条连接上另起的循环发出。
 	auto *autoChecker
+	// autoRemote 非 nil 才响应 Hub 的 auto_upgrade_set（见 SelfUpgrade.AutoRemote）；与握手里的 Meta.AutoUpgradeRemote 同步。
+	autoRemote func(mode string) (RemoteAutoResult, error)
 	// holderKnown / holderDeny 记录守护进程报告的本机策略：holderDeny 为 true 表示守护进程上设置了一票否决。
 	// 守护进程断开后保持最近一次的值（不会因为守护进程挂了就放开）；从未见过守护进程时 holderKnown 为 false。
 	holderKnown atomic.Bool
@@ -74,6 +84,10 @@ type relay struct {
 	gui    *guiwake.Executor
 	guiSem chan struct{}
 
+	// devlog 是设备日志读取（#427）的运行时，nil 表示这台主机不提供；logSem 限制同时受理的读取数。见 relay_log.go。
+	devlog *deviceLog
+	logSem chan struct{}
+
 	mu     sync.Mutex
 	hc     *holder.Client // 当前守护进程连接；nil 表示不可用
 	policy *termproto.Policy
@@ -83,7 +97,7 @@ type relay struct {
 func newRelay(ctx context.Context, ws *websocket.Conn, src holderSource, enabled bool, logf func(string, ...any)) *relay {
 	r := &relay{ws: ws, src: src, ctx: ctx, logf: logf, chans: make(map[uint32]struct{}),
 		recSem: make(chan struct{}, maxConcurrentRecordReads), fileSem: make(chan struct{}, maxConcurrentFileReqs),
-		guiSem: make(chan struct{}, maxConcurrentGuiReqs)}
+		guiSem: make(chan struct{}, maxConcurrentGuiReqs), logSem: make(chan struct{}, maxConcurrentLogReads)}
 	r.enabled.Store(enabled)
 	return r
 }
@@ -96,7 +110,27 @@ func (r *relay) write(typ websocket.MessageType, data []byte) error {
 	}
 	ctx, cancel := context.WithTimeout(r.ctx, writeTimeout)
 	defer cancel()
-	return r.ws.Write(ctx, typ, data)
+	began := time.Now()
+	err := r.ws.Write(ctx, typ, data)
+	r.noteSlowIO("向 Hub 发送一帧", time.Since(began), err)
+	return err
+}
+
+// noteSlowIO 在一次写入用时达到 slowIOLogAfter 时留一行日志（限频）。写入本身的结果不受影响。
+func (r *relay) noteSlowIO(what string, d time.Duration, err error) {
+	if d < slowIOLogAfter || r.logf == nil {
+		return
+	}
+	now := time.Now().UnixNano()
+	last := r.slowLogAt.Load()
+	if now-last < int64(slowIOLogEvery) || !r.slowLogAt.CompareAndSwap(last, now) {
+		return
+	}
+	if err != nil {
+		r.logf("%s用了 %s 才失败（%v）：对端或网络卡住了", what, d.Round(time.Millisecond), err)
+		return
+	}
+	r.logf("%s用了 %s：对端或网络卡顿", what, d.Round(time.Millisecond))
 }
 
 func (r *relay) sendJSON(v any) error {
@@ -123,7 +157,10 @@ func (r *relay) forward(typ holder.MsgType, data []byte) bool {
 	}
 	ctx, cancel := context.WithTimeout(r.ctx, writeTimeout)
 	defer cancel()
-	if err := hc.Conn.Write(ctx, typ, data); err != nil {
+	began := time.Now()
+	err := hc.Conn.Write(ctx, typ, data)
+	r.noteSlowIO("转发一帧给会话守护进程", time.Since(began), err)
+	if err != nil {
 		_ = hc.Conn.Close() // 半条消息无法继续使用；holderLoop 会发现并重连
 		return false
 	}
@@ -236,7 +273,11 @@ func (r *relay) handleText(data []byte) (code websocket.StatusCode, stop bool) {
 		if json.Unmarshal(data, &m) != nil {
 			return 0, false
 		}
+		// 只记「收到了」，不记帧的内容（SSH 目标里有凭据引用）。新建会话是人点出来的稀有事件；留这一行，
+		// 是为了在「请求过了很久才被处理」时分得清：是帧晚到了（这一行的时间晚），还是收到之后创建得慢（见守护进程的耗时日志）。
+		r.logf("收到新建会话请求")
 		if !r.forward(holder.MsgText, data) {
+			r.logf("会话守护进程当前不可用，新建会话请求已拒绝")
 			_ = r.sendJSON(termproto.OpenFailed{T: termproto.TOpenFailed, Req: m.Req, Reason: "session holder unavailable"})
 		}
 	case termproto.TSSHOp:
@@ -319,6 +360,11 @@ func (r *relay) handleText(data []byte) (code websocket.StatusCode, stop bool) {
 		if json.Unmarshal(data, &m) == nil {
 			r.handleGuiReq(m)
 		}
+	case termproto.TLogRead:
+		var m termproto.LogRead
+		if json.Unmarshal(data, &m) == nil {
+			r.handleLogRead(m)
+		}
 	case termproto.TPolicy:
 		var m termproto.PolicyMsg
 		if json.Unmarshal(data, &m) == nil {
@@ -348,8 +394,44 @@ func (r *relay) handleText(data []byte) (code websocket.StatusCode, stop bool) {
 				r.auto.deliverGrant(g)
 			}
 		}
+	case termproto.TAutoUpgradeSet:
+		var m termproto.AutoUpgradeSet
+		if json.Unmarshal(data, &m) == nil && m.Validate() == nil {
+			r.handleAutoUpgradeSet(m)
+		}
 	}
 	return 0, false
+}
+
+// handleAutoUpgradeSet 响应 Hub 的管理员在 Web 上远程设置自动升级模式（#362）。只在已启用的连接上处理（待启用期间
+// handleText 根本不会走到这里）。没有声明能力（autoRemote 为 nil）就拒绝——Hub 本来也不会发；回执一律带请求的标识，Hub 才对得上。
+// 设置只改模式，本机同意文件里的其余设置不动（见 ApplyRemoteAutoUpgrade）；写盘很快，在读循环里同步做即可。
+// 随后 watchUpgradeGate 会发现模式变了，几秒内让 Agent 重新握手，Hub 与界面就看到新的模式。
+func (r *relay) handleAutoUpgradeSet(m termproto.AutoUpgradeSet) {
+	reply := func(res termproto.AutoUpgradeSetResult) {
+		res.T, res.ID = termproto.TAutoUpgradeSetResult, m.ID
+		_ = r.sendJSON(res)
+	}
+	if r.autoRemote == nil {
+		r.logf("收到 Hub 远程设置自动升级的请求，但这个 Agent 不接受远程设置，已拒绝")
+		reply(termproto.AutoUpgradeSetResult{Reason: termproto.AutoSetNotSupported, Detail: "这个 Agent 不接受远程设置自动升级"})
+		return
+	}
+	res, err := r.autoRemote(m.Mode)
+	if err != nil {
+		code := termproto.AutoSetWriteFailed
+		var re *RemoteAutoError
+		if errors.As(err, &re) {
+			code = re.Code
+		}
+		r.logf("Hub 的管理员想把自动升级设为「%s」，本机没有照办：%v", autoModeWord(m.Mode), err)
+		reply(termproto.AutoUpgradeSetResult{Mode: res.To, Reason: code, Detail: err.Error()})
+		return
+	}
+	if res.From != res.To {
+		r.logf("%s", DescribeRemoteAutoSet(res.From, res.To))
+	}
+	reply(termproto.AutoUpgradeSetResult{OK: true, Mode: res.To})
 }
 
 // handleUpgrade 响应 Hub 的升级请求：管理员在 Web 上点了「一键升级」。只在已启用的连接上处理。

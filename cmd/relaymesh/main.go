@@ -37,6 +37,7 @@ Available Commands:
   rebind-workflow  Move a workflow to a new project directory / host after migrating a project
   branch-link   Turn an existing session into a branch of another (and "branch-unlink" to undo)
   archive       Verify and merge project archive packages offline (full + incremental, see "relaymesh archive help")
+  front         Upgrade front door: hold requests while the Hub restarts, then deliver them (see "relaymesh front --help")
   version       Print RelayMesh version
   help          Show this help message
 
@@ -119,6 +120,9 @@ func main() {
 
 	case "archive":
 		os.Exit(runArchive(args[1:]))
+
+	case "front":
+		os.Exit(runFront(args[1:]))
 
 	case "help", "--help", "-h":
 		printUsage()

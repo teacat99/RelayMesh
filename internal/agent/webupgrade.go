@@ -41,6 +41,11 @@ type SelfUpgrade struct {
 	// Handoff 把已校验的新程序交给一个与 Agent 进程树无关的升级进程，由它替换程序并重启服务。
 	// 返回 nil 表示升级进程已经启动，Agent 随后会被重启；返回错误表示什么都没有发生。
 	Handoff func(ctx context.Context, newBinary, version string) error
+	// Rehearse 非 nil 时，在新程序通过 `version` 校验之后、交接之前被调用（#336 / M3）：让新程序在这台主机上、
+	// 用 Agent 自己的环境对 Hub 做一次探测握手（见 probe.go 与 cli 的 selfcheck），提前发现「新程序能跑，却连不上 Hub」。
+	// 返回错误表示不要交接：已安装的程序一个字节都没动，原因原样报给 Hub 与管理员。logf 把过程写进 Agent 日志。
+	// 实现应当宁可漏报也不误报——没法预演（新程序太旧、Hub 太旧）就返回 nil，真正的保险仍是替换之后的「等新版本上线、等不到就回滚」。
+	Rehearse func(ctx context.Context, newBinary, version string, logf func(string, ...any)) error
 	// Note 返回上一次升级留下的结果，握手时带给 Hub；可为 nil。
 	Note func() *termproto.UpgradeNote
 	// Connected 在每次与 Hub 握手成功时调用，参数是本进程的版本号；可为 nil。
@@ -49,6 +54,10 @@ type SelfUpgrade struct {
 	// AutoMode 报告主机所有者在本机为「自动升级」选的模式（termproto.AutoUpgradeOff / Notify / Silent），每次现读；
 	// nil 表示这个 Agent 不提供自动升级，握手里不声明。
 	AutoMode func() string
+	// AutoRemote 非 nil 表示这个 Agent 接受 Hub 远程设置自动升级的模式（#362）：握手时声明 Meta.AutoUpgradeRemote。
+	// 参数是请求的模式（off / notify / silent）；返回设置前后本机生效的模式，被拒绝或失败时返回 *RemoteAutoError（别的错误按写入失败处理）。
+	// 只有真正支持自动升级的平台（Linux + systemd 常驻服务）才应当提供它；不提供时 Hub 不会发 auto_upgrade_set。
+	AutoRemote func(mode string) (RemoteAutoResult, error)
 	// AutoChecked 在每次自动升级检查得出结论时调用，把结果交给本机保存（供 `auto-upgrade status` 展示）；可为 nil。
 	AutoChecked func(AutoCheckNote)
 	// AutoSettings 现读主机所有者对自动升级的完整设置（模式、时间段、钉住的公钥）；第二个返回值为 false 表示没有同意。
@@ -58,6 +67,21 @@ type SelfUpgrade struct {
 	// 任何一个为 nil 都意味着无法记录尝试：静默模式不会安装任何东西。
 	AutoAttempts  func() AutoAttempts
 	AutoAttempted func(version string) error
+	// AutoFailureBackoff 大于 0 时，静默升级对「同一个版本」的上一次尝试（AutoAttempts.At）之后至少要隔这么久才会再试：
+	// 一次尝试没有成功（含还原）之后，同一个时间段里不连环重试，让休眠、断网、被系统回收这类暂时的状态有机会变过来。
+	// 顺延不是失败，不占尝试次数；换了版本、所有者重新 enable（清掉尝试记录）都会让它失效。0 表示不退避（照检查节奏里的 Retry 重试）。
+	AutoFailureBackoff time.Duration
+
+	// HostBusy 报告主机此刻是否不适合开始自动升级（正在关机 / 重启、已排程的关机就在眼前、刚开机不久……）；
+	// 第二个返回值为 true 表示不适合，第一个返回值是给人看的理由。静默自动升级据此顺延——顺延发生在记尝试之前，
+	// 不占用「同一版本最多试两次」的预算。nil 表示不检查。
+	HostBusy func(ctx context.Context) (HostSignal, bool)
+	// HostImminent 与 HostBusy 相同，但只看「关机 / 重启迫在眉睫」：管理员在 Web 上亲手点的升级用它——
+	// 刚开机不久不算拦路的理由（是他自己的决定），撞上关机仍然拒绝。nil 表示不检查。
+	HostImminent func(ctx context.Context) (HostSignal, bool)
+	// Recover 非 nil 时，Agent 运行期间常驻接手升级事务日志里「没有人负责」的未完成事务（见 upgradetxn.go）：
+	// 升级进程被关机 / 重启 / OOM 打断后，让主机落回「新版本已确认」或「旧版本」之一，而不是停在半截。
+	Recover *TxnRecovery
 
 	// 以下供测试注入，零值取默认。
 	HTTPClient      func() (*http.Client, error)                           // 默认：按 Agent 的信任配置构造
@@ -99,6 +123,14 @@ func (s *SelfUpgrade) autoState() string {
 		return mode
 	}
 	return termproto.AutoUpgradeOff
+}
+
+// autoRemoteState 是握手时声明的「接受 Hub 远程设置自动升级」能力：必须同时提供自动升级本身与远程设置通道。
+func (s *SelfUpgrade) autoRemoteState() string {
+	if s == nil || s.AutoMode == nil || s.AutoRemote == nil {
+		return ""
+	}
+	return termproto.AutoUpgradeRemoteAllowed
 }
 
 // autoSettings 现读自动升级的完整设置；没有提供读取方式或没有同意时第二个返回值为 false。
@@ -229,6 +261,8 @@ type upgradeGuard struct {
 	authenticate func(file string) error
 	// started 非 nil 时，在占到「进行中」名额之后、开始下载之前调用：返回错误就放弃这次升级（静默升级在这里先记一次尝试）。
 	started func() error
+	// hostBusy 非 nil 时，在 precheck 之后、占名额与记尝试之前看一眼主机：不适合就以 busy 拒绝（不计入尝试次数）。
+	hostBusy func(ctx context.Context) (HostSignal, bool)
 }
 
 // webGuard 是 Web 一键升级的放行条件：看 web-upgrade 开关，信任 Hub 给出的 SHA-256。
@@ -238,6 +272,7 @@ func (u *upgrader) webGuard() upgradeGuard {
 		allowed:       func() bool { return u.cfg.Allowed != nil && u.cfg.Allowed() },
 		notAllowedMsg: "这台主机没有允许从 Web 升级：请由主机所有者在本机执行 relaymesh-agent web-upgrade on",
 		revokedMsg:    "升级过程中，主机所有者关闭了「允许从 Web 升级」，已放弃",
+		hostBusy:      u.cfg.HostImminent,
 	}
 }
 
@@ -272,6 +307,13 @@ func (u *upgrader) runGuarded(ctx context.Context, m termproto.Upgrade, report f
 	if err := u.precheck(m, g); err != nil {
 		reject(err)
 		return upgradeNotDone
+	}
+	// 主机正在关机 / 重启：不要在这个时候替换程序。放在占名额与记尝试之前——顺延不是失败，不占用任何预算。
+	if g.hostBusy != nil {
+		if sig, busy := g.hostBusy(ctx); busy {
+			reject(refuse(termproto.UpgradeCodeBusy, "主机现在不适合升级："+sig.Detail+"；已顺延，稍后再试"))
+			return upgradeNotDone
+		}
 	}
 	// 只有真正占到「进行中」名额的请求才有资格在结束时释放它：被拒绝的重复请求不能把别人的名额清掉。
 	if !u.begin() {
@@ -396,6 +438,13 @@ func (u *upgrader) perform(ctx context.Context, m termproto.Upgrade, send func(s
 		_ = os.Remove(file)
 		return fail(termproto.UpgradeCodeVerify, fmt.Sprintf("新程序报出的版本是 %q，不是期望的 %q，已放弃", got, m.Version))
 	}
+	// 升级前预演：新程序能跑还不够，它还得连得上 Hub。此时事务日志没建、什么都没改，失败只是一次干净的「没有开始」。
+	if u.cfg.Rehearse != nil {
+		if rerr := u.cfg.Rehearse(ctx, file, m.Version, u.logf); rerr != nil {
+			_ = os.Remove(file)
+			return fail(termproto.UpgradeCodeVerify, "升级前预演没有通过，没有改动任何东西: "+rerr.Error())
+		}
+	}
 	// 下载与校验期间所有者可能已经收回了授权：交接前再看一次。
 	if !g.allowed() {
 		_ = os.Remove(file)
@@ -404,12 +453,29 @@ func (u *upgrader) perform(ctx context.Context, m termproto.Upgrade, send func(s
 
 	// 先告知 Hub 再交接：交接成功后 Agent 很快就会被重启，来不及再报。交接失败时紧接着会再发一条 failed。
 	send(termproto.UpgradeStageHandoff, "", "")
+	// 给升级进程留一份作业单：它在 Agent 的进程树之外运行，靠作业单里的票据、Hub 地址与信任方式向 Hub 汇报每一步（M5）。
+	// 写不下作业单只影响汇报，不影响升级：Hub 仍然以新版本的握手为准。
+	u.writeUpgradeJob(m)
 	if err := u.cfg.Handoff(ctx, file, m.Version); err != nil {
 		_ = os.Remove(file)
+		RemoveUpgradeJob(u.cfg.StageDir)
 		return fail(termproto.UpgradeCodeHandoff, "无法启动升级进程: "+err.Error())
 	}
 	u.logf("新版本 %s 已校验，升级进程已启动：Agent 即将重启", m.Version)
 	return nil
+}
+
+// writeUpgradeJob 落盘这次升级的作业单（票据、Hub 地址、信任方式）；失败只记日志，不影响升级本身。
+func (u *upgrader) writeUpgradeJob(m termproto.Upgrade) {
+	base, err := u.server.HTTPBase()
+	if err != nil {
+		u.logf("无法写下升级作业单（只影响向 Hub 汇报升级进度）: %v", err)
+		return
+	}
+	job := NewUpgradeJob(m.ID, m.Ticket, base, u.trust, u.version, m.Version, u.cfg.now())
+	if err := WriteUpgradeJob(u.cfg.StageDir, job); err != nil {
+		u.logf("无法写下升级作业单（只影响向 Hub 汇报升级进度）: %v", err)
+	}
 }
 
 func (u *upgrader) client() (*http.Client, error) {
@@ -512,7 +578,7 @@ func (u *upgrader) download(ctx context.Context, m termproto.Upgrade) (string, e
 		return "", fail(termproto.UpgradeCodeDownload, err.Error())
 	}
 	final := filepath.Join(u.cfg.StageDir, stagedBinaryName)
-	if err := os.Rename(tmpName, final); err != nil {
+	if err := RenameReplace(tmpName, final); err != nil {
 		cleanup()
 		return "", fail(termproto.UpgradeCodeDownload, err.Error())
 	}
@@ -552,7 +618,7 @@ func runVersion(ctx context.Context, file string) (string, error) {
 	vctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(vctx, file, "version")
-	cmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin"} // 新程序只需要打印版本号，不继承 Agent 的环境
+	prepareVersionCmd(cmd) // 类 Unix：不继承 Agent 的环境；Windows：不弹控制台窗口
 	out, err := cmd.Output()
 	if err != nil {
 		return "", err

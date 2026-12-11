@@ -759,12 +759,102 @@ describe('自动升级的安装选项（--auto-upgrade / --auto-window，默认�
     for (const no of [' ', '3:00-05:00', '03:00-5:00', '24:00-01:00', '03:00-03:00', '03:00–05:00', '03:00-05:00 ', 'a']) assert.equal(isValidAutoWindow(no), false, JSON.stringify(no))
   })
 
-  it('升级命令不改服务配置：自动升级选项不参与', () => {
-    const r = buildInstallCommand(input({ action: 'upgrade', hub: HUB, autoUpgrade: silent('03:00-05:00') }))
+  it('升级命令默认不带任何自动升级参数，也没有相关警告（保持这台主机现有的设置）', () => {
+    for (const autoUpgrade of [undefined, null]) {
+      const r = buildInstallCommand(input({ action: 'upgrade', hub: HUB, autoUpgrade }))
+      assert.deepEqual(r.errors, [])
+      assert.ok(r.command.includes('agent upgrade'), r.command)
+      assert.equal(r.command.includes('--auto-'), false, r.command)
+      assert.equal(r.warnings.some(w => w.includes('自动升级')), false)
+    }
+  })
+})
+
+// #349（Q256 a）：已经装好的主机手动升级时，可以顺带开启自动升级；规则与安装时一致，同意在升级成功之后才写。
+describe('升级命令带自动升级选项（#349）', () => {
+  const up = (over: Partial<InstallInput> = {}) => buildInstallCommand(input({ action: 'upgrade', hub: HUB, ...over }))
+  const notify = { mode: 'notify' as const }
+  const silent = (window = '') => ({ mode: 'silent' as const, window })
+
+  it('Linux 系统级：命令末尾多 --auto-upgrade / --auto-window，其余与普通升级命令一致', () => {
+    const plain = up()
+    const r = up({ autoUpgrade: silent('03:00-05:00') })
     assert.deepEqual(r.errors, [])
-    assert.ok(r.command.includes('agent upgrade'), r.command)
-    assert.equal(r.command.includes('--auto-'), false, r.command)
-    assert.equal(r.warnings.some(w => w.includes('自动升级')), false)
+    assert.ok(r.command.includes(` | ${SUDO_IF_NEEDED} sh -s -- agent upgrade --server `), r.command)
+    assert.ok(r.command.endsWith(`--pin ${PIN} --auto-upgrade silent --auto-window 03:00-05:00`), r.command)
+    assert.equal(r.command, `${plain.command} --auto-upgrade silent --auto-window 03:00-05:00`)
+    assert.ok(!r.command.includes('agent install'))
+    const n = up({ autoUpgrade: notify })
+    assert.ok(n.command.endsWith(`--pin ${PIN} --auto-upgrade notify`), n.command)
+    assert.equal(n.command.includes('--auto-window'), false)
+    const any = up({ autoUpgrade: silent('') })
+    assert.ok(any.command.endsWith('--auto-upgrade silent'), any.command)
+  })
+
+  it('用户级：--user 在前、不加 sudo，自动升级参数仍在最后', () => {
+    const r = up({ scope: 'user', autoUpgrade: silent('23:30-02:15') })
+    assert.deepEqual(r.errors, [])
+    assert.ok(r.command.includes(' | sh -s -- agent upgrade --user --server '), r.command)
+    assert.ok(!r.command.includes('sudo'))
+    assert.ok(r.command.endsWith('--auto-upgrade silent --auto-window 23:30-02:15'), r.command)
+  })
+
+  it('证书方式不影响它：受信任证书 / 明文 HTTP 的升级命令同样带上', () => {
+    const trusted = up({ cert: 'trusted', host: 'relay.example.com', port: null, autoUpgrade: notify })
+    assert.deepEqual(trusted.errors, [])
+    assert.ok(trusted.command.endsWith('--server https://relay.example.com --auto-upgrade notify'), trusted.command)
+    const plain = up({ cert: 'insecure', port: 18775, autoUpgrade: notify })
+    assert.ok(plain.command.endsWith('--insecure --auto-upgrade notify'), plain.command)
+  })
+
+  it('警告写明：同意在升级成功之后才写、已开启的按这次更新、写失败不回退；模式本身的说明也在', () => {
+    const r = up({ autoUpgrade: silent('03:00-05:00') })
+    const w = r.warnings.find(x => x.startsWith('自动升级的同意只会在升级成功之后'))
+    assert.ok(w, r.warnings.join('\n'))
+    for (const must of ['升级失败不会写', '按这次的选择更新', '不会回退', '补开']) assert.ok(w.includes(must), must)
+    assert.ok(r.warnings.some(x => x.startsWith('自动升级（静默）') && x.includes('03:00-05:00')), r.warnings.join('\n'))
+    const n = up({ autoUpgrade: notify })
+    assert.ok(n.warnings.some(x => x.startsWith('自动升级（提示）')), n.warnings.join('\n'))
+    assert.ok(n.warnings.some(x => x.startsWith('自动升级的同意只会在升级成功之后')), n.warnings.join('\n'))
+    // 安装命令不出现升级专有的那一条
+    const inst = buildInstallCommand(input({ hub: HUB, autoUpgrade: notify }))
+    assert.equal(inst.warnings.some(x => x.startsWith('自动升级的同意只会在升级成功之后')), false)
+  })
+
+  it('只有 Linux 的常驻服务可用：macOS / Windows 明确报错，不给命令（说法按升级来，不叫人去选「常驻服务」）', () => {
+    for (const os of ['macos', 'windows'] as const) {
+      for (const autoUpgrade of [notify, silent('03:00-05:00')]) {
+        const r = up({ os, autoUpgrade })
+        assert.equal(r.command, '', `${os} ${autoUpgrade.mode}`)
+        const e = r.errors.find(x => x.includes('只有 Linux'))
+        assert.ok(e, `${os}: ${r.errors.join('|')}`)
+        assert.ok(e.includes('这台主机不是 Linux') && !e.includes('常驻服务」'), e)
+      }
+    }
+  })
+
+  it('没有服务端来源不给命令，且自动升级选项不会让它「看起来能用」', () => {
+    const r = buildInstallCommand(input({ action: 'upgrade', autoUpgrade: notify }))
+    assert.equal(r.command, '')
+    assert.ok(r.errors.some(e => e.includes('升级窗口')), r.errors.join('|'))
+  })
+
+  it('不合规的模式与时间段：报错且不给命令，注入式的写法被白名单挡住', () => {
+    const bad = (autoUpgrade: object) => up({ autoUpgrade: autoUpgrade as never })
+    assert.ok(bad({ mode: 'always' }).errors.some(e => e.includes('「提示」或「静默」')))
+    assert.ok(bad({ mode: 'notify', window: '03:00-05:00' }).errors.some(e => e.includes('时间段只用于静默升级')))
+    for (const window of ['whenever', '3:00-5:00', '03:00-03:00', '03:00-05:00; rm -rf /', '03:00-05:00 && echo x', '$(id)']) {
+      const r = bad({ mode: 'silent', window })
+      assert.equal(r.command, '', window)
+      assert.ok(r.errors.some(e => e.includes('HH:MM-HH:MM')), `${window}: ${r.errors.join('|')}`)
+    }
+  })
+
+  it('网关与运行方式选项照旧不参与升级命令；加上自动升级也不会带出 --ssh-allow / --temp', () => {
+    const r = up({ mode: 'temporary', sshGateway: { enabled: true, allow: ['10.0.0.0/8'] }, autoUpgrade: notify })
+    assert.deepEqual(r.errors, [])
+    assert.ok(!/--temp|--ssh-allow|--no-ssh-gateway/.test(r.command), r.command)
+    assert.ok(r.command.endsWith('--auto-upgrade notify'), r.command)
   })
 })
 

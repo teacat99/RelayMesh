@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -190,13 +189,7 @@ func startStdioHub(cfg *config.Config) (*stdioHub, error) {
 		log.Printf("[RelayMesh stdio] Warning: 写接入凭证失败，其它窗口将无法接入本进程: %v", err)
 	}
 
-	httpServer := &http.Server{
-		Addr:         addr,
-		Handler:      server.Engine(),
-		ReadTimeout:  30 * time.Second,
-		WriteTimeout: 600 * time.Second,
-		IdleTimeout:  120 * time.Second,
-	}
+	httpServer := newHubServer(addr, server.Engine(), nil)
 	go func() {
 		log.Printf("[RelayMesh stdio] Local control plane ready at http://%s/", addr)
 		if err := httpServer.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -217,14 +210,7 @@ func startStdioHub(cfg *config.Config) (*stdioHub, error) {
 		httpsAddr := fmt.Sprintf("%s:%d", cfg.Host, cfg.HTTPSPort)
 		if hln, herr := net.Listen("tcp", httpsAddr); herr == nil {
 			if tlsCert, cerr := cert.GetOrCreateTLSCertificate(cfg.TLSCertPath, cfg.TLSKeyPath); cerr == nil {
-				hub.httpsServer = &http.Server{
-					Addr:         httpsAddr,
-					Handler:      server.Engine(),
-					TLSConfig:    &tls.Config{Certificates: []tls.Certificate{tlsCert}},
-					ReadTimeout:  30 * time.Second,
-					WriteTimeout: 600 * time.Second,
-					IdleTimeout:  120 * time.Second,
-				}
+				hub.httpsServer = newHubServer(httpsAddr, server.Engine(), hubTLSConfig(tlsCert))
 				go func() {
 					log.Printf("[RelayMesh stdio] HTTPS control plane ready at https://%s/", httpsAddr)
 					if err := hub.httpsServer.ServeTLS(hln, "", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {

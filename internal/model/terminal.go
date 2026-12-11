@@ -19,7 +19,11 @@ type TerminalHost struct {
 	AgentVersion string `gorm:"size:32" json:"agent_version"`
 	// AgentRev 是 Agent 自报的「Agent 侧代码指纹」（见 termproto.ValidAgentRev），每次握手刷新；空表示旧版本 / 非发布构建。
 	// 离线主机的「可升级」也靠它判断，所以要落库。
-	AgentRev   string     `gorm:"size:40" json:"agent_rev,omitempty"`
+	AgentRev string `gorm:"size:40" json:"agent_rev,omitempty"`
+	// Env 是 Agent 自报的运行环境（目前只有 android：跑在 Android App 里；空串 = 普通进程），Prov 是该环境下的权限提供者
+	// （native / shizuku / su；Env 为空时恒为空）。每次握手刷新；离线主机的「Android 提示」也靠它判断，所以要落库（#355）。
+	Env        string     `gorm:"size:16;not null;default:''" json:"env,omitempty"`
+	Prov       string     `gorm:"size:16;not null;default:''" json:"prov,omitempty"`
 	Privilege  string     `gorm:"size:16" json:"privilege"`
 	LastIP     string     `gorm:"size:64" json:"last_ip"`
 	LastSeenAt *time.Time `json:"last_seen_at,omitempty"`

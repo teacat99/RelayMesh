@@ -460,14 +460,25 @@ func (h *APIHandler) ProjectBlueprint(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"items": items, "gaps": gaps})
 }
 
-// WorkflowProject GET /api/v1/workflows/:workflow_id/project —— 这个工作流属于哪个项目（没有就是 null）。
+// WorkflowProject GET /api/v1/workflows/:workflow_id/project —— 这个工作流属于哪个项目（没有就是 null），
+// 以及它现在使用的任务板 board_key（#365 S2）。
+//
+// board_key 给前端按「任务板」缓存会话页的任务清单用：同一个项目的工作流共用一张板、清单内容一模一样，页面要在发 work-items 请求之前
+// 就知道这个工作流落在哪张板上，才能在同板切换时一个请求都不发。它与 GET /work-items?workflow_id= 响应里的 board_key 同一个口径
+// （store.BoardKeyOf：粘性 → 沿用主会话 → 按目录）。读不出来不拖垮这个接口，只是不带这个字段，页面退回按条件请求取。
 func (h *APIHandler) WorkflowProject(c *gin.Context) {
-	p, err := h.store.ProjectOfWorkflow(c.Request.Context(), c.Param("workflow_id"))
+	ctx := c.Request.Context()
+	wf := c.Param("workflow_id")
+	p, err := h.store.ProjectOfWorkflow(ctx, wf)
 	if err != nil {
 		respondDocError(c, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"project": p})
+	out := gin.H{"project": p}
+	if key, err := h.store.BoardKeyOf(ctx, wf); err == nil && key != "" {
+		out["board_key"] = key
+	}
+	c.JSON(http.StatusOK, out)
 }
 
 func auditFilterFrom(c *gin.Context) store.AuditFilter {

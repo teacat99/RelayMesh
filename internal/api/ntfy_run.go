@@ -32,6 +32,7 @@ func runInfoFromEvent(ev terminal.RunEndEvent) ntfy.RunInfo {
 	r := ev.Run
 	return ntfy.RunInfo{
 		RunID:            r.RunID,
+		ThreadKey:        r.ThreadKey,
 		State:            r.State,
 		Machine:          r.Target,
 		Description:      r.Description,

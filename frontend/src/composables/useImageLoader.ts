@@ -18,6 +18,19 @@ const queue = ref<string[]>([])
 let activeCount = 0
 const MAX_CONCURRENT = 1 // 严格串行按阅读顺序单并发下载，为小带宽保驾护航
 
+// 谁在关心这张图：缩略图挂上时登记、卸载时注销（按个数记）。没人关心、又还在排队的图不再下载。
+// 以前由列表把整个工作流所有轮次的图按阅读顺序（最老的在最前）一次性塞进队列；窗口化之后屏幕上只有最新十来条，
+// 打开与每次切换却都在串行队列里为看不见的旧轮次下载（#353 D 的冷启动剖析：重工作流首开 21 张、约 1 MB，
+// 在服务端限速下首尾相接跑了 9 秒多），既与首屏抢带宽，也让真正要看的图排在后面。
+const interest = new Map<string, number>()
+// 点开过放大预览的图：缩略图卸载了也要拉完，放大预览正在等它
+const pinned = new Set<string>()
+
+/** 排队与登记的现状（单元测试与排查用） */
+export function imageLoaderState(): { queued: string[]; active: number; interested: number } {
+  return { queued: [...queue.value], active: activeCount, interested: interest.size }
+}
+
 /**
  * 格式化字节数 (例: 1.25 MB 或 850 KB)
  */
@@ -205,10 +218,40 @@ export function useImageLoader() {
   }
 
   /**
+   * 缩略图挂上时登记：这张图有人要看，入队（已下完 / 正在下的不重复）。
+   * 同一张图可以被几处同时关心（回复卡与追加卡里的同一张），每处各登记一次、各注销一次。
+   */
+  function want(url?: string) {
+    if (!url || url.startsWith('data:')) return
+    interest.set(url, (interest.get(url) ?? 0) + 1)
+    enqueue(url)
+  }
+
+  /**
+   * 缩略图卸载时注销：最后一个关心它的人走了，而它还在排队没开始下，就从队列里拿掉。
+   * 已经在下的不打断（已经传了一部分，拉完也能进浏览器缓存）；点开过放大预览的图保留。
+   */
+  function unwant(url?: string) {
+    if (!url) return
+    const left = (interest.get(url) ?? 0) - 1
+    if (left > 0) {
+      interest.set(url, left)
+      return
+    }
+    interest.delete(url)
+    if (pinned.has(url)) return
+    const task = taskMap.get(url)
+    if (task && task.status === 'pending') {
+      queue.value = queue.value.filter(u => u !== url)
+    }
+  }
+
+  /**
    * 用户主动点击：提权至最高优先级，立刻插队到队列最前列加载
    */
   function prioritize(url?: string) {
     if (!url) return
+    pinned.add(url)
     let task = taskMap.get(url)
     if (!task) {
       task = reactive<ImageLoadTask>({
@@ -252,6 +295,8 @@ export function useImageLoader() {
     getTask,
     getDisplaySrc,
     enqueue,
+    want,
+    unwant,
     prioritize,
     retry,
     formatBytes

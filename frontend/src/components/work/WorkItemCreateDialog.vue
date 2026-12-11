@@ -14,6 +14,7 @@ import {
   UNASSIGNED_LABEL,
   defaultStageForKind,
   checkTitle,
+  isClosedState,
   lengthHint,
   moduleOptions,
   parseLabelInput,
@@ -26,6 +27,8 @@ import {
   type WorkflowOption,
 } from '../../lib/workItems'
 import { TONE_CLASSES } from './tone'
+import WorkScheduleFields from './WorkScheduleFields.vue'
+import { checkSchedule, emptyScheduleDraft, type ScheduleDraft } from '../../lib/workSchedule'
 
 const props = defineProps<{
   open: boolean
@@ -70,8 +73,12 @@ const titleCheck = computed(() => checkTitle(title.value))
 const progressHint = computed(() => lengthHint(progress.value, WORK_LIMITS.progress))
 const workflowTrimmed = computed(() => workflowId.value.trim())
 const labels = computed(() => parseLabelInput(labelText.value))
+// 计划（#330 R2）：截止 / 不早于 / 前置，都可以不填；写错的在提交前就指出来（服务端也会拒绝）
+const schedule = ref<ScheduleDraft>(emptyScheduleDraft())
+const scheduleOpen = ref(false)
+const scheduleCheck = computed(() => checkSchedule(schedule.value))
 const canSubmit = computed(
-  () => titleCheck.value.ok && workflowTrimmed.value !== '' && !progressHint.value.over && !submitting.value
+  () => titleCheck.value.ok && workflowTrimmed.value !== '' && !progressHint.value.over && !scheduleCheck.value.error && !submitting.value
 )
 
 function reset() {
@@ -81,6 +88,8 @@ function reset() {
   state.value = 'todo'
   progress.value = ''
   labelText.value = ''
+  schedule.value = emptyScheduleDraft()
+  scheduleOpen.value = false
   serverError.value = ''
   submitting.value = false
   workflowId.value = props.presetParent?.workflow_id || props.defaultWorkflowId || props.workflowOptions[0]?.id || ''
@@ -100,7 +109,7 @@ watch(
   }
 )
 
-// 工作流变了就重新取该工作流下的顶层任务，作为可选的「批次」。批次只允许一层，所以只列没有父任务的。
+// 工作流变了就重新取该工作流下的顶层任务，作为可选的「父任务」。父子只允许一层，所以只列没有父任务的、还没关闭的。
 watch(
   [() => props.open, workflowTrimmed],
   async ([open, wf]) => {
@@ -111,10 +120,10 @@ watch(
       return
     }
     try {
-      // top_level 的列表接口同时带回该工作流的规划树，一次请求拿到「可选批次」和「可选模块」
+      // top_level 的列表接口同时带回该工作流的规划树，一次请求拿到「可选父任务」和「可选模块」
       const res = await workItemsApi.list({ workflow_id: wf, top_level: true, closed_days: 30 })
       if (seq !== candidateSeq) return
-      parentCandidates.value = res.items.filter(i => i.state !== 'done' && i.state !== 'shelved')
+      parentCandidates.value = res.items.filter(i => !isClosedState(i.state))
       moduleChoices.value = res.modules
     } catch {
       if (seq === candidateSeq) {
@@ -146,6 +155,7 @@ async function submit() {
       progress: progress.value.trim() || undefined,
       parent_id: parentId.value || undefined,
       module_id: moduleId.value || undefined,
+      ...scheduleCheck.value.patch,
     })
     toast.success(`已创建任务 ${workRef(item)}`)
     emit('created', item)
@@ -249,15 +259,30 @@ const fieldClass =
         </label>
 
         <label v-if="parentCandidates.length || presetParent" class="block space-y-1">
-          <span class="text-[11px] font-medium text-foreground">属于批次（可选）</span>
+          <span class="text-[11px] font-medium text-foreground">属于父任务（可选）</span>
           <select v-model.number="parentId" :disabled="!!presetParent" :class="[fieldClass, 'h-8 cursor-pointer disabled:opacity-60']">
-            <option :value="0">不属于任何批次</option>
+            <option :value="0">不属于任何父任务</option>
             <option v-if="presetParent && !parentCandidates.some(c => c.id === presetParent!.id)" :value="presetParent.id">
               {{ workRef(presetParent) }} {{ presetParent.title }}
             </option>
             <option v-for="c in parentCandidates" :key="c.id" :value="c.id">{{ workRef(c) }} {{ c.title }}</option>
           </select>
         </label>
+
+        <details
+          class="rounded-xs border border-border/60 px-2.5 py-1.5"
+          :open="scheduleOpen"
+          data-testid="work-create-schedule-details"
+          @toggle="scheduleOpen = ($event.target as HTMLDetailsElement).open"
+        >
+          <summary class="cursor-pointer select-none text-[11px] font-medium text-foreground marker:text-muted-foreground">
+            计划（可选）<span class="ml-1 font-normal text-muted-foreground">截止 · 不早于 · 前置</span>
+          </summary>
+          <div class="pt-2.5">
+            <WorkScheduleFields v-model="schedule" testid="work-create-schedule" :disabled="submitting" />
+            <p v-if="scheduleCheck.error" class="mt-2 text-[11px] text-destructive" data-testid="work-create-schedule-error">{{ scheduleCheck.error }}</p>
+          </div>
+        </details>
 
         <label class="block space-y-1">
           <span class="flex items-center justify-between text-[11px] font-medium text-foreground">

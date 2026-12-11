@@ -70,7 +70,7 @@ func execEnv(base []string) []string {
 
 // findShell 在常见位置与 PATH 中找一个可用的 shell（返回绝对路径）。
 func findShell(name string) string {
-	for _, dir := range []string{"/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"} {
+	for _, dir := range append(platformShellDirs(), "/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin") {
 		if p := filepath.Join(dir, name); usableShell(p) {
 			return p
 		}

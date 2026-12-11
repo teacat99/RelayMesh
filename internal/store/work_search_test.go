@@ -192,9 +192,10 @@ func TestSearchWorkItemsFacetsAndFilters(t *testing.T) {
 	base := WorkSearchQuery{WorkflowID: "wf-a1", Q: "导出"}
 	wantFacets := func(res *WorkSearchResult, todo, doing, review, done, shelved int) {
 		t.Helper()
-		want := map[string]int{"todo": todo, "doing": doing, "review": review, "done": done, "shelved": shelved}
-		if len(res.Facets.States) != 5 {
-			t.Errorf("五个状态都要有（没有就是 0）: %v", res.Facets.States)
+		// 评审（user_review，#325）与已废弃（abandoned，#424）：这组数据里没有这两种任务，所以恒为 0，但键必须在
+		want := map[string]int{"todo": todo, "user_review": 0, "doing": doing, "review": review, "done": done, "shelved": shelved, "abandoned": 0}
+		if len(res.Facets.States) != 7 {
+			t.Errorf("七个状态都要有（没有就是 0）: %v", res.Facets.States)
 		}
 		for st, n := range want {
 			if res.Facets.States[st] != n {

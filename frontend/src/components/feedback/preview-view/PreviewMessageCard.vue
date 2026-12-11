@@ -3,7 +3,10 @@
 //
 // 正文里每一种话——进度通知、汇报、提问、计划、您的回复——都套同一张卡，元素与顺序固定：
 //   左色条（按类型的色调）· 发送方头像与名称 · 类型标签 · 标题 · 时间 · [状态] · 更多菜单 ⋯
-//   正文（Markdown 全文，不折叠、不限高） · 脚注（引用、提交等）
+//   正文（Markdown 全文，不折叠、不限高；窄屏时最上面多一行完整标题，见下） · 脚注（引用、提交等）
+// 标题的二次展示（#328）：手机上头部那一行要塞头像、类型标签、时间、风险与状态标签、菜单，标题只剩几个字甚至被挤没，
+// 所以窄屏（< sm，640px）时在正文最上面再放一行完整标题（可换行、不截断）；桌面头部放得下，不重复，正文顶部这一行直接隐藏。
+// 它只是视觉上的重复，对读屏是 aria-hidden（头部那个才是标题），也不进「复制正文」。
 // 类型 → 色调 / 标签 / 发送方的对照在 lib/messageCard.ts；这里只负责摆放，内容由槽位填：
 //   默认槽 = 正文；status = 头部里的状态标签；menu = 「⋯」菜单；footer = 脚注。
 // 根节点是一个 <article>，调用方传的 data-testid / data-* 会落在它上面。
@@ -19,6 +22,11 @@ const props = defineProps<{
   timeTitle?: string
   /** 标题位的 data-testid，默认 card-title。待处理的提问 / 计划卡沿用经典的 confirm-<编号>-title，两种视图的 e2e 命名一致。 */
   titleTestid?: string
+  /**
+   * 不在窄屏的正文顶部二次展示标题（#328）：默认展示。标题只是固定文案的卡（如回复卡的「对第 N 轮的确认」、
+   * 汇报没有标题时的兜底「方案汇报」）传 true——那种标题与头部的类型标签没有区别，重复一遍只是占地方。
+   */
+  hideBodyTitle?: boolean
   /**
    * 具名发送者（群聊，阶段 E-d）：名称与头像字，覆盖按类型取的「智能体 / 您」。
    * 有名称时手机上也显示（群里要分清是谁说的；单会话里名称恒为「智能体」，才让位给标题）。
@@ -92,6 +100,13 @@ const alignClass = computed(() => {
       <slot name="menu" />
     </header>
     <div class="px-3.5 pb-2.5 pt-[3px] leading-relaxed sm:text-[13px]" data-testid="card-body">
+      <!-- 标题的二次展示（#328）：只在窄屏出现（sm:hidden），换行不截断；读屏不重复读（头部那个是标题） -->
+      <p
+        v-if="title && !hideBodyTitle"
+        class="mb-1.5 break-words text-[13px] font-semibold leading-snug text-foreground sm:hidden"
+        aria-hidden="true"
+        data-testid="card-body-title"
+      >{{ title }}</p>
       <slot />
     </div>
     <footer v-if="$slots.footer" class="flex flex-wrap items-center gap-1.5 px-3.5 pb-2.5" data-testid="card-footer">

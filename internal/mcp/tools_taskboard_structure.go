@@ -49,9 +49,9 @@ var boardCatchAllNames = nameSet(
 // 功能一级偶尔有「测试」「设计」这样的叫法是正常的。
 var boardPhaseNames = nameSet(
 	"评估", "方案", "开发", "验证", "测试", "设计", "调研", "实现", "上线", "收尾", "改进",
-	"待办", "进行中", "验证中", "待确认", "已完成", "已搁置",
+	"待办", "进行中", "验证中", "待确认", "已完成", "已搁置", "待评审", "评审中", "已废弃",
 	"assess", "plan", "dev", "development", "test", "testing", "design", "verify", "research", "improve",
-	"todo", "doing", "review", "done", "shelved", "backlog",
+	"todo", "doing", "review", "user_review", "done", "shelved", "abandoned", "backlog",
 )
 
 func nameSet(names ...string) map[string]bool {

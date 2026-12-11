@@ -42,7 +42,7 @@ type guardService struct {
 	// 项目管理 Agent 经 MCP 运行预设（#179，见 agent_run.go）：频率账本的检查与提交放在同一把锁里，
 	// 两个几乎同时到达的调用不会同时通过「每小时 / 每天 / 同时在跑」的上限。
 	agentRunMu sync.Mutex
-	// agentLimits 覆盖频率默认值（零值 = 用 defaultAgentRunLimits）；只有测试会改它。
+	// agentLimits 覆盖频率限额（零值 = 不覆盖，用界面上的设置与内置默认，见 agentRunLimits）；只有测试会改它。
 	agentLimits AgentRunLimits
 }
 

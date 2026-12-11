@@ -51,6 +51,22 @@ export interface WakePreviewRequest {
   preset?: boolean
 }
 
+/**
+ * 带 workflow_id 的续聊 / 新开对话预览里，说明这个编号对应的是哪个会话（#410，Q360）。
+ * 预设留空时是按它绑定的工作流编号找会话模板的：编号对应的会话和你在常驻页里写唤醒词的那个不是同一个时，
+ * 界面上只看到「内置默认」，所以要把「跟随的是哪个会话、它有没有写这一格」写明白。旧版 Hub 没有这一项。
+ */
+export interface WakeSessionInfo {
+  workflow_id: string
+  /** 这个工作流最近一条会话的标题（与 %title 同源）；没有会话时为空。 */
+  title: string
+  /** Hub 里有没有这个编号的会话（或它已经写过自己的模板）；没有可能是编号写错了。 */
+  known: boolean
+  /** 会话自己写了「续聊」「新开对话」这两格吗；空白 = 没写。 */
+  own_resume: boolean
+  own_new: boolean
+}
+
 export interface WakePreview {
   /** 最终发出去的文字。 */
   text: string
@@ -60,6 +76,8 @@ export interface WakePreview {
   length: number
   /** 用的是示例值（没带 workflow_id）。 */
   sample: boolean
+  /** 带了 workflow_id 的续聊 / 新开对话预览才有。 */
+  session?: WakeSessionInfo
 }
 
 export const wakePromptsApi = {

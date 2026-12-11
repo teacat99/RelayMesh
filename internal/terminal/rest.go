@@ -44,6 +44,7 @@ func (h *Hub) Mount(engine *gin.Engine) {
 		login.GET("/audit", h.handleAudit)
 		login.PUT("/prefs/display", h.handlePrefsDisplay)
 		login.GET("/launchers/runs", h.handleLauncherRuns)
+		login.GET("/launchers/:id/curve", h.handleLauncherCurve)
 		login.POST("/launchers/runs/:run_id/auto/cancel", h.handleAutoResumeCancel)
 		login.GET("/launchers/for-session", h.handleSessionLaunchers)
 		login.POST("/session-run/preview", h.handleSessionRunPreview)
@@ -69,8 +70,14 @@ func (h *Hub) Mount(engine *gin.Engine) {
 		unlocked.POST("/hosts/:code/sessions/:sid/kill", h.handleKill)
 		unlocked.GET("/hosts/:code/sessions/:sid/record", h.handleRecordInfo)
 		unlocked.GET("/hosts/:code/sessions/:sid/record/data", h.handleRecordData)
+		unlocked.GET("/hosts/:code/logs", h.handleLogRead)
 		unlocked.POST("/hosts/:code/recording", h.handleRecordingPolicy)
 		unlocked.PUT("/prefs/retention", h.handlePrefsRetention)
+		unlocked.PUT("/prefs/retention-days", h.handlePrefsRetentionDays)
+		unlocked.PUT("/prefs/record-encrypt", h.handlePrefsRecordEncrypt)
+		unlocked.PUT("/prefs/agent-run-limits", h.handlePrefsAgentRunLimits)
+		unlocked.GET("/run-records/prune-preview", h.handleRunPrunePreview)
+		unlocked.POST("/run-records/prune", h.handleRunPrune)
 		unlocked.PUT("/prefs/auto-upgrade", h.handlePrefsAutoUpgrade)
 		unlocked.PUT("/launchers/:id", h.handleLauncherSave)
 		unlocked.DELETE("/launchers/:id", h.handleLauncherDelete)
@@ -82,14 +89,17 @@ func (h *Hub) Mount(engine *gin.Engine) {
 		unlocked.POST("/hosts/:code/upgrade-window", h.handleUpgradeWindowOpen)
 		unlocked.DELETE("/hosts/:code/upgrade-window", h.handleUpgradeWindowClose)
 		unlocked.POST("/hosts/:code/web-upgrade", h.handleWebUpgrade)
+		unlocked.POST("/hosts/:code/auto-upgrade", h.handleAutoUpgradeSet)
 		unlocked.POST("/hosts/:code/lifecycle", h.handleHostLifecycle)
 		unlocked.POST("/hosts/:code/sessions/:sid/lifecycle", h.handleSessionLifecycle)
 	}
 
 	h.mountExec(login, unlocked)
+	h.mountSDK(login, unlocked)
 	h.mountSSH(unlocked)
 	h.mountFiles(engine)
 	h.mountInstaller(engine)
+	h.mountSDKKey(engine)
 }
 
 func (h *Hub) fail(c *gin.Context, err error) {
@@ -354,7 +364,7 @@ func (h *Hub) handleOpenSession(c *gin.Context) {
 		case errors.Is(err, errTooManyOpens):
 			c.JSON(http.StatusTooManyRequests, gin.H{"error": "操作过于频繁", "code": "busy"})
 		case errors.Is(err, errOpenTimeout):
-			c.JSON(http.StatusGatewayTimeout, gin.H{"error": "主机未在规定时间内响应", "code": "agent_timeout"})
+			c.JSON(http.StatusGatewayTimeout, openTimeoutBody(err))
 		case errors.Is(err, errAgentClosed), errors.Is(err, errAgentNotActive):
 			c.JSON(http.StatusConflict, gin.H{"error": "主机当前不在线", "code": "host_offline"})
 		default:
@@ -373,6 +383,26 @@ func (h *Hub) handleOpenSession(c *gin.Context) {
 		Event: EvSessionOpen, Actor: subjectOf(c), IP: c.ClientIP(), MachineCode: code, SessionID: info.SID, Detail: detail,
 	})
 	c.JSON(http.StatusOK, gin.H{"session": info})
+}
+
+// openTimeoutBody 是新建会话等不到应答时的 504 响应体。code 恒为 agent_timeout；error 在拿得到现场（openTimeoutError）时
+// 写明等了多久、连接是已经哑了还是仍在应答心跳，让使用者知道下一步该看哪里；link 给界面 / 脚本用：quiet = 连接疑似中断，slow = 连接正常但对端没应答。
+func openTimeoutBody(err error) gin.H {
+	body := gin.H{"error": "主机未在规定时间内响应", "code": "agent_timeout"}
+	var te *openTimeoutError
+	if !errors.As(err, &te) {
+		return body
+	}
+	waited := int(te.Waited.Round(time.Second) / time.Second)
+	if te.Dead {
+		body["error"] = fmt.Sprintf("等了 %d 秒，主机没有回应，而且已经 %d 秒没收到它的任何数据：它的网络连接多半已经中断"+
+			"（手机常见于网络切换、VPN / 代理重连或省电限制）。稍后重试；一直这样请检查设备的网络", waited, int(te.Link.Quiet/time.Second))
+		body["link"] = "quiet"
+	} else {
+		body["error"] = fmt.Sprintf("等了 %d 秒，主机的连接还正常，但它没有回应新建会话的请求（可能正忙，或设备上创建会话很慢）。稍后重试", waited)
+		body["link"] = "slow"
+	}
+	return body
 }
 
 type ticketRequest struct {

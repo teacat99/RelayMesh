@@ -138,3 +138,111 @@ func TestMultistageServerBinaryCrossCompilesToTarget(t *testing.T) {
 		t.Errorf("GOARCH 不能出现在 go run ./cmd/agentrev 之前，否则算指纹的程序会被编成目标架构、在构建机上跑不起来: %s", build)
 	}
 }
+
+// TestMultistageSDKShimIsOptInAndNeverWindows 守住「垫片不进公开发行物」这条边界（#384 二期，用户批准的范围）。
+//
+// 垫片（cmd/relaymesh-sdk-agent，Cursor SDK 启动器）放进镜像的 agent-dist，由 Hub 的 /sdk/cursor/ 分发。
+// 但它不随公开发行物分发：公开仓库的 CI、publish-docker.sh、release-gate.sh 构建出来的镜像必须与以前完全一样。
+// 所以 Dockerfile.multistage 里它由构建参数 WITH_SDK_SHIM 控制、默认关闭，只有私有部署脚本 deploy-direct.sh 显式打开；
+// 垫片没有 Windows 版，Windows 那一路也不能构建它（否则整个镜像构建会在 Windows 目标上失败）。
+func TestMultistageSDKShimIsOptInAndNeverWindows(t *testing.T) {
+	st := multistageStages(t)["agent-builder"]
+
+	shimRuns := 0
+	for _, in := range st.ins {
+		fields := strings.Fields(in)
+		if len(fields) >= 2 && strings.EqualFold(fields[0], "ARG") && strings.HasPrefix(fields[1], "WITH_SDK_SHIM") && fields[1] != "WITH_SDK_SHIM=0" {
+			t.Errorf("WITH_SDK_SHIM 的默认值必须是 0（公开构建不带垫片）: %s", in)
+		}
+		if !strings.Contains(in, "./cmd/relaymesh-sdk-agent") {
+			continue
+		}
+		shimRuns++
+		build := strings.Index(in, "./cmd/relaymesh-sdk-agent")
+		guard := strings.Index(in, `[ "${WITH_SDK_SHIM}" = "1" ]`)
+		if guard < 0 || guard > build {
+			t.Errorf("编译垫片必须放在 [ \"${WITH_SDK_SHIM}\" = \"1\" ] 之下（默认不构建）: %s", in)
+		}
+		// 守卫条件与垫片的 go build 在同一个 if 里，且排除 Windows。
+		ifBlock := in[guard:build]
+		if !strings.Contains(ifBlock, `[ "${os}" != "windows" ]`) {
+			t.Errorf("垫片没有 Windows 版，编译前必须排除 Windows: %s", ifBlock)
+		}
+		if !strings.Contains(ifBlock, "go build") {
+			t.Errorf("垫片的 go build 应紧跟守卫: %s", ifBlock)
+		}
+		if strings.Contains(ifBlock, "; fi") {
+			t.Errorf("守卫与垫片的 go build 之间不能已经结束了 if（守卫没有罩住编译）: %s", ifBlock)
+		}
+		if !strings.Contains(in, `-o "/out/relaymesh-sdk-agent-${os}-${arch}"`) {
+			t.Errorf("垫片产物的名字必须是 /out/relaymesh-sdk-agent-${os}-${arch}（无扩展名，与 internal/installer 的白名单一致）: %s", in)
+		}
+		if strings.Contains(in, "relaymesh-sdk-agent-${os}-${arch}${ext}") {
+			t.Errorf("垫片没有 .exe 变体: %s", in)
+		}
+	}
+	if shimRuns != 1 {
+		t.Errorf("agent-builder 里应恰有一条指令编译垫片，实际 %d 条", shimRuns)
+	}
+	// 别的阶段不能偷偷构建 / 拷贝垫片。
+	for name, other := range multistageStages(t) {
+		if name == "agent-builder" {
+			continue
+		}
+		for _, in := range other.ins {
+			if strings.Contains(in, "relaymesh-sdk-agent") {
+				t.Errorf("阶段 %s 不该提到垫片（它只在 agent-builder 里按参数构建，随 /out 整体拷贝）: %s", name, in)
+			}
+		}
+	}
+}
+
+// TestSDKShimStaysOutOfPublicBuildPaths 保证公开构建路径上没有任何东西打开 WITH_SDK_SHIM，也没有别的 Dockerfile 带垫片；
+// 只有私有部署脚本显式传 1。
+func TestSDKShimStaysOutOfPublicBuildPaths(t *testing.T) {
+	root, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := func(rel string) (string, bool) {
+		b, err := os.ReadFile(filepath.Join(root, rel))
+		if err != nil {
+			return "", false
+		}
+		return string(b), true
+	}
+	if _, ok := read("go.mod"); !ok {
+		t.Skip("找不到仓库根目录，跳过")
+	}
+	// 公开构建路径：这些文件里都不能出现 WITH_SDK_SHIM 或垫片。
+	for _, rel := range []string{
+		"Dockerfile", "Dockerfile.agent",
+		".github/workflows/docker-publish.yml", ".github/workflows/docker-publish-agent.yml",
+		".github/workflows/release-binaries.yml", ".github/workflows/ci.yml", ".github/workflows/sync-public-release.yml",
+		"scripts/publish-docker.sh", "scripts/release-gate.sh",
+	} {
+		body, ok := read(rel)
+		if !ok {
+			continue
+		}
+		for _, banned := range []string{"WITH_SDK_SHIM", "relaymesh-sdk-agent"} {
+			if strings.Contains(body, banned) {
+				t.Errorf("%s 不该出现 %q：垫片不随公开发行物分发，公开构建路径必须保持原样", rel, banned)
+			}
+		}
+	}
+	// 私有部署脚本显式打开，且只接受 0 / 1（拼错不能悄悄变成「没带垫片」）。
+	deploy, ok := read("scripts/deploy-direct.sh")
+	if !ok {
+		t.Skip("没有 scripts/deploy-direct.sh（公开仓库不含 scripts/），跳过")
+	}
+	if !strings.Contains(deploy, `--build-arg WITH_SDK_SHIM="${WITH_SDK_SHIM}"`) {
+		t.Error("deploy-direct.sh 应把 WITH_SDK_SHIM 传给 docker build")
+	}
+	if !strings.Contains(deploy, `WITH_SDK_SHIM="${RELAYMESH_WITH_SDK_SHIM:-1}"`) {
+		t.Error("deploy-direct.sh 默认应带垫片（RELAYMESH_WITH_SDK_SHIM 默认 1）")
+	}
+	if !strings.Contains(deploy, "0|1)") {
+		t.Error("deploy-direct.sh 应校验 RELAYMESH_WITH_SDK_SHIM 只能是 0 或 1")
+	}
+}

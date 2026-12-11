@@ -17,6 +17,7 @@ import (
 	"github.com/teacat99/RelayMesh/v2/internal/notify"
 	"github.com/teacat99/RelayMesh/v2/internal/ntfy"
 	"github.com/teacat99/RelayMesh/v2/internal/oauth"
+	"github.com/teacat99/RelayMesh/v2/internal/sdkshimdist"
 	"github.com/teacat99/RelayMesh/v2/internal/store"
 	"github.com/teacat99/RelayMesh/v2/internal/terminal"
 )
@@ -35,6 +36,7 @@ type Server struct {
 	notifier        *gateNotifier     // 统一通知闸的接线层（见 notify_gate.go）
 	exceptions      *exceptionWatcher // 「异常」推送的发现端（见 ntfy_exceptions.go）
 	boardRemind     *boardReminder    // 「指派久无人接」一次性提醒的发现端（见 board_remind.go）
+	capsuleRemind   *capsuleReminder  // 恢复胶囊提醒里「给用户看的」黄条与 ntfy 渠道的发现端（见 capsule_remind.go）
 	branchEsc       *branchEscalator  // 分支请示超时升级的发现端（见 branch_escalate.go）
 
 	// 任务清单的后台整理（见 work_items_maintenance.go）
@@ -228,7 +230,8 @@ func NewServer(cfg *config.Config, st *store.Store, staticFS fs.FS) *Server {
 	// Auth APIs
 	authGroup := engine.Group("/api/v1/auth")
 	{
-		authGroup.POST("/login", auth.Login)
+		// 登录请求体上限 4 KiB：匿名入口不该让对端用超大请求体占住连接与内存（#366）。
+		authGroup.POST("/login", limitRequestBody(loginBodyMax), auth.Login)
 		authGroup.GET("/status", auth.Status)
 	}
 
@@ -239,6 +242,11 @@ func NewServer(cfg *config.Config, st *store.Store, staticFS fs.FS) *Server {
 	engine.GET(cursorhook.InstallPs1Path, handler.ServeHookInstallPs1)
 	engine.GET(cursorhook.HookBinPrefix+":name", handler.ServeHookBinary)
 	engine.HEAD(cursorhook.HookBinPrefix+":name", handler.ServeHookBinary)
+	// Cursor SDK 垫片（relaymesh-sdk-agent）的安装入口：同样公开只读、不含密钥，限流与 hook 共用；
+	// 垫片不进公开发行物，Hub 没带垫片时这些路由给 404（脚本据此说明），不会回退到别处。
+	engine.GET(sdkshimdist.InstallShPath, handler.ServeSDKShimInstallSh)
+	engine.GET(sdkshimdist.BinPrefix+":name", handler.ServeSDKShimBinary)
+	engine.HEAD(sdkshimdist.BinPrefix+":name", handler.ServeSDKShimBinary)
 
 	// Public / Unauthenticated APIs
 	publicV1 := engine.Group("/api/v1")
@@ -254,6 +262,14 @@ func NewServer(cfg *config.Config, st *store.Store, staticFS fs.FS) *Server {
 	// Protected / Business APIs
 	v1 := engine.Group("/api/v1")
 	v1.Use(auth.Middleware())
+	// 重接口分道（#350）：只对白名单里的重 GET 限并发 + 排队合并 + 过载减载，其它请求原样放行；必须在鉴权之后（未登录的请求不占槽位）。
+	lane := NewLane(LaneConfigFromEnv(st.ReadPool().Conns))
+	lane.SetPoolStatsReporter(func() string { return poolStatsLine(st.PoolStats()) })
+	handler.lane = lane
+	// 合并请求（open_bundle.go）：包里的每一项都走一遍整个引擎；这里拿到的是同一个引擎指针，之后注册的路由也都看得见
+	handler.bundleEngine = engine
+	v1.Use(lane.Middleware())
+	log.Printf("[lane] 重接口分道：%s，上限 %d，排队上限 %.0f 秒（环境变量 %s=off 关闭）", laneState(lane.Config().Enabled), lane.Config().Slots, lane.Config().WaitMax.Seconds(), HeavyLaneEnv)
 	{
 		// Feedback Sessions
 		v1.GET("/sessions/current", handler.GetCurrentSession)
@@ -296,16 +312,23 @@ func NewServer(cfg *config.Config, st *store.Store, staticFS fs.FS) *Server {
 		v1.GET("/diag/page-reports", handler.ListPageDiagReports)
 		// 诊断面板的服务端状态与「接收浏览器自报崩溃」开关（#290）；浏览器自己投递崩溃通知的入口是下面 publicV1 里的匿名只写入口
 		v1.GET("/diag/config", handler.GetDiagConfig)
+		// 运行时压力的只读快照：重接口分道统计与两个数据库连接池的等待情况（#350）
+		v1.GET("/diag/runtime", handler.GetDiagRuntime)
 		v1.PUT("/diag/config", handler.PutDiagConfig)
 
 		// 分支会话（#236）：全部关系、会话页的分支消息流、开放范围与抄送设置、结束分支
 		v1.GET("/branches", handler.ListBranches)
 		v1.GET("/workflows/:workflow_id/branch-feed", handler.GetBranchFeed)
+		v1.GET("/workflows/:workflow_id/branch-feed/messages/:message_id", handler.GetBranchFeedMessage)
 		v1.PUT("/workflows/:workflow_id/branch", handler.UpdateBranch)
 		v1.POST("/workflows/:workflow_id/branch/close", handler.CloseBranch)
 		// 会话参数（#236 P3）：主会话改过的参数记录与用户撤销；放宽授权要终端解锁（见 branch_params.go）
 		v1.GET("/workflows/:workflow_id/branch/params-events", handler.ListBranchParamEvents)
 		v1.POST("/workflows/:workflow_id/branch/params-events/:event_id/revert", handler.RevertBranchParamEvent)
+		// 分支任务板模式（#379）：继承主会话的板 / 独立板；预检只读，切换在一个事务里复查并执行（合并 / 删除只对网页开放，见 board_mode.go）
+		v1.GET("/workflows/:workflow_id/board-mode", handler.GetBoardMode)
+		v1.GET("/workflows/:workflow_id/board-mode/preview", handler.PreviewBoardMode)
+		v1.PUT("/workflows/:workflow_id/board-mode", handler.SetBoardMode)
 		// 决策路由（#236 P2）：升级时限与 L2 兜底开关
 		v1.GET("/branch/prefs", handler.GetBranchPrefs)
 		v1.PUT("/branch/prefs", handler.UpdateBranchPrefs)
@@ -316,9 +339,12 @@ func NewServer(cfg *config.Config, st *store.Store, staticFS fs.FS) *Server {
 		v1.POST("/workflows/:workflow_id/append", handler.AppendWorkflowFeedback)
 		v1.GET("/workflows/:workflow_id/queued", handler.ListQueuedFeedbacks)
 		v1.POST("/feedbacks/queued/:id/revoke", handler.RevokeQueuedFeedback)
+		v1.POST("/feedbacks/queued/:id/requeue", handler.RequeueQueuedFeedback) // 已过期、没被读到的追加重新排队（Q257 c）
 
 		// 追加指令收件箱：每条追加的状态、智能体最近一次交互，以及手动开关
 		v1.GET("/workflows/:workflow_id/inbox", handler.GetWorkflowInbox)
+		// 会话切换的合并请求（#365 三期 S9）：把这个工作流的几个小接口打成一个包；不是重 GET（见 open_bundle.go 与 lane.go）
+		v1.GET("/workflows/:workflow_id/open-bundle", handler.GetOpenBundle)
 		v1.GET("/inbox/config", handler.GetInboxConfig)
 		v1.PUT("/inbox/config", handler.UpdateInboxConfig)
 
@@ -347,17 +373,20 @@ func NewServer(cfg *config.Config, st *store.Store, staticFS fs.FS) *Server {
 		v1.GET("/workflows/:workflow_id/async-mode", handler.GetAsyncMode)
 		v1.PUT("/workflows/:workflow_id/async-mode", handler.UpdateAsyncMode)
 		v1.POST("/workflows/:workflow_id/async-mode/release-gate", handler.ReleaseGate)
-		v1.POST("/workflows/:workflow_id/reply-window", handler.ReplyWindow)
 		v1.GET("/workflows/:workflow_id/prompts", handler.GetWorkflowPrompts)
 		v1.PUT("/workflows/:workflow_id/prompts", handler.UpdateWorkflowPrompts)
 		v1.POST("/workflows/:workflow_id/prompts/preview", handler.PreviewWorkflowPrompts)
 		v1.POST("/workflows/:workflow_id/prompts/restore", handler.RestoreWorkflowPrompts)
+		v1.POST("/workflows/:workflow_id/prompts/auth/preview", handler.PreviewWorkflowAuth)
+		v1.POST("/workflows/:workflow_id/prompts/auth/restore", handler.RestoreWorkflowAuth)
 		v1.GET("/wake-prompts/defaults", handler.GetWakePromptDefaults)
 		v1.POST("/wake-prompts/preview", handler.PreviewWakePrompt)
+		v1.GET("/async-mode/preview", handler.AsyncModePreview)
 		v1.GET("/auth-profiles", handler.ListAuthProfiles)
 		v1.POST("/auth-profiles", handler.CreateAuthProfile)
 		v1.PUT("/auth-profiles/:id", handler.UpdateAuthProfile)
 		v1.POST("/auth-profiles/:id/default", handler.SetDefaultAuthProfile)
+		v1.POST("/auth-profiles/:id/factory", handler.ResetAuthProfileRules)
 		v1.DELETE("/auth-profiles/:id", handler.DeleteAuthProfile)
 
 		// Workflow Drafts (数据库级草稿持久化与跨设备同步)
@@ -377,6 +406,8 @@ func NewServer(cfg *config.Config, st *store.Store, staticFS fs.FS) *Server {
 		// System Settings
 		v1.GET("/settings", handler.GetSettings)
 		v1.PUT("/settings", handler.UpdateSettings)
+		// 升级前置门（#341）：这个安装有没有部署前置门、「升级期间请求最多等待」现在生效的秒数
+		v1.GET("/upgrade-front", handler.GetUpgradeFront)
 
 		// 全文检索（#266）：六类内容一起搜；状态与开关
 		v1.GET("/search", handler.Search)
@@ -421,6 +452,14 @@ func NewServer(cfg *config.Config, st *store.Store, staticFS fs.FS) *Server {
 		v1.PUT("/notify/prefs", handler.UpdateNotifyPrefs)
 		v1.PUT("/notify/conversations", handler.SetNotifyConversation)
 		v1.DELETE("/notify/conversations", handler.ResetNotifyConversation)
+
+		// 恢复胶囊主动提醒（#348）：设置页的实时清单（重 GET）、会话页黄条的判定 / 稍后提醒 / 提醒智能体、按工作流的覆盖
+		v1.GET("/capsule-reminders", handler.ListCapsuleReminders)
+		v1.GET("/workflows/:workflow_id/capsule-reminder", handler.GetCapsuleReminder)
+		v1.POST("/workflows/:workflow_id/capsule-reminder/snooze", handler.SnoozeCapsuleReminder)
+		v1.POST("/workflows/:workflow_id/capsule-reminder/nudge", handler.NudgeCapsuleReminder)
+		v1.PUT("/workflows/:workflow_id/capsule-reminder/override", handler.PutCapsuleOverride)
+		v1.DELETE("/workflows/:workflow_id/capsule-reminder/override", handler.DeleteCapsuleOverride)
 
 		// 侧栏会话的手动顺序（#318）：存在服务器上，多设备一致；整表替换 + 乐观并发（base_version），变更后广播 sidebar_order_updated
 		v1.GET("/ui/sidebar-order", handler.GetSidebarOrder)
@@ -569,9 +608,9 @@ func NewServer(cfg *config.Config, st *store.Store, staticFS fs.FS) *Server {
 				c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
 				return
 			}
-			// /.well-known/ 与 /hooks/ 下没匹配到的路径（含 %2f 之类畸形写法）一律干净的 404，
+			// /.well-known/、/hooks/ 与 /sdk/cursor/（垫片的安装入口）下没匹配到的路径（含 %2f 之类畸形写法）一律干净的 404，
 			// 不要落到 SPA 兜底页上返回 200 text/html。
-			if strings.HasPrefix(path, "/.well-known/") || strings.HasPrefix(path, "/hooks/") {
+			if strings.HasPrefix(path, "/.well-known/") || strings.HasPrefix(path, "/hooks/") || strings.HasPrefix(path, "/sdk/cursor/") {
 				c.JSON(http.StatusNotFound, gin.H{"error": "not_found"})
 				return
 			}
@@ -621,12 +660,16 @@ func NewServer(cfg *config.Config, st *store.Store, staticFS fs.FS) *Server {
 		notifier:        gateNotify,
 		exceptions:      exceptions,
 		boardRemind:     newBoardReminder(st, gateNotify, cfg.BoardStaleUnitMs),
+		capsuleRemind:   newCapsuleReminder(st, gateNotify, broker, cfg.CapsuleScanMs),
 		branchEsc:       newBranchEscalator(st, cfg.BranchEscalateUnitMs, handler.notifyEscalatedAsks),
 	}
 }
 
 // Start 启动需要后台协程的组件（终端总闸监视与周期清理）。应在开始接受连接之前调用；重复调用无副作用。
 func (s *Server) Start() {
+	// 升级前置门（#341）：先把设置里的等待时长写进前置门读取的小文件（没部署前置门时什么都不做）。
+	// 放在最前面、早于开始接受连接：前置门每 2 秒读一次这个文件，Hub 重启后它读到的永远是当前设置。
+	s.handler.syncFrontConfigLogged(context.Background())
 	if s.terminal != nil {
 		s.terminal.Start()
 	}
@@ -642,6 +685,7 @@ func (s *Server) Start() {
 		s.exceptions.start()
 	}
 	s.boardRemind.start()
+	s.capsuleRemind.start()
 	s.branchEsc.start()
 }
 
@@ -665,6 +709,7 @@ func (s *Server) Shutdown(ctx context.Context) {
 		s.exceptions.stop()
 	}
 	s.boardRemind.stop()
+	s.capsuleRemind.stop()
 	s.branchEsc.stop()
 	s.ntfy.Stop()
 	if s.broker != nil {

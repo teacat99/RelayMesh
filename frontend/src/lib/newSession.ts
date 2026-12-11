@@ -7,7 +7,7 @@
 // 占位会话的识别：会话编号以 sess-web- 开头（与服务端 store.WebPlaceholderSessionPrefix 一致）。
 
 import type { CreateWorkflowApplied, CreateWorkflowRequest, CreateWorkflowWarning } from '../api/client'
-import type { FeedbackSession } from '../api/types'
+import type { FeedbackSession, WorkflowRelease } from '../api/types'
 import { AWAITING_AGENT_ROUND } from './sessionStatus'
 import { RESIDENT_TEMPLATES, templateText, type PromptTemplateOverrides, type ResidentTemplateId } from './residentPrompt'
 
@@ -228,15 +228,30 @@ export function phaseLabel(id: string): string {
   return NEW_SESSION_PHASES.find(p => p.id === id)?.label ?? id
 }
 
-/** 建好之后给用户看的「实际生效了什么」：服务端 applied 里有几项就几行，一项也没有就是空数组。 */
-export function appliedLines(applied: CreateWorkflowApplied | undefined | null): string[] {
-  if (!applied) return []
+/**
+ * 编号懒释放（#322）：给定的编号上原来有一条已归档的会话，建会话时已把它整体移走——告诉用户它去了哪里、数据没丢、怎么找回。
+ * 没有这回事（released 为空）返回空串。
+ */
+export function releasedLine(released: WorkflowRelease | undefined | null): string {
+  if (!released) return ''
+  const rounds = released.rounds > 1 ? `（${released.rounds} 轮）` : ''
+  return `编号「${released.workflow_id}」原来是一条已归档的会话${rounds}，已移到「${released.moved_to}」：数据都在，归档库里仍可查看、取消归档`
+}
+
+/**
+ * 建好之后给用户看的「实际生效了什么」：服务端 applied 里有几项就几行，一项也没有就是空数组；
+ * 编号上原来的已归档会话被移走了（released），在最后多一行说明。
+ */
+export function appliedLines(applied: CreateWorkflowApplied | undefined | null, released?: WorkflowRelease | null): string[] {
   const lines: string[] = []
+  const note = releasedLine(released)
+  if (!applied) return note ? [note] : []
   if (applied.phase) lines.push(`起始阶段：${phaseLabel(applied.phase)}`)
   if (applied.first_message) lines.push('首条指令已排进收件箱，智能体接入后会读到')
   if (applied.project_directory) lines.push(`项目目录：${applied.project_directory}（已绑定：智能体第一次汇报必须带这个目录，换目录会被拒绝）`)
   if (applied.host_name) lines.push(`主机：${applied.host_name}`)
   if (applied.resident) lines.push(`常驻规则：已套用（${applied.resident} 字），智能体每次回执都会带上它；可在会话输入区的「常驻」里修改`)
+  if (note) lines.push(note)
   return lines
 }
 

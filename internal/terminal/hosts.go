@@ -31,7 +31,11 @@ type HostView struct {
 	Arch         string `json:"arch"`
 	AgentVersion string `json:"agent_version"`
 	// AgentRev 是主机上 Agent 的「Agent 侧代码指纹」（空 = 旧版本 / 非发布构建）。版本号跟着整个仓库的构建走，指纹只在 Agent 代码真的变了才变。
-	AgentRev   string                  `json:"agent_rev,omitempty"`
+	AgentRev string `json:"agent_rev,omitempty"`
+	// Env 是主机上 Agent 的运行环境（android = 跑在 Android App 里；空 = 普通进程），Prov 是 Android 上的权限提供者（native / shizuku / su）。
+	// Android 的 Agent 由 App 自己更新（没有 Web 一键升级与升级窗口），界面据此换一套提示（#355）。
+	Env        string                  `json:"env,omitempty"`
+	Prov       string                  `json:"prov,omitempty"`
 	Privilege  string                  `json:"privilege"`
 	LastIP     string                  `json:"last_ip"`
 	LastSeenAt *time.Time              `json:"last_seen_at,omitempty"`
@@ -51,6 +55,9 @@ type HostView struct {
 	// DefaultForNewModels 是这台主机对「新建模型授权」的默认态：allow（新建令牌时预先授予，新增主机时授予现有令牌）/ deny（默认）。
 	// 只是预填规则：令牌能否使用主机始终只看令牌自己的主机名单。
 	DefaultForNewModels string `json:"default_for_new_models"`
+	// ModelTokens 只对临时主机有值：被授权使用这台临时主机的模型令牌（凭据 ID，升序）。授权只放在内存里（#352），随主机一起消失；
+	// 持久主机的授权写在令牌自己的主机名单里（界面按令牌的 terminal_hosts 算），这里恒为空。
+	ModelTokens []uint `json:"model_tokens,omitempty"`
 	// Holder 是会话守护进程的状态；nil 表示 Agent 没有报告（旧版本，会话随 Agent 进程结束）。
 	Holder        *HolderView `json:"holder,omitempty"`
 	DuplicateName bool        `json:"duplicate_name,omitempty"` // 与其他主机同名，请以机器码为准
@@ -89,8 +96,14 @@ type HostView struct {
 	// AutoWindow 是静默自动升级允许开始的时间段（主机本地时间，HH:MM-HH:MM，可跨午夜），只在 AutoUpgrade == "silent" 且设了时间段时有。
 	// 仅供界面展示：是否允许升级由 Agent 在本机判断，Hub 的裁决不看它。
 	AutoWindow string `json:"auto_window,omitempty"`
+	// AutoUpgradeRemote 为 true 表示这台主机的 Agent 接受 Hub 远程设置自动升级的模式（#362）：界面据此提供「设为 关 / 提示 / 静默」；
+	// 否则（旧版本 / 前台运行 / 系统暂不支持）只给「到主机上执行的命令」。
+	AutoUpgradeRemote bool `json:"auto_upgrade_remote,omitempty"`
 	// AutoGrant 是这台主机最近一次静默升级请求得到的裁决（批准 / 没有签名 / 主机忙 …）；还没请求过则没有，Agent 重连后重新来过。
 	AutoGrant *AutoGrantView `json:"auto_grant,omitempty"`
+	// LogRead 是在线 Agent 声明的「设备日志读取」能力（#427）：空 = 不提供（旧版本、桌面主机）；off = 提供但设备所有者没有在本机允许；on = 已允许。
+	// 只是提示：每次读取 Agent 仍重读本机开关，是否被拒绝以 Agent 的应答为准。
+	LogRead string `json:"log_read,omitempty"`
 }
 
 // PendingView 是发现列表中的待启用主机。
@@ -100,6 +113,8 @@ type PendingView struct {
 	OS            string    `json:"os"`
 	Arch          string    `json:"arch"`
 	AgentVersion  string    `json:"agent_version"`
+	Env           string    `json:"env,omitempty"`  // 运行环境（android = 跑在 Android App 里）：管理员核对机器码时多一条线索（#355）
+	Prov          string    `json:"prov,omitempty"` // Android 上的权限提供者（native / shizuku / su）
 	Privilege     string    `json:"privilege"`
 	Kind          string    `json:"kind"` // persistent | temporary
 	IP            string    `json:"ip"`
@@ -156,6 +171,8 @@ func (h *Hub) listHosts(ctx context.Context) ([]HostView, []PendingView, error) 
 			Arch:         r.Arch,
 			AgentVersion: r.AgentVersion,
 			AgentRev:     r.AgentRev,
+			Env:          r.Env,
+			Prov:         r.Prov,
 			Privilege:    r.Privilege,
 			LastIP:       r.LastIP,
 			LastSeenAt:   r.LastSeenAt,
@@ -192,6 +209,7 @@ func (h *Hub) listHosts(ctx context.Context) ([]HostView, []PendingView, error) 
 	}
 	for _, t := range h.temps.snapshot(now) {
 		seen, enabled := t.LastSeen, t.EnabledAt
+		allowModel, execMode, modelPaused := t.Model.snapshot()
 		v := HostView{
 			MachineCode:  t.Code,
 			Remark:       t.Remark,
@@ -202,12 +220,20 @@ func (h *Hub) listHosts(ctx context.Context) ([]HostView, []PendingView, error) 
 			Arch:         t.Meta.Arch,
 			AgentVersion: t.Meta.Ver,
 			AgentRev:     t.Meta.Rev,
+			Env:          t.Meta.Env,
+			Prov:         t.Meta.Prov,
 			Privilege:    t.Meta.Priv,
 			LastIP:       t.IP,
 			LastSeenAt:   &seen,
 			EnabledAt:    &enabled,
 			Sessions:     []termproto.SessionInfo{},
 			RecServerOff: h.opts.RecordOff,
+			// 模型访问（#352）：设置与令牌授权都只放内存，随这台临时主机一起消失；默认关。
+			AllowModel:   allowModel,
+			ExecMode:     execMode,
+			ModelPaused:  modelPaused,
+			ModelRunning: h.exec.ActiveOnHost(t.Code),
+			ModelTokens:  t.Model.tokenIDs(),
 			Kind:         model.HostKindAgent,
 
 			DefaultForNewModels: model.HostDefaultDeny,
@@ -225,6 +251,8 @@ func (h *Hub) listHosts(ctx context.Context) ([]HostView, []PendingView, error) 
 			OS:           e.Meta.OS,
 			Arch:         e.Meta.Arch,
 			AgentVersion: e.Meta.Ver,
+			Env:          e.Meta.Env,
+			Prov:         e.Meta.Prov,
 			Privilege:    e.Meta.Priv,
 			Kind:         e.Meta.Kind,
 			IP:           e.IP,
@@ -280,8 +308,10 @@ func (h *Hub) fillOnline(v *HostView) {
 		v.LastUpgrade = a.meta.LastUpgrade
 		v.AutoUpgrade = a.meta.AutoUpgrade
 		v.AutoWindow = a.meta.AutoWindow
+		v.AutoUpgradeRemote = a.meta.AutoUpgradeRemote == termproto.AutoUpgradeRemoteAllowed
 		v.AutoCheck = a.autoCheckView()
 		v.AutoGrant = a.autoGrantView()
+		v.LogRead = a.meta.LogRead
 		v.Sessions = a.sessionList()
 		v.Holder = a.holderView()
 		// 在线时以本次握手的自报信息为准（主机可能改了名）。
@@ -369,6 +399,8 @@ func (h *Hub) enableHost(ctx context.Context, code, remark, defaultModels, actor
 				Arch:         e.Meta.Arch,
 				AgentVersion: e.Meta.Ver,
 				AgentRev:     e.Meta.Rev,
+				Env:          e.Meta.Env,
+				Prov:         e.Meta.Prov,
 				Privilege:    e.Meta.Priv,
 				LastIP:       e.IP,
 				LastSeenAt:   &now,
@@ -477,6 +509,8 @@ func (h *Hub) ignoreHost(ctx context.Context, code, actor, ip string) error {
 			Arch:         e.Meta.Arch,
 			AgentVersion: e.Meta.Ver,
 			AgentRev:     e.Meta.Rev,
+			Env:          e.Meta.Env,
+			Prov:         e.Meta.Prov,
 			Privilege:    e.Meta.Priv,
 			LastIP:       e.IP,
 			LastSeenAt:   &now,
@@ -563,7 +597,8 @@ func (h *Hub) requestUninstall(code string) UninstallOutcome {
 	if !a.meta.Uninstall {
 		return UninstallUnsupported
 	}
-	// 主机已经被删除，留着身份文件没有意义：一并清除（终端录像与命令输出仍留在设备上，由主机所有者自行处理）。
+	// 主机已经被删除，留着身份文件没有意义：一并清除。新版 Agent 的 purge 还会连终端录像、命令输出与各项设置一起删
+	// （#343 Q279）；版本较旧的 Agent 只删服务与身份，录像与命令输出仍留在设备上，由主机所有者自行处理。
 	if err := a.writeJSON(termproto.Uninstall{T: termproto.TUninstall, Purge: true}); err != nil {
 		log.Printf("[terminal] 向 %s 下发卸载请求失败: %v", code, err)
 		return UninstallFailed

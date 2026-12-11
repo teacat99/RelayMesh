@@ -1,10 +1,12 @@
 import axios from 'axios'
 import type { CheckpointView } from '../lib/anchor'
 import type { BranchBrief } from './branches'
-import type { FeedbackSession, SessionBody, TaskSummary, TaskDetail, Report, Feedback, SessionImage, WorkflowDraft, TaskStage, Segment, WaitPolicy, WorkflowInbox, InboxConfig, InboxConfigView } from './types'
+import type { FeedbackSession, SessionBody, TaskSummary, TaskDetail, Report, Feedback, SessionImage, WorkflowDraft, TaskStage, Segment, WaitPolicy, WorkflowInbox, InboxConfig, InboxConfigView, QueuedFeedback, WorkflowRelease, UpgradeFrontInfo } from './types'
 import { perfRecordRequest } from '../utils/perf'
 import { sendWithDraftImages, type WireImages } from '../utils/draftImageWire'
 import { netIdle } from '../utils/netActivity'
+import { installResilience } from './resilience'
+import { installOpenBundle } from './openBundle'
 
 export const api = axios.create({
   baseURL: '/api/v1',
@@ -13,6 +15,13 @@ export const api = axios.create({
     'Content-Type': 'application/json'
   }
 })
+
+// 重 GET 的抗压层（#350）：退避重试、并发上限、在途合并，包在适配器上，下面的拦截器与各调用方感觉不到；详见 ./resilience.ts
+export const apiResilience = installResilience(api)
+
+// 会话切换的合并请求（#365 三期 S9）：同一个窗口里同一个工作流的小 GET 打成一个包；装在抗压层外面——单独发出的请求与失败回退的请求都交给抗压层。
+// 失败一律回退、有断路器与灰度开关（localStorage relaymesh_open_bundle=0 关闭）；详见 ./openBundle.ts 与服务端 internal/api/open_bundle.go
+export const apiBundle = installOpenBundle(api)
 
 // 在途请求计数（#186）：首屏安静之后才开始预取懒加载块，免得慢网络上抢首屏数据的带宽。每个 begin 对应恰好一次 end（成功、失败、取消都会走响应拦截器）。
 api.interceptors.request.use(config => {
@@ -134,10 +143,11 @@ export const sessionsApi = {
   /**
    * 工作流的会话整表。light（#169 第二期）：较早的行只带首行预览并标 body_omitted，正文用 getWorkflowSessionBodies 按需补；
    * 不传时与以前一致（每一行都带完整正文，经典视图用）。tail 只给测试 / 特殊调用方用：保留正文的最近轮数，缺省由服务端按字节预算定。
+   * light = 2（#353）：只有最新的若干行与最新的若干轮带正文，其余（含各个间隙里的通知）都是轻量行；预览视图的间隙窗口开着时用它。
    */
-  async getWorkflowSessions(workflowId: string, opts: { light?: boolean; tail?: number } = {}): Promise<{ sessions: FeedbackSession[] }> {
+  async getWorkflowSessions(workflowId: string, opts: { light?: boolean | 1 | 2; tail?: number } = {}): Promise<{ sessions: FeedbackSession[] }> {
     const params: Record<string, string | number> = {}
-    if (opts.light) params.light = 1
+    if (opts.light) params.light = opts.light === 2 ? 2 : 1
     if (opts.light && opts.tail && opts.tail > 0) params.tail = opts.tail
     const res = await api.get(`/workflows/${encodeURIComponent(workflowId)}/sessions`, { params })
     return res.data
@@ -187,14 +197,18 @@ export const sessionsApi = {
     return res.data
   },
 
-  async unarchive(id: string): Promise<{ status: string; session: FeedbackSession }> {
+  /**
+   * 取消归档。编号上有变化时（#322）带 notice（一句话说明，界面原样提示）：这条会话曾因为编号被新会话用掉而改名，
+   * 原编号空闲就整体改回（renamed_from 是改之前的编号）；原编号已被占用就用现在的编号恢复，不合并。workflow_id 是恢复后用的编号。
+   */
+  async unarchive(id: string): Promise<{ status: string; session: FeedbackSession; workflow_id?: string; notice?: string; renamed_from?: string }> {
     const res = await api.post(`/sessions/${encodeURIComponent(id)}/unarchive`)
     return res.data
   },
 
   /**
    * 确认「已收到」一条重点级进度通知（#275）。幂等：重复确认 changed = false、时间不变；只对重点通知有效（其余 400 not_key_notice）。
-   * 返回的会话带 acked_at 与整个工作流此刻待确认的条数（unacked_key_notices）。确认只是网页侧的记录，智能体不会收到任何通知。
+   * 返回的会话带 acked_at 与整个工作流此刻待确认的条数（unacked_key_notices）。确认是静默回执（#377）：不进收件箱，智能体在异步对话里的下一次工具调用才会读到一次，服务端随后广播带 ack_told_at 的 session_updated。
    */
   async ack(id: string): Promise<{ status: string; changed: boolean; session: FeedbackSession }> {
     const res = await api.post(`/sessions/${encodeURIComponent(id)}/ack`)
@@ -255,6 +269,12 @@ export const sessionsApi = {
     return res.data
   },
 
+  /** 把一条已过期、智能体始终没读到的追加复制成新的追加重新排队（Q257 c）；原来那条保持已过期。 */
+  async requeueQueued(queuedId: number): Promise<{ status: string; requeued: QueuedFeedback; from_id: number }> {
+    const res = await api.post(`/feedbacks/queued/${queuedId}/requeue`)
+    return res.data
+  },
+
   /** 追加指令收件箱：每条追加的状态、智能体最近一次交互、手动开关。 */
   async getInbox(workflowId: string): Promise<WorkflowInbox> {
     const res = await api.get(`/workflows/${encodeURIComponent(workflowId)}/inbox`)
@@ -266,7 +286,8 @@ export const sessionsApi = {
     return res.data
   },
 
-  async updateInboxConfig(patch: Partial<InboxConfig>): Promise<InboxConfigView> {
+  /** retention_hours：追加保留期（小时），0 = 永不过期，否则 1 ~ 2160（Q257 c）。 */
+  async updateInboxConfig(patch: Partial<InboxConfig> & { retention_hours?: number }): Promise<InboxConfigView> {
     const res = await api.put('/inbox/config', patch)
     return res.data
   }
@@ -323,6 +344,8 @@ export interface CreateWorkflowResult {
   warnings?: CreateWorkflowWarning[]
   /** 建的是分支会话（#236）时才有：刚建立的那条分支关系。 */
   branch?: BranchBrief
+  /** 给定的编号上原来有一条已归档的会话（#322）：已被整体移走（旧会话现在叫 moved_to），新会话用了这个编号。没有这回事时没有这个字段。 */
+  released?: WorkflowRelease
   /**
    * 建分支（#236 P3）：协作 / 托管含「改参数」与「启动」，要终端解锁；终端不可用时服务端不拒绝，
    * 而是把这两项压回关闭、其余照预设，并在这里列出被压回的项（params / launch）。没有压回时没有这个字段。
@@ -408,6 +431,12 @@ export const settingsApi = {
 
   async update(settings: Record<string, any>): Promise<{ status: string; settings: Record<string, any> }> {
     const res = await api.put('/settings', settings)
+    return res.data
+  },
+
+  /** 升级前置门的状态与当前生效的「升级期间请求最多等待」秒数（#341）。 */
+  async getUpgradeFront(): Promise<UpgradeFrontInfo> {
+    const res = await api.get('/upgrade-front')
     return res.data
   }
 }

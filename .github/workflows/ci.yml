@@ -28,9 +28,11 @@ jobs:
         run: go vet ./...
 
       # 每个包的默认超时是 10 分钟；internal/terminal 在 -race 下有近 600 个顺序执行的用例，
-      # 开发机（24 核）上就要 584 秒，托管 runner 更慢，所以显式放宽到 30 分钟（只防误判超时，不掩盖卡死：真卡住仍会在 30 分钟后失败）。
+      # 开发机（24 核）上就要 584 秒；internal/store 约 1100 个用例、每个都新建一份 SQLite 库，-race 下开发机上要 24～28 分钟
+      # （机器越忙越慢，量到过 27.7 分钟）。托管 runner 更慢，所以显式放宽到 45 分钟，给 30 分钟上限留不出的余量
+      # （只防误判超时，不掩盖卡死：真卡住仍会在 45 分钟后失败）。
       - name: go test（竞态检测）
-        run: go test ./... -race -count=1 -timeout 30m
+        run: go test ./... -race -count=1 -timeout 45m
 
       - name: Agent 五平台交叉编译
         run: |

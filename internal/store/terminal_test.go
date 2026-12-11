@@ -136,6 +136,82 @@ func TestTerminalHostStatusAndRemarkAndTouch(t *testing.T) {
 	}
 }
 
+// TouchTerminalHostSeenAt（#357）：只往前推「最后在线」，不往回改，不动别的列（连 updated_at 也不动）；主机不存在时报 ErrTerminalHostNotFound。
+func TestTouchTerminalHostSeenAtOnlyMovesForward(t *testing.T) {
+	ctx := context.Background()
+	st := newTerminalTestStore(t)
+	h := sampleHost("RM-5555-6666-7777-8888")
+	if err := st.SaveTerminalHost(ctx, h); err != nil {
+		t.Fatal(err)
+	}
+	// 全用整秒：不同驱动 / 写法对亚秒精度的保留不一样，这里只验证「往前 / 不往回」的逻辑。
+	base := time.Date(2026, 12, 2, 1, 34, 34, 0, time.FixedZone("CST", 8*3600))
+	if err := st.TouchTerminalHost(ctx, h.MachineCode, TerminalHostSeen{
+		Hostname: "box", OS: "debian", Arch: "arm64", AgentVersion: "1.7.0", Privilege: "root", IP: "10.0.0.9", At: base,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := st.GetTerminalHost(ctx, h.MachineCode)
+	if err != nil || before.LastSeenAt == nil {
+		t.Fatalf("握手之后应有最后在线时间: %+v %v", before, err)
+	}
+
+	// 往前推：只有 last_seen_at 变，其余列（含 updated_at）原样。
+	later := base.Add(2*time.Hour + 17*time.Second)
+	if err := st.TouchTerminalHostSeenAt(ctx, h.MachineCode, later); err != nil {
+		t.Fatal(err)
+	}
+	after, _ := st.GetTerminalHost(ctx, h.MachineCode)
+	if after.LastSeenAt == nil || !after.LastSeenAt.Equal(later) {
+		t.Fatalf("最后在线应推进到 %v，得到 %v", later, after.LastSeenAt)
+	}
+	if !after.UpdatedAt.Equal(before.UpdatedAt) || after.Hostname != before.Hostname || after.OS != before.OS || after.AgentVersion != before.AgentVersion ||
+		after.LastIP != before.LastIP || after.Status != before.Status || after.Remark != before.Remark {
+		t.Fatalf("只应改 last_seen_at：前 %+v 后 %+v", before, after)
+	}
+
+	// 不往回改：更早的时刻（含相等）一概不动。
+	for _, at := range []time.Time{base, later.Add(-time.Second), later} {
+		if err := st.TouchTerminalHostSeenAt(ctx, h.MachineCode, at); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := st.GetTerminalHost(ctx, h.MachineCode); got.LastSeenAt == nil || !got.LastSeenAt.Equal(later) {
+			t.Fatalf("更早的时刻 %v 不应把最后在线改回去：%v", at, got.LastSeenAt)
+		}
+	}
+
+	// 时区写法不同也按真实时刻比较（不是比文本）：UTC 写法的更早时刻不能覆盖 CST 写法的更晚时刻。
+	if err := st.TouchTerminalHostSeenAt(ctx, h.MachineCode, later.Add(-time.Minute).UTC()); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := st.GetTerminalHost(ctx, h.MachineCode); !got.LastSeenAt.Equal(later) {
+		t.Fatalf("按真实时刻比较，UTC 写法的更早时刻不应覆盖：%v", got.LastSeenAt)
+	}
+	if err := st.TouchTerminalHostSeenAt(ctx, h.MachineCode, later.Add(time.Minute).UTC()); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := st.GetTerminalHost(ctx, h.MachineCode); !got.LastSeenAt.Equal(later.Add(time.Minute)) {
+		t.Fatalf("UTC 写法的更晚时刻应推进：%v", got.LastSeenAt)
+	}
+
+	// 从没有最后在线时间的主机也能写（旧数据）。
+	empty := sampleHost("RM-9999-0000-1111-2222")
+	empty.LastSeenAt = nil
+	if err := st.SaveTerminalHost(ctx, empty); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.TouchTerminalHostSeenAt(ctx, empty.MachineCode, later); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := st.GetTerminalHost(ctx, empty.MachineCode); got.LastSeenAt == nil || !got.LastSeenAt.Equal(later) {
+		t.Fatalf("原来没有最后在线时间的主机应被写入：%v", got.LastSeenAt)
+	}
+
+	if err := st.TouchTerminalHostSeenAt(ctx, "RM-NOPE", later); !errors.Is(err, ErrTerminalHostNotFound) {
+		t.Fatalf("不存在应返回 ErrTerminalHostNotFound: %v", err)
+	}
+}
+
 func TestTerminalAuditAppendListPrune(t *testing.T) {
 	ctx := context.Background()
 	st := newTerminalTestStore(t)

@@ -162,7 +162,8 @@ func hasNoPreviousChats(preview string) bool {
 }
 
 // cliErrorText 把 CLI 的错误类别、错误码与消息写成一句中文。消息只有「Error」这类没有信息的词时不重复。
-func cliErrorText(kind, code, msg string) string {
+// product 是出错的程序叫什么（runProductName）：SDK 垫片的错误行与 CLI 同格式，但出错的不是 CLI。
+func cliErrorText(product, kind, code, msg string) string {
 	label := cliKindLabel[kind]
 	if label == "" {
 		label = kind
@@ -176,11 +177,28 @@ func cliErrorText(kind, code, msg string) string {
 	case code != "":
 		reason += "（" + code + "）"
 	}
-	text := fmt.Sprintf("Cursor CLI 报了「%s」的错误：%s", label, reason)
+	text := fmt.Sprintf("%s 报了「%s」的错误：%s", product, label, reason)
 	if m := strings.TrimSpace(msg); m != "" && !strings.EqualFold(m, "error") {
 		text += "：" + termproto.SanitizeText(m, 80)
 	}
 	return text
+}
+
+// sdkMemoryLimitCode 是 SDK 垫片的内存看门狗取消运行时打出的错误码（internal/sdkbridge 的 CodeMemoryLimit）。
+const sdkMemoryLimitCode = "local_memory_limit"
+
+// sdkMemoryDetailRe 从垫片的说明里取出常驻内存与上限两个数字：「桥进程组常驻内存 1728 MB，超过上限 1536 MB」。
+var sdkMemoryDetailRe = regexp.MustCompile(`常驻内存\s*(\d+)\s*MB[，,]\s*超过上限\s*(\d+)\s*MB`)
+
+// sdkMemoryLimitText 是「SDK 桥内存超过上限」的失败原因：发生了什么、为什么算可重试、常超怎么办。
+// 垫片自己的说明末尾写着「同样的任务大概率再超；可以用 RELAYMESH_SDK_RSS_LIMIT_MB 调高」——对 Hub 发起的运行，环境变量不是办法
+// （命令里明写了 --rss-limit-mb，盖过环境变量），要改的是预设里的「桥内存上限」，所以这里重写，不照抄。
+func sdkMemoryLimitText(msg string) string {
+	text := "Cursor SDK 报了「可重试」的错误：桥的内存超过了上限（local_memory_limit）"
+	if m := sdkMemoryDetailRe.FindStringSubmatch(msg); m != nil {
+		text += fmt.Sprintf("，桥进程组常驻内存 %s MB，超过上限 %s MB，垫片已取消这次运行", m[1], m[2])
+	}
+	return text + "；续跑会接着原对话重启桥，内存回到正常值，一般续得上；常超就在预设的「Cursor SDK 设置」里调高「桥内存上限」"
 }
 
 // classifyRunExit 分辨一次运行是怎么退出的。传入的应是已终结的记录；还没终结的返回空类别。
@@ -219,7 +237,14 @@ func classifyRunExit(rec model.TerminalRun) RunExit {
 		return RunExit{Class: ExitActionRequired, Text: noPreviousChatsText, Raw: "No previous chats found."}
 	}
 	if kind, code, msg, raw, ok := cliErrorLine(exitSource(rec)); ok {
-		out := RunExit{Code: code, Text: cliErrorText(kind, code, msg), Raw: oneLineClip(raw, 200)}
+		out := RunExit{Code: code, Text: cliErrorText(runProductName(rec.Command), kind, code, msg), Raw: oneLineClip(raw, 200)}
+		// SDK 垫片的内存看门狗取消了这次运行（#400，用户 #20758）：不论垫片报哪一类（旧版垫片报「不可重试」，新版报「可重试」），
+		// 在 Hub 这里都归「可重试」——Hub 的续跑是 --resume 接着原对话、桥重新启动，内存回到正常值，续得上；
+		// 「同样的任务大概率再超」说的是原样重跑，不是接着聊。重试有次数与熔断上限，真的每次都超时不会无限续跑。
+		if code == sdkMemoryLimitCode && isSDKCommand(rec.Command) {
+			out.Class, out.Retry, out.Text = ExitRetriable, true, sdkMemoryLimitText(msg)
+			return out
+		}
 		switch kind {
 		case "RetriableError":
 			out.Class, out.Retry = ExitRetriable, true

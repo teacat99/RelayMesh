@@ -1,11 +1,13 @@
 package api
 
 import (
+	"context"
 	"net/http"
 	"strings"
 	"testing"
 
 	"github.com/teacat99/RelayMesh/v2/internal/sessionprompt"
+	"github.com/teacat99/RelayMesh/v2/internal/store"
 )
 
 // 唤醒词模板 REST（#232 D3，D-376）：默认值与变量表、预览、会话模板的读写、全局设置的校验。
@@ -67,8 +69,12 @@ func TestWakePromptsREST_Defaults(t *testing.T) {
 	if byKind["typed"] != nil {
 		t.Errorf("键入唤醒已下线，不该再列出：%v", byKind["typed"])
 	}
-	if byKind["resume"]["template_no_workflow"] == nil || byKind["new"]["template_no_workflow"] != nil {
-		t.Errorf("续聊有无工作流的写法，新开对话没有：%v %v", byKind["resume"]["template_no_workflow"], byKind["new"]["template_no_workflow"])
+	// 内置默认不再随「有没有工作流」变（#390）：与 template 相同的 template_no_workflow 一律省略；续聊的默认就是「继续」
+	if byKind["resume"]["template_no_workflow"] != nil || byKind["new"]["template_no_workflow"] != nil {
+		t.Errorf("内置默认不随有无工作流变化，不该再带 template_no_workflow：%v %v", byKind["resume"]["template_no_workflow"], byKind["new"]["template_no_workflow"])
+	}
+	if byKind["resume"]["template"] != "继续" {
+		t.Errorf("续聊的内置默认应就是「继续」：%v", byKind["resume"]["template"])
 	}
 	vars, _ := res.Body["vars"].([]any)
 	if len(vars) != len(sessionprompt.VarList()) {
@@ -88,8 +94,14 @@ func TestWakePromptsREST_Preview(t *testing.T) {
 	if res.Code != http.StatusOK || res.Body["layer"] != "builtin" || res.Body["sample"] != true {
 		t.Fatalf("示例预览：%d %s", res.Code, res.Raw)
 	}
-	if !strings.Contains(res.str("text"), "wf-示例") || strings.Contains(res.str("text"), "%workflow") {
-		t.Fatalf("示例预览应把变量换成示例值：%s", res.str("text"))
+	if res.str("text") != "继续" {
+		t.Fatalf("续聊的内置默认就是「继续」：%s", res.str("text"))
+	}
+	// 新开对话的内置默认带标题、编号与目录：示例预览要把变量换成示例值
+	res = prev(map[string]any{"kind": "new"})
+	if res.Code != http.StatusOK || res.Body["layer"] != "builtin" || res.Body["sample"] != true ||
+		!strings.Contains(res.str("text"), "wf-示例") || strings.Contains(res.str("text"), "%workflow") {
+		t.Fatalf("新开对话的示例预览应把变量换成示例值：%d %s", res.Code, res.Raw)
 	}
 
 	// 草稿：层是 draft，变量被替换
@@ -119,6 +131,66 @@ func TestWakePromptsREST_Preview(t *testing.T) {
 	res = prev(map[string]any{"kind": "resume", "template": "先读收件箱\n再看任务 %inbox"})
 	if res.Code != http.StatusOK || res.str("text") != "先读收件箱 再看任务 1" {
 		t.Fatalf("示例预览应压成一行：%d %s", res.Code, res.Raw)
+	}
+}
+
+// 带工作流编号的续聊 / 新开对话预览多一个 session（#410，Q360）：这个编号对应的是哪个会话、它有没有自己写这两格。
+// 与分层结果无关：写了新开对话那一格之后，预览续聊时（layer=builtin）session 里仍如实写着「新开对话那格写了、续聊那格没写」。
+func TestWakePromptsREST_PreviewSession(t *testing.T) {
+	e := newCfEnv(t)
+	prev := func(body map[string]any) wiredResp { return e.call("POST", "/api/v1/wake-prompts/preview", body) }
+	sessOf := func(res wiredResp) map[string]any {
+		t.Helper()
+		if res.Code != http.StatusOK {
+			t.Fatalf("预览失败：%d %s", res.Code, res.Raw)
+		}
+		s, _ := res.Body["session"].(map[string]any)
+		return s
+	}
+
+	// 不带编号（示例预览）、网页启动提示词：没有 session 这一项
+	if s := sessOf(prev(map[string]any{"kind": "new"})); s != nil {
+		t.Fatalf("示例预览不该有 session：%v", s)
+	}
+	if s := sessOf(prev(map[string]any{"kind": "web_start", "workflow_id": wkWF})); s != nil {
+		t.Fatalf("网页启动提示词不该有 session：%v", s)
+	}
+
+	// 库里还没有这个编号的会话：认不出来（编号可能写错了），两格都没写
+	s := sessOf(prev(map[string]any{"kind": "new", "workflow_id": wkWF}))
+	if s == nil || s["workflow_id"] != wkWF || s["known"] != false || s["title"] != "" || s["own_new"] != false || s["own_resume"] != false {
+		t.Fatalf("不认识的编号：%v", s)
+	}
+
+	// 有会话了：标题是最近一条会话的标题
+	if _, err := e.srv.store.CreateFeedbackSession(context.Background(), store.CreateSessionInput{
+		WorkflowID: wkWF, ProjectDirectory: "/tmp/wake-session", Title: "绑定的会话", Summary: "x",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s = sessOf(prev(map[string]any{"kind": "resume", "workflow_id": wkWF}))
+	if s == nil || s["known"] != true || s["title"] != "绑定的会话" || s["own_new"] != false || s["own_resume"] != false {
+		t.Fatalf("有会话、没写模板：%v", s)
+	}
+
+	// 只写「新开对话」那一格
+	if res := e.call("PUT", wkPath(""), map[string]any{"wake_new": "接班 %workflow"}); res.Code != http.StatusOK {
+		t.Fatalf("写会话模板：%d %s", res.Code, res.Raw)
+	}
+	res := prev(map[string]any{"kind": "resume", "workflow_id": wkWF})
+	if s = sessOf(res); s == nil || s["own_new"] != true || s["own_resume"] != false || res.Body["layer"] != "builtin" {
+		t.Fatalf("续聊预览：layer 仍是内置、session 如实写着只写了新开对话：%s", res.Raw)
+	}
+	res = prev(map[string]any{"kind": "new", "workflow_id": wkWF})
+	if s = sessOf(res); s == nil || s["own_new"] != true || res.Body["layer"] != "session" || res.str("text") != "接班 "+wkWF {
+		t.Fatalf("新开对话预览：layer=session、session 如实：%s", res.Raw)
+	}
+	// 草稿 / 预设正文的预览同样带着它
+	if s = sessOf(prev(map[string]any{"kind": "new", "workflow_id": wkWF, "template": "草稿 %workflow"})); s == nil || s["title"] != "绑定的会话" {
+		t.Fatalf("草稿预览也该带 session：%v", s)
+	}
+	if s = sessOf(prev(map[string]any{"kind": "new", "workflow_id": wkWF, "preset": true, "template": "预设自己写的"})); s == nil || s["known"] != true {
+		t.Fatalf("预设正文预览也该带 session：%v", s)
 	}
 }
 

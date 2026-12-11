@@ -8,12 +8,16 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/teacat99/RelayMesh/v2/internal/agent"
 )
+
+// exitUpgradeRestart 是升级恢复还原了旧程序、要求服务管理器重新拉起时的退出码（sysexits.h 的 EX_TEMPFAIL）。
+const exitUpgradeRestart = 75
 
 // cmdRun 前台运行 Agent，直到收到中断信号。
 func cmdRun(ctx context.Context, args []string, env Env) int {
@@ -74,6 +78,12 @@ func cmdRun(ctx context.Context, args []string, env Env) int {
 	}
 
 	logger := log.New(env.Stderr, "", log.LstdFlags)
+	if c.temp {
+		// 临时身份的模型执行输出放进只属于本进程的私有临时目录，退出时整个删除（#352）；--data-dir 里仍然什么都不写。
+		// 放在横幅之前，横幅才能如实说明；删除放在 a.Run 返回（内嵌宿主已关闭、运行已终止）之后。
+		removeRuns := applyTempRunsDir(&cfg.exec, logger.Printf)
+		defer removeRuns()
+	}
 	printBanner(env, cfg, id)
 
 	opts := agent.Options{
@@ -84,6 +94,7 @@ func cmdRun(ctx context.Context, args []string, env Env) int {
 		Rev:      env.Rev,
 		Limits:   cfg.limits,
 		Logf:     logger.Printf,
+		OnEvent:  env.OnAgentEvent,
 
 		Holder:       cfg.holderMode,
 		HolderSocket: cfg.holderSocket,
@@ -101,6 +112,12 @@ func cmdRun(ctx context.Context, args []string, env Env) int {
 		// 管理员 / 模型经 Hub 唤醒本机 Cursor 客户端的能力（#295）：握手里声明 off，只有所有者在本机执行过 `gui-wake enable`
 		// （写下同意文件）才会变成 on；每次请求 Agent 仍重读同意文件。临时身份没有这个能力。
 		opts.GuiWake = &agent.GuiWakeOptions{DataDir: cfg.dataDir}
+		// 设备日志读取（#427 第二增量）：只有 Android App 内嵌的 Agent 经环境变量给出日志文件路径时才有；握手里声明 off，
+		// 只有设备所有者在 App 里打开「允许 Hub 读取设备日志」才会变成 on。临时身份没有这个能力。
+		opts.DeviceLog = deviceLogOptions(runtime.GOOS, env.Getenv, cfg.dataDir)
+		// 守护进程空闲换新（#337 / M4）：Agent 升级之后，守护进程完全空闲时请它换上新版本。默认关闭，只有所有者在本机执行过
+		// `holder auto-renew enable` 才会动手；非 Linux 或做不了本机核对时为 nil（不启动）。临时身份没有这个能力。
+		opts.HolderRenew = holderRenewer(env, c, cfg)
 	}
 	a, err := agent.New(opts)
 	if err != nil {
@@ -111,6 +128,12 @@ func cmdRun(ctx context.Context, args []string, env Env) int {
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := a.Run(ctx); err != nil {
+		if errors.Is(err, agent.ErrUpgradeRestart) {
+			// 不是故障：启动恢复把一次没有收尾的升级还原到了旧版本，进程退出让服务管理器重新拉起它。
+			// 用 EX_TEMPFAIL（75）而不是 0：服务管理器与日志里能看出这不是一次正常停止。
+			logger.Printf("%v", err)
+			return exitUpgradeRestart
+		}
 		env.errorf("运行失败: %v\n", err)
 		return 1
 	}
@@ -136,6 +159,10 @@ func printBanner(env Env, cfg resolved, id *agent.Identity) {
 	}
 	env.printf("  信任   : %s\n", trustDescription(cfg))
 	env.printf("  会话   : %s\n", holderDescription(cfg))
+	if id.Kind == "temporary" && cfg.exec.Dir != "" {
+		// 临时身份也能给模型执行命令：输出落在私有临时目录（退出即删）；是否允许仍由服务端逐台决定，默认不允许。
+		env.printf("  模型执行: 输出放在私有临时目录，退出即删（服务端默认不允许，需管理员逐台开启）\n")
+	}
 	if cfg.ssh != nil {
 		// 网关默认开启：让运维一眼看到它在，以及它允许连到哪里、怎么收紧或关闭。
 		allow := "不限制目标（可用 --ssh-allow 收紧，或用 --no-ssh-gateway 关闭）"
@@ -175,3 +202,17 @@ func trustDescription(cfg resolved) string {
 
 // pollInterval 是 install 后等待服务就绪时的轮询间隔（测试可缩短）。
 var pollInterval = 500 * time.Millisecond
+
+// deviceLogOptions 由环境变量得出设备日志读取的选项：只有 Android（App 内嵌的 Agent，外壳经环境变量给出两个日志文件的路径）才提供，
+// 两个路径都没给就不提供（nil）。goos 与 getenv 由调用方传入，便于在任何平台上单测。
+func deviceLogOptions(goos string, getenv func(string) string, dataDir string) *agent.DeviceLogOptions {
+	if goos != "android" || dataDir == "" {
+		return nil
+	}
+	dev := strings.TrimSpace(getenv(agent.EnvDeviceLog))
+	ag := strings.TrimSpace(getenv(agent.EnvAgentLog))
+	if dev == "" && ag == "" {
+		return nil
+	}
+	return &agent.DeviceLogOptions{DataDir: dataDir, Device: dev, Agent: ag}
+}

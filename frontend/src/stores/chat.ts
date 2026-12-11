@@ -12,6 +12,7 @@ import {
 } from '../api/conversations'
 import type { GroupInfo } from '../api/groups'
 import { mergeMessages, mergeTail, newestCursor, precedes } from '../lib/chatView'
+import { planWatch, SummaryQueue } from '../lib/summaryQueue'
 
 // 统一消息流的数据：当前打开的一个群聊（grp:）的消息列表（群聊窗口 GroupChatPane 是唯一打开它的地方，#165 第二步），
 // 外加侧栏用的各会话未读数（一对一会话的未读数由预览视图读到之后同步进来）。
@@ -42,8 +43,22 @@ export const useChatStore = defineStore('chat', () => {
   let seq = 0
   let refreshing: Promise<void> | null = null
   let refreshAgain = false
-  let summaryTimer: ReturnType<typeof setTimeout> | null = null
   let watched: string[] = []
+  // 侧栏未读数的重取调度（#346）：事件点名了谁就只取谁，整批只留给「第一次关注 / 实时流重连」（见 lib/summaryQueue.ts）。
+  // 侧栏只用未读数：请服务端走轻量路径（unread_only），不要最后一条与预览。
+  const summaryQueue = new SummaryQueue({
+    watched: () => watched,
+    fetch: async ids => {
+      try {
+        const list = await conversationsApi.summaries(ids.map(conversationIdOf), { unreadOnly: true })
+        const next = { ...unreadByWorkflow.value }
+        for (const s of list) next[s.workflow_id] = s.unread
+        unreadByWorkflow.value = next
+      } catch {
+        // 摘要拿不到就保留旧的未读数
+      }
+    },
+  })
 
   const conversationId = computed(() => (workflowId.value ? conversationIdOf(workflowId.value) : ''))
 
@@ -140,7 +155,7 @@ export const useChatStore = defineStore('chat', () => {
       // 群聊没有摘要接口：取一条消息，页里带着未读数
       const count = isGroupId(id)
         ? (await conversationsApi.list(id, { limit: 1 })).unread
-        : (await conversationsApi.summaries([conversationIdOf(id)]))[0]?.unread
+        : (await conversationsApi.summaries([conversationIdOf(id)], { unreadOnly: true }))[0]?.unread
       if (id !== workflowId.value || count === undefined) return
       unread.value = count
       unreadByWorkflow.value = { ...unreadByWorkflow.value, [id]: count }
@@ -248,24 +263,18 @@ export const useChatStore = defineStore('chat', () => {
 
   /** 侧栏关注的会话：取一次摘要（未读数）。 */
   function watchSummaries(workflowIds: string[]) {
-    watched = [...new Set(workflowIds.filter(Boolean))]
-    scheduleSummaries(0)
+    const plan = planWatch(watched, workflowIds)
+    watched = plan.watched
+    // 只重取「新出现在侧栏」的会话（#346）：已关注的会话未读数靠事件保持最新；
+    // 侧栏的顺序随会话活动不停变化，如果每次变序都整批重取十几个会话，就是在白白放大服务端的查询量。
+    if (plan.added.length === 0) return
+    if (plan.first) scheduleSummaries(0)
+    else summaryQueue.scheduleFor(plan.added, 0)
   }
 
+  /** 整批重取所有关注的会话的未读数（刚开始关注 / 实时流重连：不知道谁变了）。 */
   function scheduleSummaries(delay = 400) {
-    if (summaryTimer) clearTimeout(summaryTimer)
-    summaryTimer = setTimeout(async () => {
-      summaryTimer = null
-      if (watched.length === 0) return
-      try {
-        const list = await conversationsApi.summaries(watched.map(conversationIdOf))
-        const next = { ...unreadByWorkflow.value }
-        for (const s of list) next[s.workflow_id] = s.unread
-        unreadByWorkflow.value = next
-      } catch {
-        // 摘要拿不到就保留旧的未读数
-      }
-    }, delay)
+    summaryQueue.scheduleAll(delay)
   }
 
   /** SSE conversation_updated / conversation_changed。 */
@@ -273,7 +282,8 @@ export const useChatStore = defineStore('chat', () => {
     const id = payload?.group_id || payload?.workflow_id
     if (!id) return
     if (id === workflowId.value) void refresh()
-    if (watched.includes(id)) scheduleSummaries()
+    // 事件只说明这一个会话变了：只重取它的未读数
+    if (watched.includes(id)) summaryQueue.scheduleFor(id)
   }
 
   /**

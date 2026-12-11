@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/teacat99/RelayMesh/v2/internal/agentstate"
+	"github.com/teacat99/RelayMesh/v2/internal/deeplink"
 	"github.com/teacat99/RelayMesh/v2/internal/ntfy"
 	"github.com/teacat99/RelayMesh/v2/internal/store"
 	"github.com/teacat99/RelayMesh/v2/internal/terminal"
@@ -224,7 +225,7 @@ func (w *exceptionWatcher) scanAgents(views []store.AgentSessionView, now time.T
 				Kind: ntfy.KindAgentError, Sub: sub,
 				// 推送器按这个 Key 做「同一个对话 10 分钟内只推一次」；不带起点，所以反复出错也不会刷屏。
 				Key:  fmt.Sprintf("agent_error:%d", v.ID),
-				Name: name, Host: v.HostName, Reason: reason, Since: v.Since, DeepLink: deepLinkTo(v.WorkflowID, ""),
+				Name: name, Host: v.HostName, Reason: reason, Since: v.Since, DeepLink: deeplink.Home(v.WorkflowID, ""),
 			}
 		case wantStall && v.Stalled:
 			if now.Sub(v.LastEventAt) > agentStallMaxIdle {
@@ -235,7 +236,7 @@ func (w *exceptionWatcher) scanAgents(views []store.AgentSessionView, now time.T
 			stallBad[ep] = struct{}{}
 			info[ep] = ntfy.ExceptionInfo{
 				Kind: ntfy.KindAgentStalled, Key: fmt.Sprintf("agent_stalled:%d", v.ID),
-				Name: name, Host: v.HostName, Reason: reason, Since: since, DeepLink: deepLinkTo(v.WorkflowID, ""),
+				Name: name, Host: v.HostName, Reason: reason, Since: since, DeepLink: deeplink.Home(v.WorkflowID, ""),
 			}
 		}
 	}
@@ -298,7 +299,7 @@ func (w *exceptionWatcher) scanHosts(hosts []terminal.HostPresence, now time.Tim
 		bad[key] = struct{}{}
 		info[key] = ntfy.ExceptionInfo{
 			Kind: ntfy.KindHostOffline, Key: key, Name: p.Name,
-			Reason: "这台主机上的 Agent 已经断开连接", Since: since, DeepLink: "/exec",
+			Reason: "这台主机上的 Agent 已经断开连接", Since: since, DeepLink: deeplink.Exec,
 		}
 	}
 	// 被删除 / 停用的主机不再出现在列表里：清掉它的记录。
@@ -348,6 +349,6 @@ func (w *exceptionWatcher) LoginLockedHook() func() {
 func (w *exceptionWatcher) notifySecurity(sub, reason string) {
 	w.sink.NotifyException(ntfy.ExceptionInfo{
 		Kind: ntfy.KindSecurityAlert, Sub: sub, Key: "security:" + sub,
-		Reason: reason, Since: w.now(), DeepLink: "/exec",
+		Reason: reason, Since: w.now(), DeepLink: deeplink.Exec,
 	})
 }

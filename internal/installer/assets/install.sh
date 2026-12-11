@@ -11,6 +11,8 @@
 #     curl -fsSL …/install.sh | sh -s -- agent install --user --server https://relay.example.com   # 仅当前用户；Linux 上会自动开启 linger，退出登录后继续运行
 #     curl -fsSL …/install.sh | sh -s -- agent run --temp --server https://relay.example.com
 #     curl -fsSL …/install.sh | sudo sh -s -- agent upgrade --server https://relay.example.com      # 升级已安装的 Agent（仅当前用户装的加 --user，不用 sudo）
+#     curl -fsSL …/install.sh | sudo sh -s -- agent upgrade --server https://relay.example.com --auto-upgrade silent --auto-window 03:00-05:00
+#                                                                                                    # 升级的同时开启静默自动升级（仅 Linux + systemd；不加就保持现状）
 #     其余子命令（uninstall / status / id / reset-id …）原样转交给已安装的 relaymesh-agent。
 #
 #   从 RelayMesh 服务端直接取脚本与 Agent（推荐；Web「接入主机」面板生成的命令就是这种形式）
@@ -49,6 +51,7 @@ usage() {
   install.sh agent <其他子命令> [选项]   转交给已安装的 relaymesh-agent（uninstall / status / id …）
 
 Agent 选项由 relaymesh-agent 解析，常用：--server <地址> --pin sha256:<指纹> --insecure --temp --user
+  install / upgrade 还可带 --auto-upgrade notify|silent [--auto-window HH:MM-HH:MM]：装好（升级好）后同时开启自动升级（仅 Linux + systemd；upgrade 不带就保持现状）
 EOF
 }
 
@@ -297,8 +300,31 @@ agent_run() {
 }
 
 # agent_upgrade：下载新版本并运行它的 `upgrade`——由它替换已安装的程序、只重启 Agent 服务。
-# 不重写服务配置，所以不需要（也不转交）--server 之外的安装参数；这里只把 --user 交给它，用来选择用户级安装。
+# 不重写服务配置，所以不需要（也不转交）--server 之外的安装参数；这里只把 --user（选择用户级安装）与想顺便开启自动升级时的
+# --auto-upgrade / --auto-window 交给它（值原样交给程序校验；写错了在下载之前就由 upgrade 拒绝，不会升到一半才发现）。
 agent_upgrade() {
+    _user=""
+    _am=""
+    _aw=""
+    _expect=""
+    for _a in "$@"; do
+        if [ -n "${_expect}" ]; then
+            if [ "${_expect}" = "mode" ]; then _am="${_a}"; else _aw="${_a}"; fi
+            _expect=""
+            continue
+        fi
+        case "${_a}" in
+            --user) _user="1" ;;
+            --auto-upgrade) _expect="mode" ;;
+            --auto-upgrade=*) _am="${_a#--auto-upgrade=}" ;;
+            --auto-window) _expect="window" ;;
+            --auto-window=*) _aw="${_a#--auto-window=}" ;;
+        esac
+    done
+    case "${_expect}" in
+        mode) die "--auto-upgrade 后面需要一个值：notify（只提示新版本）或 silent（静默升级）。" ;;
+        window) die "--auto-window 后面需要一个值：时间段 HH:MM-HH:MM。" ;;
+    esac
     agent_asset
     _dir="$(agent_bin_dir "$@")"
     _tmp=""
@@ -313,12 +339,13 @@ agent_upgrade() {
     # Ctrl+C 同时发给脚本与 Agent：脚本只需等 Agent 退出后再清理。
     trap 'true' INT TERM HUP
     fetch_asset "${ASSET}" "${_stage}"
+    # 重建参数列表：只放 upgrade 认得的那几项（值里的空格、引号都不会被再解析）。
+    set --
+    [ -z "${_user}" ] || set -- "$@" --user
+    [ -z "${_am}" ] || set -- "$@" --auto-upgrade "${_am}"
+    [ -z "${_aw}" ] || set -- "$@" --auto-window "${_aw}"
     _rc=0
-    if has_flag --user "$@"; then
-        "${_stage}" upgrade --user || _rc=$?
-    else
-        "${_stage}" upgrade || _rc=$?
-    fi
+    "${_stage}" upgrade "$@" || _rc=$?
     exit "${_rc}"
 }
 

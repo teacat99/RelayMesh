@@ -234,15 +234,18 @@ func TestDefaultServerInstructionsUsesNewPhaseSection(t *testing.T) {
 	if strings.Contains(DefaultServerInstructions, phaseSectionLegacy) || strings.Contains(DefaultServerInstructions, "评估 (assess)") {
 		t.Error("默认指引不应再出现旧的五段式写法")
 	}
-	if i, j := strings.Index(DefaultServerInstructions, "4. 阶段流转"), strings.Index(DefaultServerInstructions, "5. 全模式不可逆操作底线"); i < 0 || j < i {
+	if i, j := strings.Index(DefaultServerInstructions, "4. 阶段与授权闸门"), strings.Index(DefaultServerInstructions, "5. 全模式不可逆操作底线"); i < 0 || j < i {
 		t.Errorf("第 4、5 条应按顺序出现: %d %d", i, j)
 	}
 	if got, changed := migrateServerInstructions(DefaultServerInstructions); changed || got != DefaultServerInstructions {
 		t.Error("新默认指引不应被迁移改动")
 	}
-	old := strings.Replace(DefaultServerInstructions, phaseSection, phaseSectionLegacy, 1)
-	if got, changed := migrateServerInstructions(old); !changed || got != DefaultServerInstructions {
-		t.Error("把旧阶段一节放回去再迁移，应得到当前的默认指引")
+	// 两代旧写法（v1.7 之前的五段式；#373 之前只写同步那一半的三段式）放回去再迁移，都应一步到位得到当前的默认指引
+	for name, legacy := range map[string]string{"五段式": phaseSectionLegacy, "#373 之前": phaseSectionPre373} {
+		old := strings.Replace(DefaultServerInstructions, phaseSection, legacy, 1)
+		if got, changed := migrateServerInstructions(old); !changed || got != DefaultServerInstructions {
+			t.Errorf("把旧阶段一节（%s）放回去再迁移，应得到当前的默认指引", name)
+		}
 	}
 }
 

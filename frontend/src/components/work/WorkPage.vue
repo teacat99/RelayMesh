@@ -4,7 +4,8 @@ import { useRoute, useRouter } from 'vue-router'
 import { useMediaQuery } from '@vueuse/core'
 import { toast } from 'vue-sonner'
 import { useCoarseNow } from '../../composables/useCoarseNow'
-import { ChevronDown, Clock3, Info, ListChecks, ListTree, Plus, RefreshCw, Search, SlidersHorizontal, Users, X } from 'lucide-vue-next'
+import { useWorkPark } from '../../composables/useWorkPark'
+import { ChevronDown, Clock3, Info, ListChecks, ListOrdered, ListTree, Plus, RefreshCw, Search, SlidersHorizontal, Users, X } from 'lucide-vue-next'
 import Button from '../ui/button/Button.vue'
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '../ui/sheet'
 import WorkModuleTree from './WorkModuleTree.vue'
@@ -12,9 +13,12 @@ import WorkTaskList from './WorkTaskList.vue'
 import WorkSearchResults from './WorkSearchResults.vue'
 import WorkItemDetail from './WorkItemDetail.vue'
 import WorkItemCreateDialog from './WorkItemCreateDialog.vue'
+import WorkParkDialog from './WorkParkDialog.vue'
 import WorkTrackSummary from './WorkTrackSummary.vue'
+import BoardModeBar from './BoardModeBar.vue'
 import { CLOSED_WINDOWS, DEFAULT_CLOSED_DAYS, useWorkItemStore } from '../../stores/workItems'
 import { useSessionStore } from '../../stores/session'
+import { useBranchStore } from '../../stores/branches'
 import { useWorkSearchStore } from '../../stores/workSearch'
 import { workErrorMessage } from '../../api/workItems'
 import { degradedNotice, isStateOn } from '../../lib/workSearch'
@@ -39,11 +43,13 @@ import {
   countActiveWorkFilters,
   displayModulePath,
   inheritedBoardLine,
+  isClosedState,
   isWorkQuick,
   parseSeqQuery,
   quickCounts,
   summarizeCounts,
   workRef,
+  type ParkInput,
   type TaskRow,
   type WorkItem,
   type WorkState,
@@ -66,6 +72,7 @@ const emit = defineEmits<{
 const store = useWorkItemStore()
 const search = useWorkSearchStore()
 const sessionStore = useSessionStore()
+const branchStore = useBranchStore()
 const route = useRoute()
 const router = useRouter()
 
@@ -239,6 +246,7 @@ watch(() => route.query.quick, consumeQuickQuery)
 watch(routeWorkflow, cancelQuickWait)
 
 onMounted(() => {
+  void branchStore.ensureLoaded() // 分支的「任务板」开关（#379）要知道这个工作流是不是活动分支；侧栏没挂载（手机）时这里自己取
   if (routeWorkflow.value) enter(routeWorkflow.value)
   else void chooseDefaultProject()
   void consumeTaskQuery()
@@ -262,6 +270,8 @@ function goBack() {
 // 提示本身只占一行（标题 + 「说明」），完整的说明点开才看：它在「先建任务、后登记目录」的工作流上永远在页面顶部，
 // 展开着的三段话在手机上有 150px、PC 上 86px，把第一条任务从视口的 44% / 29% 处推到 72% / 40%（#289）。换了板或换了原因就重新收起。
 const boardWhyOpen = ref(false)
+/** 正在看的是关系还生效的分支：显示「任务板」开关（#379；是否真能切、现在是什么模式由开关自己向服务端取）。 */
+const modeBarShown = computed(() => !!currentWorkflow.value && branchStore.asBranch(currentWorkflow.value)?.status === 'active')
 watch(
   () => `${store.boardWhy?.code ?? ''}|${store.boardWhy?.board_key ?? ''}`,
   () => {
@@ -277,7 +287,7 @@ const isProjectEmpty = computed(() => store.loaded && !store.loading && !hasAnyT
 const hasFilter = computed(
   () => !!store.filter.kind || !!store.filter.query.trim() || store.filter.assignee !== ASSIGNEE_ALL || !!store.filter.quick
 )
-const showClosedWindow = computed(() => store.filter.states.includes('done') || store.filter.states.includes('shelved'))
+const showClosedWindow = computed(() => store.filter.states.some(isClosedState))
 
 const selectionLabel = computed(() => {
   const sel = store.filter.selection
@@ -287,6 +297,7 @@ const selectionLabel = computed(() => {
 })
 
 const hiddenShelved = computed(() => (store.filter.states.includes('shelved') ? 0 : store.stateCounts.shelved))
+const hiddenAbandoned = computed(() => (store.filter.states.includes('abandoned') ? 0 : store.stateCounts.abandoned))
 
 // 手机宽度的折叠（#156 批 2）：类型 / 已结束的时间窗 / 排序收进「筛选」，阶段与状态分布收成一行；桌面（≥md）仍是常驻的工具条与完整总览。
 // 筛选条件会记在本机、下次进来还在，所以收起时按钮上的数字要如实告诉你「有几条非默认的条件在生效」。
@@ -311,7 +322,7 @@ const overviewScopeNote = computed(() => {
   const days = store.filter.closedDays
   if (!days) return ''
   const label = CLOSED_WINDOWS.find(w => w.days === days)?.label || `近 ${days} 天`
-  return `已完成 / 已搁置的任务只统计${label}内关闭的，与下方列表一致`
+  return `已完成 / 已搁置 / 已废弃的任务只统计${label}内关闭的，与下方列表一致`
 })
 
 const searchInput = ref(store.filter.query)
@@ -398,7 +409,18 @@ function clearFilters() {
 
 const busyId = ref<number | null>(null)
 
+// 搁置 / 废弃要先补一句话（怎么回来 / 为什么不做了），弹出对话框收齐后一次提交（#424）
+const park = useWorkPark()
+async function onParkConfirm(input: ParkInput) {
+  const updated = await park.confirm(input)
+  if (updated) toast.success(`${workRef(updated)} ${input.state === 'abandoned' ? '已废弃' : '已搁置'}`)
+}
+
 async function handleAction(item: WorkItem, to: WorkState) {
+  if (to === 'shelved' || to === 'abandoned') {
+    park.start(item, to)
+    return
+  }
   busyId.value = item.id
   try {
     const updated = await store.setState(item, to)
@@ -626,8 +648,8 @@ function stateChipClass(s: WorkState): string {
           v-if="showClosedWindow && !searching"
           :value="store.filter.closedDays"
           class="h-7 cursor-pointer rounded-xs border border-border/70 bg-background px-1.5 text-[11px] text-muted-foreground focus:border-primary focus:outline-none"
-          aria-label="已完成与已搁置的任务显示多久以内的"
-          title="已完成 / 已搁置的任务只显示最近这段时间内关闭的"
+          aria-label="已完成、已搁置与已废弃的任务显示多久以内的"
+          title="已完成 / 已搁置 / 已废弃的任务只显示最近这段时间内关闭的"
           data-testid="work-closed-days"
           @change="(e: Event) => store.setClosedDays(Number((e.target as HTMLSelectElement).value))"
         >
@@ -654,6 +676,15 @@ function stateChipClass(s: WorkState): string {
               data-testid="work-sort-recent"
               @click="store.setSort('recent')"
             ><Clock3 class="size-3" />最近进展</button>
+            <button
+              type="button"
+              class="inline-flex h-7 cursor-pointer items-center gap-1 border-l border-border/70 px-2 text-[11px] transition-colors"
+              :class="store.filter.sort === 'queue' ? 'bg-primary/10 font-medium text-primary' : 'text-muted-foreground hover:bg-muted'"
+              :aria-pressed="store.filter.sort === 'queue'"
+              title="按先后次序排：现在做什么、等你什么、下一步做什么（每一行写明为什么排在这里）"
+              data-testid="work-sort-queue"
+              @click="store.setSort('queue')"
+            ><ListOrdered class="size-3" />队列</button>
           </div>
           <button
             type="button"
@@ -737,6 +768,8 @@ function stateChipClass(s: WorkState): string {
       <span class="font-medium text-foreground" data-testid="work-board-inherited-line">{{ inheritedBoardLine(store.boardWhy) }}</span>
       <span class="ml-1.5" data-testid="work-board-inherited-aside">{{ INHERITED_BOARD_ASIDE }}</span>
     </p>
+    <!-- 分支的「任务板」开关（#379）：继承主会话任务板 / 独立任务板；切换弹窗里处理独立板上的内容（并入 / 永久删除，后者要第二道确认） -->
+    <BoardModeBar v-if="modeBarShown" :workflow-id="currentWorkflow" />
 
     <!-- 清单被截断：最近更新的任务取满了上限，更早更新的没有显示；如实说明，免得人以为「就这么多」（项目下拉里括号中的数字是整张板的开放任务数） -->
     <p
@@ -840,6 +873,7 @@ function stateChipClass(s: WorkState): string {
             data-testid="work-no-match"
           >
             <p v-if="hiddenShelved">另有 {{ hiddenShelved }} 个已搁置的任务被隐藏，点上面的「已搁置」可以显示。</p>
+            <p v-if="hiddenAbandoned">另有 {{ hiddenAbandoned }} 个已废弃的任务被隐藏，点上面的「已废弃」可以显示。</p>
             <template v-if="hasFilter || store.filter.selection !== MODULE_ALL" #actions>
               <button type="button" class="inline-flex cursor-pointer items-center gap-0.5 text-xs text-primary hover:underline" @click="clearFilters">
                 <X class="size-3" />清除筛选，回到全部任务
@@ -877,6 +911,15 @@ function stateChipClass(s: WorkState): string {
       :default-module-id="createDefaultModule"
       :preset-parent="presetParent"
       @created="onCreated"
+    />
+
+    <WorkParkDialog
+      v-model:open="park.open.value"
+      :item="park.target.value"
+      :initial="park.initial.value"
+      :busy="park.busy.value"
+      :error="park.error.value"
+      @confirm="onParkConfirm"
     />
   </div>
 </template>

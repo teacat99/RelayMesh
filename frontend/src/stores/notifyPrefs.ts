@@ -2,6 +2,7 @@ import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { toast } from 'vue-sonner'
 import { notifyApi, notifyErrorMessage, type PrefsResult } from '../api/notify'
+import type { CapsuleSettings } from '../lib/capsuleSettings'
 import {
   boardStaleMs as boardStaleMsOf,
   describePolicy,
@@ -35,6 +36,11 @@ export const useNotifyPrefsStore = defineStore('notifyPrefs', () => {
   const boardStaleMs = computed(() => boardStaleMsOf(prefs.value))
   /** 同一个阈值，以分钟计（任务行标红时的悬停说明用它写「超过 N 小时」）。 */
   const boardStaleAfterMinutes = computed(() => prefs.value.board_stale_after_minutes)
+  // 恢复胶囊主动提醒（#348）：全局配置、出厂默认、取值范围与各会话的覆盖，都由服务端给出，界面不抄
+  const capsule = computed(() => prefs.value.capsule)
+  const capsuleDefaults = computed(() => prefs.value.capsule_defaults)
+  const capsuleLimits = computed(() => prefs.value.capsule_limits)
+  const capsuleOverrides = computed(() => prefs.value.capsule_overrides)
 
   function serverNow(): number {
     return Date.now() + skewMs
@@ -117,6 +123,23 @@ export const useNotifyPrefsStore = defineStore('notifyPrefs', () => {
     )
   }
 
+  /**
+   * 修改恢复胶囊提醒的全局配置（局部：只带要改的字段）。先在界面上生效，失败则回滚并提示；
+   * 数值与格式由调用方在提交前校验（lib/capsuleSettings.ts），服务端同样严格校验、越界返回 400。
+   */
+  function setCapsule(patch: Partial<CapsuleSettings>, failure = '设置恢复胶囊提醒失败') {
+    return mutate(
+      () => (prefs.value = { ...prefs.value, capsule: { ...prefs.value.capsule, ...patch } }),
+      () => notifyApi.updatePrefs({ capsule: patch }),
+      failure,
+    )
+  }
+
+  /** 把全局配置整份设回服务端给的出厂默认（不动各会话的覆盖）。 */
+  function resetCapsule() {
+    return setCapsule({ ...prefs.value.capsule_defaults }, '恢复默认失败')
+  }
+
   /** 设置某个会话的提醒策略；mutedForMs 只对 muted 有意义（null / 不传 = 一直静音）。 */
   function setConversationPolicy(conversation: string, policy: ConvPolicy, mutedForMs: number | null = null) {
     const until = policy === 'muted' ? muteUntilISO(mutedForMs, serverNow()) : undefined
@@ -179,6 +202,12 @@ export const useNotifyPrefsStore = defineStore('notifyPrefs', () => {
     boardStaleOff,
     boardStaleMs,
     boardStaleAfterMinutes,
+    capsule,
+    capsuleDefaults,
+    capsuleLimits,
+    capsuleOverrides,
+    setCapsule,
+    resetCapsule,
     setDnd,
     toggleDnd,
     setNtfyPreview,

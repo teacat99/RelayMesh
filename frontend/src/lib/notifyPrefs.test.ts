@@ -1,6 +1,7 @@
 // 运行：pnpm --dir frontend run test:unit
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
+import { capsuleFallbackDefaults, capsuleFallbackLimits } from './capsuleSettings'
 import {
   BOARD_STALE_CHOICES,
   BOARD_STALE_FALLBACK_MINUTES,
@@ -263,5 +264,68 @@ describe('久无人接：阈值的写法与下拉选项', () => {
   it('用户选的值恰好等于默认值：也归到「默认」那一项（存 0，以后默认调整时跟着走）', () => {
     const p = normalizePrefs({ board_stale_minutes: 120, board_stale_after_minutes: 120, board_stale_default_minutes: 120 })
     assert.equal(boardStaleSelected(p), 0)
+  })
+})
+
+describe('normalizePrefs：恢复胶囊（#348）', () => {
+  it('没有这些字段（旧服务端 / 回滚）：用回退值，且每次给的是新对象', () => {
+    const a = normalizePrefs({ dnd: true })
+    assert.deepEqual(a.capsule, capsuleFallbackDefaults())
+    assert.deepEqual(a.capsule_defaults, capsuleFallbackDefaults())
+    assert.deepEqual(a.capsule_limits, capsuleFallbackLimits())
+    assert.deepEqual(a.capsule_overrides, {})
+    a.capsule.weekdays.push(9)
+    a.capsule_limits.turns.max = 1
+    const b = normalizePrefs({})
+    assert.deepEqual(b.capsule.weekdays, [0, 1, 2, 3, 4, 5, 6])
+    assert.equal(b.capsule_limits.turns.max, 200)
+    assert.deepEqual(emptyPrefs().capsule, capsuleFallbackDefaults())
+  })
+
+  it('采用服务端给的生效配置、默认、范围与覆盖', () => {
+    const p = normalizePrefs({
+      capsule: { user_on: true, turns: 12, fixed_on: true, fixed_times: ['18:00', '09:00'] },
+      capsule_defaults: { turns: 10 },
+      capsule_limits: { turns: { min: 2, max: 50, default: 10 } },
+      capsule_overrides: { 'wf-a': { ntfy_on: true }, 'wf-b': {} },
+    })
+    assert.equal(p.capsule.user_on, true)
+    assert.equal(p.capsule.turns, 12)
+    assert.deepEqual(p.capsule.fixed_times, ['09:00', '18:00'])
+    assert.equal(p.capsule_defaults.turns, 10)
+    assert.deepEqual(p.capsule_limits.turns, { min: 2, max: 50, default: 10 })
+    assert.deepEqual(p.capsule_overrides, { 'wf-a': { ntfy_on: true } })
+  })
+
+  it('范围决定取值是否合法：先整理范围、再整理配置（服务端收紧范围后，超出的取值落回默认）', () => {
+    const p = normalizePrefs({
+      capsule: { turns: 100 },
+      capsule_defaults: { turns: 10 },
+      capsule_limits: { turns: { min: 2, max: 50, default: 10 } },
+    })
+    assert.equal(p.capsule.turns, 10)
+  })
+
+  it('生效配置缺字段时落在服务端给的默认上，而不是回退值', () => {
+    const p = normalizePrefs({ capsule: { user_on: true }, capsule_defaults: { interval_minutes: 90, turns: 6 } })
+    assert.equal(p.capsule.interval_minutes, 90)
+    assert.equal(p.capsule.turns, 6)
+    assert.equal(p.capsule.user_on, true)
+  })
+
+  it('出厂默认也按服务端给的范围整理（服务端放宽范围后，放宽的默认值不被当成损坏）', () => {
+    const p = normalizePrefs({
+      capsule_defaults: { interval_minutes: 2000 },
+      capsule_limits: { interval_minutes: { min: 15, max: 2880, default: 2000 } },
+    })
+    assert.equal(p.capsule_defaults.interval_minutes, 2000)
+  })
+
+  it('覆盖里超出服务端范围的数值被丢弃', () => {
+    const p = normalizePrefs({
+      capsule_limits: { turns: { min: 2, max: 20, default: 8 } },
+      capsule_overrides: { 'wf-a': { turns: 50 }, 'wf-b': { turns: 15 } },
+    })
+    assert.deepEqual(p.capsule_overrides, { 'wf-b': { turns: 15 } })
   })
 })

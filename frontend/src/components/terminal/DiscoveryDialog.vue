@@ -2,7 +2,7 @@
 import { computed, ref } from 'vue'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from '../ui/dialog'
 import Button from '../ui/button/Button.vue'
-import { Check, ChevronDown, ChevronRight, Copy, Crown, Laptop, Loader2, Plus, Radar, Server } from 'lucide-vue-next'
+import { Check, ChevronDown, ChevronRight, Copy, Crown, Laptop, Loader2, Plus, Radar, Server, Smartphone } from 'lucide-vue-next'
 import { toast } from 'vue-sonner'
 import InstallCommand from './InstallCommand.vue'
 import HostDefaultOption from './HostDefaultOption.vue'
@@ -12,6 +12,7 @@ import { isImeKey } from '../../lib/ime'
 import { copyText } from '../../lib/terminal/clipboard'
 import { formatCountdown, hostTitle, privilegeLabel, relativeTime } from '../../lib/terminal/format'
 import { formatMachineCode } from '../../lib/terminal/installCommand'
+import { androidBadge, isAndroidHost } from '../../lib/terminal/android'
 
 // 接入主机的全流程：打开发现窗口 → 在目标主机运行安装命令 → 核对机器码后启用。
 // 发现窗口之外，陌生机器码的连接会被直接拒绝，所以管理员看到的待启用列表不会被扫描流量刷屏。
@@ -142,6 +143,12 @@ async function copyCode(code: string) {
 function osText(p: { os: string; arch: string }): string {
   return [p.os, p.arch].filter(Boolean).join(' · ')
 }
+
+/** 待启用条目的图标：Android 手机 / Windows 笔记本 / 其余按服务器。 */
+function pendingIcon(p: PendingView) {
+  if (isAndroidHost(p)) return Smartphone
+  return p.os.toLowerCase().includes('windows') ? Laptop : Server
+}
 </script>
 
 <template>
@@ -212,11 +219,18 @@ function osText(p: { os: string; arch: string }): string {
           <ul v-else class="divide-y divide-border/70 rounded-sm border border-border/80">
             <li v-for="p in store.pending" :key="p.machine_code" class="px-3 py-3 space-y-2">
               <div class="flex items-start gap-3">
-                <component :is="p.os.toLowerCase().includes('windows') ? Laptop : Server" class="w-4 h-4 mt-0.5 shrink-0 text-muted-foreground" />
+                <component :is="pendingIcon(p)" class="w-4 h-4 mt-0.5 shrink-0 text-muted-foreground" />
                 <div class="min-w-0 flex-1 space-y-1">
                   <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
                     <span class="text-sm font-semibold text-foreground truncate max-w-full">{{ p.hostname || '（未命名主机）' }}</span>
                     <span v-if="p.kind === 'temporary'" class="text-[10px] px-1.5 py-px rounded-sm bg-sky-500/10 text-sky-600 dark:text-sky-400">临时</span>
+                    <!-- Android App 里的 Agent（#355）：权限提供者写在悬停说明里；启用前先在手机上核对机器码 -->
+                    <span
+                      v-if="androidBadge(p)"
+                      class="text-[10px] px-1.5 py-px rounded-sm bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 cursor-help"
+                      :title="androidBadge(p)!.title"
+                      data-testid="android-badge"
+                    >{{ androidBadge(p)!.text }}</span>
                     <span v-if="privilegeLabel(p.privilege).elevated" class="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-px rounded-sm bg-amber-500/10 text-amber-600 dark:text-amber-400">
                       <Crown class="w-2.5 h-2.5" />{{ privilegeLabel(p.privilege).text }}
                     </span>
@@ -295,6 +309,7 @@ function osText(p: { os: string; arch: string }): string {
             <p v-if="!hasAnyHost && !store.pending.length" class="text-xs text-muted-foreground leading-relaxed">
               先开启上面的发现窗口，再到目标主机上执行命令；Agent 启动后会打印它的机器码，和这里显示的核对一致再启用。
             </p>
+            <!-- 目标系统里的「Android」选项（#414）：手机装 App 即可，不走安装命令，面板里给安装包下载与接入信息 -->
             <InstallCommand />
           </div>
         </section>

@@ -29,6 +29,12 @@ const (
 	SubThinking   = "thinking"
 	SubResponding = "responding"
 	SubToolPrefix = "tool:"
+	// SubWaitShell：Agent 在等后台命令。Cursor 的 AwaitShell 等待期间自己去读命令的输出文件：一阵一阵的，
+	// 阵内约 0.55～0.7 秒一对，阵与阵之间会安静一阵（生产实测最长 5.04 秒）；hook 看到的只是这串 Read
+	// （AwaitShell 本身不发 hook 事件），Apply 把它折叠成这个子状态（#327）。
+	SubWaitShell = "wait_shell"
+	// ToolAwaitShell 是折叠出「等后台命令」时记在 LastTool 里的工具名：这是由 Read 轮询推断出来的，不是 hook 直接报的。
+	ToolAwaitShell = "AwaitShell"
 )
 
 // Source 是事件的来源。
@@ -97,6 +103,10 @@ const (
 	NoteIgnored        = "ignored"
 	// NoteRunAuthority：这个对话正由 Hub 读非交互运行的输出判定状态，hook 的汇报只留记录、不改状态（由 store 标注）。
 	NoteRunAuthority = "run_authority"
+	// NoteWaitShell：一串规律的 Read 被识别成「等后台命令」，这一条是触发识别的事件（记录一次，状态变成 wait_shell）。
+	NoteWaitShell = "wait_shell"
+	// NoteWaitPoll：「等后台命令」期间的又一次轮询：只刷新最近事件时间，不写事件表、不改状态、不推送。
+	NoteWaitPoll = "wait_poll"
 )
 
 // Event 是喂给状态机的一个事件。
@@ -136,6 +146,12 @@ type Snapshot struct {
 	lastKeyAt      time.Time
 	lastThoughtRec time.Time
 	endedRecv      time.Time // 结束事件的接收时间（识别「结束之后到达的收尾事件」，见 apply.go）
+
+	// 「等后台命令」的识别（见 foldPoll）：当前这一串连续 Read 事件（开始 / 结束都算）的个数与起止时间。
+	// 任何别的事件都会把它清零；Hub 重启后清零，已经折叠出的 wait_shell 靠库里的 Sub 与最近事件时间接着认。
+	pollEvents int
+	pollFirst  time.Time
+	pollLast   time.Time
 }
 
 // Change 描述一次 Apply 的结果。
@@ -155,6 +171,20 @@ type Config struct {
 	EndedTail          time.Duration // 会话结束之后这个窗口内到达的收尾事件不算「重新开始」
 	LateWindow         time.Duration // 比最近事件早不到这个窗口的事件算乱序迟到；更早的视为发送端时钟回拨，改用接收时间
 	FutureTolerance    time.Duration // 发送端时间领先接收时间超过这个值就不可信，改用接收时间
+
+	// 「等后台命令」轮询的识别与折叠（#327）：识别从严、维持从宽，免得真实的连续读文件被误折叠，也免得轮询稍有抖动就闪回。
+	// 一串轮询里相邻两个 Read 事件最多隔这么久；更久就当作新的一串。
+	// 实测（2026-11-06）：命令一直安静时轮询是每 0.7 秒一对，命令在输出内容时是每 2.1～2.6 秒一对——2.5 秒正好卡在边上，
+	// 识别被反复清零、拖到等待开始 11 秒后才认出来，所以取 3 秒（认出来提前到约 3.5 秒）。
+	PollGap       time.Duration
+	PollMinEvents int           // 一串里至少有这么多个 Read 事件（开始 / 结束都算）才认作「在等后台命令」
+	PollMinSpan   time.Duration // 并且这一串至少持续这么久（并行读一批文件几百毫秒就读完，不会被认成等待）
+	// 已经折叠之后，隔不到这么久的 Read 仍算同一次等待；更久才来的 Read 是一次新的普通 Read。
+	// 必须大于轮询里「阵与阵之间」的静默：生产实测（2026-11-06，三段共约 150 秒的等待）最长 5.04 秒，
+	// 取 3 秒时每段等待会断 2～6 次、断一次芯片就闪 2～3 秒，所以取 8 秒（留 3 秒余量）。
+	// 代价：等待结束后 8 秒内的第一个 Read（比如智能体去读命令的输出）也会被当作轮询的延续——
+	// 它在展示上不会显示成「工具 Read」，而是随最近事件时间一起在 PollQuiet 之后退回「思考」。
+	PollKeep time.Duration
 }
 
 // DefaultConfig 返回设计稿 04 §2.3 的默认参数。
@@ -166,5 +196,9 @@ func DefaultConfig() Config {
 		EndedTail:          10 * time.Second,
 		LateWindow:         5 * time.Second,
 		FutureTolerance:    2 * time.Minute,
+		PollGap:            3 * time.Second,
+		PollMinEvents:      6,
+		PollMinSpan:        1500 * time.Millisecond,
+		PollKeep:           8 * time.Second,
 	}
 }

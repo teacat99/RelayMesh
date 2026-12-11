@@ -42,6 +42,7 @@ const menuItems = computed<CardMenuItem[]>(() => props.session.body_omitted
   <PreviewMessageCard
     type="reply"
     :title="`对第 ${turn} 轮的确认`"
+    hide-body-title
     :time="cardTimeText(sentAt)"
     :time-title="`你提交回复的时间 ${formatClock(sentAt)}`"
     data-testid="reply-card"

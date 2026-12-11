@@ -1,0 +1,107 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">RelayMesh Agent</string>
+    <string name="fgs_subtype">Maintains an outbound connection to the user\'s own RelayMesh server so that the user can run terminal sessions and approved commands on this device.</string>
+
+    <!-- 通知 -->
+    <string name="notif_channel_name">Agent 状态</string>
+    <string name="notif_channel_desc">RelayMesh Agent 的连接状态（常驻通知）。关掉它可能让系统更容易停掉后台连接。</string>
+    <string name="notif_title">RelayMesh Agent</string>
+    <string name="notif_action_stop">停止</string>
+    <string name="notif_stopped_title">RelayMesh Agent 已停止</string>
+    <string name="notif_starting">正在启动…</string>
+    <string name="notif_stopping">正在停止…</string>
+
+    <!-- 设置页 -->
+    <string name="main_intro">让这台设备成为 RelayMesh 的一台主机：服务端上的管理员（和被授权的模型）可以在这里开终端、执行命令。命令以本 App 自己的身份运行，只能访问本 App 的目录与公共存储。</string>
+    <string name="label_machine">本机机器码（在 Web「接入主机」里与它逐位核对后再启用）</string>
+    <string name="machine_none">尚未生成（首次启用连接后出现）</string>
+    <string name="btn_copy">复制</string>
+
+    <string name="section_connection">连接</string>
+    <string name="label_server">服务端地址</string>
+    <string name="hint_server">https://192.168.1.20:18776</string>
+    <string name="label_pins">证书指纹（服务端用自签名证书时必填；多个用空格分隔）</string>
+    <string name="hint_pins">sha256:…</string>
+    <string name="switch_insecure">允许明文连接（http，仅限完全受控的内网）</string>
+    <string name="btn_paste">粘贴接入信息</string>
+    <string name="hint_paste">在 Web「接入主机」面板里把目标系统选为 Android，复制接入信息那一行，回到这里粘贴。</string>
+
+    <string name="section_local">本机开关（只能在这里改，服务端改不了）</string>
+    <string name="switch_deny_model">禁止模型执行</string>
+    <string name="switch_no_record">不记录终端内容</string>
+    <string name="switch_no_gateway">关闭 SSH 网关</string>
+    <string name="label_max_sessions">同时会话数上限</string>
+
+    <string name="section_keepalive">保持在线</string>
+    <string name="switch_boot">开机自启（需先启用过连接）</string>
+    <string name="battery_ok">电池优化：不受限制（推荐）</string>
+    <string name="battery_limited">电池优化：受限。锁屏一段时间后，系统可能停掉后台连接。</string>
+    <string name="btn_battery">加入电池优化白名单</string>
+
+    <string name="btn_start">启用连接</string>
+    <string name="btn_stop">停止</string>
+    <string name="hint_toggle">改动上面的配置需要先停止再启动；停止会中断进行中的终端会话。</string>
+    <string name="hint_running">运行中：配置已锁定，先停止才能修改。</string>
+
+    <string name="section_logs">最近日志</string>
+    <string name="logs_empty">（还没有日志）</string>
+    <string name="btn_copy_logs">复制日志</string>
+
+    <string name="btn_reset_identity">撤销授权（重置身份）</string>
+    <string name="reset_title">撤销授权？</string>
+    <string name="reset_message">这会丢弃这台设备的 Agent 身份并生成新的机器码。旧机器码仍留在服务端的主机列表里，需要管理员自己删除；新身份要重新在 Web 上核对机器码并启用。「允许 Hub 读取设备日志」也会一并关闭。</string>
+    <string name="reset_confirm">撤销并重置</string>
+    <string name="stop_title">停止 Agent？</string>
+    <string name="stop_message">进行中的终端会话会中断，设备在服务端上显示为离线。</string>
+    <string name="stop_confirm">停止</string>
+    <string name="cancel">取消</string>
+
+    <string name="toast_copied">已复制</string>
+    <string name="toast_clip_empty">剪贴板里没有文字</string>
+    <!-- 特权主机（root，#372 阶段 2） -->
+    <string name="section_priv">特权主机（需要 root）</string>
+    <string name="priv_intro">如果这台设备已经 root（Magisk、KernelSU 等），可以再启用一个特权主机：它以 root 身份运行，是与上面「普通连接」完全独立的另一台主机——单独的机器码，要在 Web 上单独核对并启用。管理员（和被授权的模型）在它上面开的终端就是 root 终端，能读写整个系统；只在你完全信任这个服务端和它的管理员时启用。连接配置沿用上面填的服务端与证书指纹。</string>
+    <string name="priv_machine_none">尚未生成（首次启用特权主机后出现）</string>
+    <string name="switch_priv_enable">启用特权主机（root）</string>
+    <string name="switch_priv_model">允许模型在特权主机上执行命令（默认关闭：等于让模型拥有 root）</string>
+    <string name="priv_hint_idle">启用时会请求 root 授权（root 管理器可能弹出对话框，请点允许）；启用后开机自启、被系统杀掉后自动重启，直到你停用。上面的「禁止模型执行」打开时，特权主机同样禁止模型执行。</string>
+    <string name="priv_hint_running">运行中：先停用才能改「允许模型执行」或清除数据。</string>
+    <string name="btn_priv_clear">清除特权主机数据</string>
+    <string name="priv_enable_title">启用特权主机？</string>
+    <string name="priv_enable_message">特权主机以 root 身份运行，管理员在 Web 上为它开的终端拥有 root 权限，可以读写整个系统。\n\n• 它是另一台主机：新的机器码，要在 Web「接入主机」里核对后单独启用；\n• 模型默认不能在它上面执行命令（可单独打开）；\n• 启用后开机自启，直到你在这里停用；\n• 停用后用「清除特权主机数据」可以删掉它的身份与文件。</string>
+    <string name="priv_enable_confirm">启用</string>
+    <string name="priv_model_title">允许模型以 root 身份执行命令？</string>
+    <string name="priv_model_message">打开后，被授权的模型可以在特权主机上以 root 身份执行命令，没有人在场确认。只在你完全信任这个服务端、模型与它的授权策略时才打开。配置在下次启动特权主机时生效。</string>
+    <string name="priv_model_confirm">允许</string>
+    <string name="priv_clear_title">清除特权主机数据？</string>
+    <string name="priv_clear_message">这会删掉特权主机的身份密钥、记录与可执行文件（经 su 执行）。下次启用会生成新的机器码，旧机器码仍留在服务端的主机列表里，需要管理员自己删除。</string>
+    <string name="priv_clear_confirm">清除</string>
+    <string name="toast_priv_missing">这个安装包里没有特权宿主文件（libagentexec.so），无法启用</string>
+    <string name="toast_priv_config_first">先把上面的连接配置填完整：特权主机连接的是同一个服务端</string>
+
+    <string name="notif_priv_channel_name">特权主机状态</string>
+    <string name="notif_priv_channel_desc">RelayMesh 特权主机（root）的连接状态（常驻通知）。</string>
+    <string name="notif_priv_title">RelayMesh 特权主机（root）</string>
+    <string name="notif_priv_stopped_title">RelayMesh 特权主机已停止</string>
+    <string name="notif_priv_action_stop">停用</string>
+    <string name="notif_priv_starting">特权主机：正在启动…</string>
+
+    <!-- 后台保活（#428）：系统拦住后台恢复时才出现的提示 -->
+    <string name="notif_keepalive_channel_name">需要点一下恢复</string>
+    <string name="notif_keepalive_channel_desc">后台连接被系统拦住、没法自动恢复时才会出现的提示；点一下打开 App，连接就会恢复。</string>
+    <string name="notif_keepalive_title">RelayMesh：连接需要恢复</string>
+    <string name="notif_keepalive_text">系统不允许在后台恢复连接。点一下打开 App，连接会自动恢复；把本 App 加入电池优化白名单，可以减少这种情况。</string>
+
+    <!-- 诊断（#428 / #427） -->
+    <string name="section_diag">诊断</string>
+    <string name="diag_intro">连接在后台掉了、又要重新授权 root 这类问题，先看这里：后台巡检做了什么、系统有没有拦住后台恢复、进程上次是被谁结束的，以及 App 自己的运行记录。需要反馈时点「复制诊断信息」发给开发者（只含状态与原因，不含密钥、连接地址与证书指纹）。</string>
+    <string name="switch_log_share">允许 Hub 读取设备日志</string>
+    <string name="log_share_note">打开后，已连上的 Hub 的管理员可以在网页上读取这台手机上 App 最近的「设备日志」和「Agent 日志」：只读、只给最近几行，送出前会把密钥、令牌这类敏感内容打码，每次读取 Hub 里都有审计记录。默认关闭，随时可以关、立即生效；只能在这里改，Hub 改不了。</string>
+    <string name="toast_log_share_failed">没能保存这个开关（存储不可写？）</string>
+    <string name="diag_exits_title">进程退出记录（新 → 旧）</string>
+    <string name="btn_copy_diag">复制诊断信息</string>
+    <string name="btn_clear_diag">清除设备日志</string>
+    <string name="toast_diag_cleared">已清除设备日志</string>
+    <string name="diag_log_empty">（设备日志还是空的）</string>
+</resources>

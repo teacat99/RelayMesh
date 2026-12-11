@@ -157,6 +157,10 @@ func (h *APIHandler) CreateWorkflow(c *gin.Context) {
 		}
 	}
 
+	// 编号上原来的已归档会话被整体搬走了（#322）：别的页面里缓存着旧编号下的几轮，要整体丢掉重取，所以先于下面的会话事件广播。
+	if rel := res.Session.Released; rel != nil {
+		h.broadcastWorkflowIDsChanged("released", rel.WorkflowID, rel.MovedTo)
+	}
 	// 其它已打开的网页（和手机）靠这条事件立刻看到新会话；载荷与 GET /sessions/:id 等价。
 	h.broadcastSession("session_updated", res.Session)
 	out := gin.H{
@@ -164,6 +168,9 @@ func (h *APIHandler) CreateWorkflow(c *gin.Context) {
 		"workflow_id":  wf,
 		"session":      h.sessionPayload(res.Session),
 		"start_prompt": res.StartPrompt,
+	}
+	if res.Session.Released != nil {
+		out["released"] = res.Session.Released
 	}
 	if res.Branch != nil {
 		out["branch"] = h.store.BranchBriefs(ctx, []model.WorkflowBranch{*res.Branch})[0]

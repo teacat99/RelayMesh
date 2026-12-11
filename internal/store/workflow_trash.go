@@ -150,7 +150,21 @@ func trashBlockers(db *gorm.DB, wf string) ([]string, error) {
 		out = append(out, fmt.Sprintf("还有 %d 轮没有归档：先把整条会话归档，再删除", notArchived))
 	}
 
-	// 仍在（未归档的）群聊里的成员：成员关系还指着它，删掉会让群里留下一个找不到的成员。
+	bindings, err := workflowBindingBlockers(db, wf, "删除")
+	if err != nil {
+		return nil, err
+	}
+	return append(out, bindings...), nil
+}
+
+// workflowBindingBlockers 列出「别的东西还指着这个编号」的几种情形：删除这条会话（回收站）与把它的编号腾给新会话（#322）都要先过这一关，
+// 否则那些东西会悄悄变成指向另一条会话。then 是处理完之后要做的事（「删除」「开新会话」），只用来写提示。
+//   - 仍在（未归档的）群聊里的成员：成员关系还指着它；
+//   - 进行中的分支关系（它是分支，或它有分支）；
+//   - 待答复的确认卡：答复会送到「这个编号」的当前会话，而不是当初提问的那一条。
+func workflowBindingBlockers(db *gorm.DB, wf, then string) ([]string, error) {
+	var out []string
+
 	var groupTitles []string
 	if err := db.Model(&model.ConversationMember{}).
 		Joins("JOIN conversations ON conversations.id = conversation_members.conversation_id").
@@ -161,7 +175,7 @@ func trashBlockers(db *gorm.DB, wf string) ([]string, error) {
 		return nil, err
 	}
 	if len(groupTitles) > 0 {
-		out = append(out, "仍是群聊"+quoteTitles(groupTitles, 3)+"的成员：先在群聊里把它移出，再删除")
+		out = append(out, "仍是群聊"+quoteTitles(groupTitles, 3)+"的成员：先在群聊里把它移出，再"+then)
 	}
 
 	var branches int64
@@ -171,7 +185,7 @@ func trashBlockers(db *gorm.DB, wf string) ([]string, error) {
 		return nil, err
 	}
 	if branches > 0 {
-		out = append(out, fmt.Sprintf("还有 %d 个进行中的分支关系：先关闭分支，再删除", branches))
+		out = append(out, fmt.Sprintf("还有 %d 个进行中的分支关系：先关闭分支，再%s", branches, then))
 	}
 
 	var pending int64
@@ -179,7 +193,7 @@ func trashBlockers(db *gorm.DB, wf string) ([]string, error) {
 		return nil, err
 	}
 	if pending > 0 {
-		out = append(out, fmt.Sprintf("还有 %d 张待答复的确认卡：先在会话页答复或撤回，再删除", pending))
+		out = append(out, fmt.Sprintf("还有 %d 张待答复的确认卡：先在会话页答复或撤回，再%s", pending, then))
 	}
 	return out, nil
 }
@@ -435,10 +449,7 @@ func (s *Store) TrashWorkflow(ctx context.Context, in TrashInput) (*model.Workfl
 		}
 
 		// 原表里删干净：与 DeleteFeedbackSession 在「工作流清空」时清理的那几张一致，再加上追加指令。
-		for _, m := range []any{
-			&model.FeedbackSession{}, &model.QueuedFeedback{}, &model.WorkflowPhaseState{}, &model.WorkflowCheckpoint{},
-			&model.WorkflowNote{}, &model.WorkflowDraft{}, &model.DraftImage{},
-		} {
+		for _, m := range workflowSessionTables() {
 			if err := tx.Where("workflow_id = ?", wf).Delete(m).Error; err != nil {
 				return err
 			}

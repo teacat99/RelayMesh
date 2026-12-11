@@ -7,18 +7,30 @@ import (
 
 // Agent 的「自动升级」协议（方案见文档库 design/agent-auto-upgrade.md）。
 //
-// 信任边界与「Web 一键升级」一致：是否自动升级由主机所有者在主机本地决定
-// （relaymesh-agent auto-upgrade enable --mode notify|silent），Hub 无法替他选，也无法远程打开。
-// Agent 在握手里声明本机选的模式（Meta.AutoUpgrade）；Hub 从不主动推送——它只回答 Agent 主动发来的检查。
-// 这样「什么时候去问、问完怎么办」始终是主机自己的决定，Hub 一侧只有「总闸」可以让它一律回答「不提供」。
+// 信任边界：自动升级的同意放在主机本地的同意文件里（relaymesh-agent auto-upgrade enable --mode notify|silent），
+// 时间段、空闲参数与钉住的发布公钥只能在主机上改；Agent 在握手里声明本机选的模式（Meta.AutoUpgrade）。
+// 检查与升级请求（auto_upgrade_check / auto_upgrade_request）永远由 Agent 主动发起，Hub 只回答——
+// 「什么时候去问、问完怎么办」始终是主机自己的决定，Hub 一侧还有一个「总闸」可以让它一律回答「不提供」。
+//
+// 远程设置（#362，用户 Q294 / Q299 拍板）：Hub 的管理员可以在 Web 上替一台主机把「模式」设为 off / notify / silent，
+// 前提是这台主机的 Agent 在握手里声明了 Meta.AutoUpgradeRemote = allowed（新版本才会声明，旧版本不声明、Hub 就不发）。
+// 这个帧（auto_upgrade_set）里只有一个字段能改：模式。时间段、空闲参数、钉住的公钥、下载地址……一概不在帧里，
+// Agent 也不会从帧里取这些东西；它只改本机同意文件里的模式（保留所有者原来的其余设置），并在回执里说清楚结果。
+// 即使 Hub 被攻破，最坏也只是把主机切到「提示」或「静默」——静默升级仍要验发布签名，签名对不上就既不运行也不安装。
 
 // 文本控制帧类型。
 const (
-	TAutoUpgradeCheck   = "auto_upgrade_check"   // Agent → Hub：问「有没有比我新的版本」
-	TAutoUpgradeOffer   = "auto_upgrade_offer"   // Hub → Agent：对一次检查的回答
-	TAutoUpgradeRequest = "auto_upgrade_request" // Agent → Hub：静默模式下，「我现在就要升级到这个版本，请给我下载凭据」
-	TAutoUpgradeGrant   = "auto_upgrade_grant"   // Hub → Agent：对一次请求的裁决；只有 granted 带下载凭据与发布签名
+	TAutoUpgradeCheck     = "auto_upgrade_check"      // Agent → Hub：问「有没有比我新的版本」
+	TAutoUpgradeOffer     = "auto_upgrade_offer"      // Hub → Agent：对一次检查的回答
+	TAutoUpgradeRequest   = "auto_upgrade_request"    // Agent → Hub：静默模式下，「我现在就要升级到这个版本，请给我下载凭据」
+	TAutoUpgradeGrant     = "auto_upgrade_grant"      // Hub → Agent：对一次请求的裁决；只有 granted 带下载凭据与发布签名
+	TAutoUpgradeSet       = "auto_upgrade_set"        // Hub → Agent：管理员在 Web 上替这台主机设置自动升级的模式（只带模式）
+	TAutoUpgradeSetResult = "auto_upgrade_set_result" // Agent → Hub：对一次设置的回执（成功与否、生效后的模式）
 )
+
+// Meta.AutoUpgradeRemote 的取值：Agent 愿意接受 Hub 远程设置自动升级模式。空串 = 不接受（旧版本、前台运行、
+// 不支持自动升级的系统）：Hub 一律不发 auto_upgrade_set，界面上只给「到主机上执行的命令」。
+const AutoUpgradeRemoteAllowed = "allowed"
 
 // Meta.AutoUpgrade 的取值。空串表示这个 Agent 不提供自动升级（旧版本、前台运行、临时身份、暂不支持的系统）。
 const (
@@ -29,6 +41,9 @@ const (
 
 // ValidAutoUpgradeMode 判断 s 是否是「主机所有者可以选的开启模式」（不含 off：关闭是删除同意，不是一种模式）。
 func ValidAutoUpgradeMode(s string) bool { return s == AutoUpgradeNotify || s == AutoUpgradeSilent }
+
+// ValidAutoSetMode 判断 s 是否是 auto_upgrade_set 允许带的模式：off 也在其中——远程「收紧」永远允许。
+func ValidAutoSetMode(s string) bool { return s == AutoUpgradeOff || ValidAutoUpgradeMode(s) }
 
 // AutoUpgradeOffer.Status 的取值。
 const (
@@ -171,4 +186,67 @@ var autoWindowRe = regexp.MustCompile(`^([01][0-9]|2[0-3]):[0-5][0-9]-([01][0-9]
 // ValidAutoWindow 判断 s 是否是合规的时间段写法（不含空串）。起止相同的写法（如 03:00-03:00）含义含糊，不合规。
 func ValidAutoWindow(s string) bool {
 	return autoWindowRe.MatchString(s) && s[:5] != s[6:]
+}
+
+// AutoUpgradeSet 是 Hub 替主机设置自动升级模式的帧（#362）。只有标识与模式：别的一切（时间段、空闲参数、钉住的公钥）
+// 都不在帧里，Agent 也不会从帧里取。Hub 只会对声明了 Meta.AutoUpgradeRemote 的 Agent 发它。
+type AutoUpgradeSet struct {
+	T  string `json:"t"`
+	ID string `json:"id"`
+	// Mode 是 AutoUpgradeOff / AutoUpgradeNotify / AutoUpgradeSilent。
+	Mode string `json:"mode"`
+}
+
+// Validate 检查字段格式。
+func (m AutoUpgradeSet) Validate() error {
+	switch {
+	case !upgradeIDRe.MatchString(m.ID):
+		return errors.New("auto_upgrade_set id 格式不对")
+	case !ValidAutoSetMode(m.Mode):
+		return errors.New("auto_upgrade_set 的模式必须是 off、notify 或 silent")
+	}
+	return nil
+}
+
+// AutoUpgradeSetResult.Reason 的取值（失败时给出稳定的代码，界面据此选择说法；Detail 是给人看的原文）。
+const (
+	AutoSetNotSupported = "not_supported" // 这个 Agent 不接受远程设置（不是被 systemd 管理的常驻服务、临时身份、没有设置通道）
+	AutoSetBadMode      = "bad_mode"      // 模式不认识（Hub 与 Agent 版本不一致时的兜底）
+	AutoSetBrokenFile   = "broken_file"   // 本机的同意文件读不懂：不替所有者猜，请他在本机处理
+	AutoSetBrokenConfig = "broken_config" // 本机同意文件里的设置有问题（时间段 / 公钥 / 空闲参数写法不对）：静默不会进行，不能在此基础上打开
+	AutoSetNoKeys       = "no_keys"       // 静默模式需要至少一把可信的发布公钥，这台主机一把都没有
+	AutoSetWriteFailed  = "write_failed"  // 写同意文件失败（权限、磁盘）
+)
+
+// AutoUpgradeSetResult 是 Agent 对一次设置的回执。Hub 收到后必须先过 Sanitized：它来自对端，不可信。
+type AutoUpgradeSetResult struct {
+	T  string `json:"t"`
+	ID string `json:"id"`
+	// OK 为 true 表示主机已经是请求的模式（包括「本来就是」）。
+	OK bool `json:"ok"`
+	// Mode 是回执时本机生效的模式（OK 时必有；失败时也尽量给出，供界面显示「仍是 …」）。
+	Mode string `json:"mode,omitempty"`
+	// Reason 是失败原因代码（AutoSet*）；Detail 是给人看的说明。
+	Reason string `json:"reason,omitempty"`
+	Detail string `json:"detail,omitempty"`
+}
+
+// Sanitized 返回净化后的副本；标识不合规、或 OK 却没有合规的模式时返回 false。
+func (m AutoUpgradeSetResult) Sanitized() (AutoUpgradeSetResult, bool) {
+	if !upgradeIDRe.MatchString(m.ID) {
+		return AutoUpgradeSetResult{}, false
+	}
+	out := AutoUpgradeSetResult{T: TAutoUpgradeSetResult, ID: m.ID, OK: m.OK}
+	if ValidAutoSetMode(m.Mode) {
+		out.Mode = m.Mode
+	}
+	if m.OK {
+		if out.Mode == "" {
+			return AutoUpgradeSetResult{}, false
+		}
+		return out, true
+	}
+	out.Reason = SanitizeText(m.Reason, 24)
+	out.Detail = SanitizeText(m.Detail, MaxUpgradeDetailRunes)
+	return out, true
 }

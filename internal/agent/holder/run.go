@@ -172,7 +172,15 @@ func Run(ctx context.Context, opts RunOptions) error {
 		opts.Ready(socket)
 	}
 
-	var drain <-chan time.Time
+	var (
+		drain       <-chan time.Time
+		drainTicker *time.Ticker
+	)
+	defer func() {
+		if drainTicker != nil {
+			drainTicker.Stop()
+		}
+	}()
 	for {
 		select {
 		case <-ctx.Done():
@@ -188,12 +196,26 @@ func Run(ctx context.Context, opts RunOptions) error {
 				host.Close(true)
 				return nil
 			}
+			// 排空请求在被运行循环取走之前就可能已被撤销（cancel_drain）：令牌还在、状态已经回到正常，不能再进入排空。
+			if !host.Draining() {
+				opts.Logf("排空请求在开始处理之前已被撤销，继续正常运行")
+				continue
+			}
 			sessions, runs := host.RunningWork()
 			opts.Logf("收到排空请求：不再接受新会话和新命令，等待运行中的会话（%d 个）与模型命令（%d 条）结束", sessions, runs)
-			t := time.NewTicker(drainPollInterval)
-			defer t.Stop()
-			drain = t.C
+			if drainTicker != nil {
+				drainTicker.Stop()
+			}
+			drainTicker = time.NewTicker(drainPollInterval)
+			drain = drainTicker.C
 		case <-drain:
+			// 排空期间被撤销了（cancel_drain）：不再等着退出，恢复正常运行。
+			if !host.Draining() {
+				opts.Logf("排空已被撤销：恢复接受新会话和新命令，继续正常运行")
+				drainTicker.Stop()
+				drainTicker, drain = nil, nil
+				continue
+			}
 			// 会话与模型命令分属两个管理器，必须两边都归零才能退出：只数会话会在命令还在跑时把它们终止。
 			if sessions, runs := host.RunningWork(); sessions == 0 && runs == 0 {
 				opts.Logf("所有会话和模型命令都已结束，守护进程退出")

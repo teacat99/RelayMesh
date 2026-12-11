@@ -144,7 +144,7 @@ func TestListFeedbackSessionsBriefCovering_HonoursFilters(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 默认（不带状态）：归档的工作流也要补一行（侧栏的「已归档」芯片与归档库靠它）
+	// 默认（不带状态）：归档的工作流也要补一行（归档库与侧栏列表尾部「已归档的会话」入口靠它；#403 起侧栏已没有「已归档」芯片）
 	all, err := st.ListFeedbackSessionsBriefCovering(ctx, "", "", 5)
 	if err != nil {
 		t.Fatal(err)

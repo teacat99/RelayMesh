@@ -363,6 +363,47 @@ tar tzf relaymesh-data-<日期>.tgz > /dev/null && docker compose down && rm -rf
 
 服务端数据库迁移只增不改：旧版本可以直接打开新版本升级过的数据库，往返升级与回滚数据完整；新版本才有的功能所产生的数据，旧版本可能不显示，升回去就能看到。
 
+**可选：升级前置门（让升级那十来秒里的调用不失败；只适用于路径 A）**
+
+升级会重建 Hub 容器，Hub 的端口大约有十来秒没人监听：MCP 客户端撞上连接错误，往往把服务判成失联。想让这段时间「无感」，可以在 Hub 前面加一个常驻的薄代理 `relaymesh front`（和 Hub 同一个镜像里的子命令）：升级只重启 Hub，前置门自己不动；Hub 不在时到达的请求先被它**按住**，Hub 一回来就原样送达——客户端只觉得这一次调用慢了几秒。等了设置里的时长（Web 设置页「升级期间请求最多等待」，0～120 秒，默认 30 秒，0 = 不等待）Hub 还没回来，才回一条「升级中，约 N 秒后再试（本次调用未执行）」的回执，MCP 客户端会把它当成一次正常的工具结果，不会判定失联。
+
+```yaml
+# docker-compose.yml：Hub 服务里去掉原来发布 18775 的那一行 ports（HTTPS 的映射留在 Hub 上，前置门只代理 HTTP 端口），再加一个服务：
+  relaymesh-front:
+    image: teacat99/relaymesh:<固定的版本号>     # 别写 latest，也别和 Hub 用同一个标签：见下面「升级命令」
+    container_name: relaymesh-front
+    restart: unless-stopped
+    command: ["front"]
+    ports:
+      - "127.0.0.1:18775:18775"                  # 把 Hub 原来的那一个 HTTP 端口映射原样搬过来
+    environment:
+      - RELAYMESH_FRONT_LISTEN=:18775
+      - RELAYMESH_FRONT_UPSTREAM=relaymesh:18775 # Hub 的服务名与容器内端口，走容器网络，不经宿主端口
+      - RELAYMESH_FRONT_CONFIG=/front/config.json
+    volumes:
+      - ./data/front:/front:ro                   # 必须挂「目录」：Hub 用写临时文件再改名的方式更新配置，单个文件的挂载读到的是旧内容
+    healthcheck:
+      test: ["CMD", "/app/relaymesh", "front", "healthcheck"]
+      interval: 30s
+```
+
+```bash
+# 先建配置目录，属主与权限和 data 保持一致（Hub 要往里写 config.json；目录不存在时 Hub 不会写，设置页会提示「没有部署前置门」）
+mkdir -p data/front && chown --reference=data data/front && chmod --reference=data data/front
+docker compose up -d                              # 首次切换：入口会有约 2～3 秒连接被拒绝，之后升级就无感了
+# 以后的升级命令改成只更新 Hub（不带 --no-deps 会把前置门也重建，那一刻入口又断了）：
+docker compose pull relaymesh && docker compose up -d --no-deps relaymesh
+```
+
+要点：
+
+- 前置门的镜像标签固定；它很少需要更新（要更新时把标签改成新版本号，再 `docker compose up -d relaymesh-front`，那一刻入口有一两秒的重启）。
+- 前面还有别的反向代理（Nginx / Caddy / OpenResty）时，让它的读超时大于设置里的等待时长（Nginx / OpenResty 默认 60 秒，等待时长设到 45 秒以上网页会提示），否则反代会先报 504。
+- 少数极端情形仍会看到「升级切换时连接被中断，本次调用可能已执行也可能没有」：恰好在 Hub 关停的瞬间，已经送出但还没被 Hub 取走的请求被系统重置，前置门无法分辨它有没有被执行，所以不会替你重发——先确认结果再决定是否重试。
+- 上游名字（`relaymesh`）解析到不在容器网络里的地址时（个别网络的 DNS 会为任何名字返回一个「假地址」），前置门不会去连它，而是继续按住请求；上游写成 IP 地址或确实要连网络外的地址时加 `--allow-offlink`（环境变量 `RELAYMESH_FRONT_ALLOW_OFFLINK=1`）。
+- 停用：把 Hub 的 `ports` 放回去、删掉 `relaymesh-front` 服务，`docker compose up -d --remove-orphans`；设置页的等待时长随之不再生效（设置本身仍保存）。
+- 前置门日志里的 `上游恢复：不可达 X 秒，期间被按住后送达 N 个请求（最久 Y 秒），超时回执 M 个` 就是每次升级期间它做了什么：`docker logs relaymesh-front`。
+
 **路径 B（systemd）**
 
 ```bash

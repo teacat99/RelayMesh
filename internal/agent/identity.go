@@ -20,6 +20,16 @@ const (
 // ErrNoIdentity 表示持久身份文件不存在。
 var ErrNoIdentity = errors.New("identity file does not exist")
 
+// ErrIdentityNotOwned 表示身份文件属于别的用户，当前用户不能读它：status 之类的只读命令据此提示「用 sudo 再看一次」，
+// 而不是让人以为身份本身有问题。
+var ErrIdentityNotOwned = errors.New("identity file is owned by another user")
+
+// notOwnedError 是带完整说明的「身份文件属于别的用户」：文字面向使用者，errors.Is 认 ErrIdentityNotOwned。
+type notOwnedError struct{ msg string }
+
+func (e *notOwnedError) Error() string        { return e.msg }
+func (e *notOwnedError) Is(target error) bool { return target == ErrIdentityNotOwned }
+
 // Identity 是 Agent 的身份：一对 Ed25519 密钥。机器码由公钥派生，服务端只保存公钥，
 // 因此「知道机器码」不等于「能冒充该主机」——冒充需要私钥。
 type Identity struct {
@@ -134,7 +144,8 @@ func createIdentity(dir string) (*Identity, error) {
 	return id, nil
 }
 
-// writeFileAtomic 先写同目录的临时文件（权限从创建时就是 perm）再原子替换，崩溃时不会留下半截密钥。
+// writeFileAtomic 先写同目录的临时文件（权限从创建时就是 perm）并 fsync，再原子替换并 fsync 目录：
+// 崩溃或断电时不会留下半截密钥，也不会让已经「写成功」的文件回到旧内容。
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, ".tmp-"+filepath.Base(path)+"-*")
@@ -163,9 +174,10 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 		cleanup()
 		return err
 	}
-	if err := os.Rename(tmpName, path); err != nil {
+	if err := RenameReplace(tmpName, path); err != nil {
 		cleanup()
 		return err
 	}
-	return nil
+	// 改名本身也要落盘：否则断电后可能回到改名之前（旧内容，或者根本没有这个文件）。
+	return SyncDir(dir)
 }

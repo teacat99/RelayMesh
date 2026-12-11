@@ -2,7 +2,7 @@
 // 任务详情：桌面（≥768px）是居中的弹窗，手机保持原来的右侧抽屉；两者共用同一份内容（createReusableTemplate）。
 //
 // 内容的取舍：打开它是为了「看懂这是什么任务、做到哪了、验证过没有」，所以首屏只放这几样——
-//   内容（描述）→ 状态 / 阶段 → 当前进度与结论 → 批次 → 最近进展；
+//   内容（描述）→ 状态 / 阶段 → 当前进度与结论 → 父任务 / 子任务 → 最近进展；
 // 改名、所属模块、完成度、类型、标签、引用、关联会话、来源这些「属性」折叠进「更多信息」。
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import dayjs from 'dayjs'
@@ -16,9 +16,12 @@ import WorkProgressBar from './WorkProgressBar.vue'
 import WorkTrack from './WorkTrack.vue'
 import TaskConfirmSection from '../confirms/TaskConfirmSection.vue'
 import LinkedText from './LinkedText.vue'
+import WorkScheduleSection from './WorkScheduleSection.vue'
+import WorkParkDialog from './WorkParkDialog.vue'
 import DraftRestoredNote from '../DraftRestoredNote.vue'
 import { useWorkItemStore } from '../../stores/workItems'
 import { useLocalDraft } from '../../composables/useLocalDraft'
+import { useWorkPark } from '../../composables/useWorkPark'
 import { workErrorMessage, workItemsApi, type WorkItemPatch } from '../../api/workItems'
 import { clearLocalDraft, draftScopes } from '../../lib/localDraft'
 import { copyText } from '../../lib/terminal/clipboard'
@@ -33,15 +36,18 @@ import {
   WORK_STATE_META,
   assigneeView,
   batchProgress,
+  canFinishParent,
   checkTitle,
   describeTransition,
   eventLabel,
   eventTone,
+  hasResumePath,
   isCompacted,
   isWorkKind,
   lengthHint,
   moduleOptions,
   parseLabelInput,
+  parentAllAbandoned,
   parseRefInput,
   progressView,
   relativeTime,
@@ -50,6 +56,7 @@ import {
   UNASSIGNED_LABEL,
   workRef,
   workflowLabel,
+  type ParkInput,
   type WorkItem,
   type WorkKind,
   type WorkStage,
@@ -299,9 +306,19 @@ function revert() {
   errorText.value = ''
 }
 
+// 搁置 / 废弃要先补一句话（怎么回来 / 为什么不做了）：弹出对话框收齐后一次提交（#424）
+const park = useWorkPark()
+async function onParkConfirm(input: ParkInput) {
+  await park.confirm(input)
+}
+
 async function changeState(next: WorkState) {
   const d = item.value
   if (!d || next === d.state) return
+  if (next === 'shelved' || next === 'abandoned') {
+    park.start(d, next)
+    return
+  }
   stateBusy.value = true
   errorText.value = ''
   try {
@@ -544,6 +561,12 @@ async function unlink(sessionId: string) {
 // ---------- 展示辅助 ----------
 
 const batch = computed(() => (item.value ? batchProgress(item.value) : null))
+/** 子任务都完成了、父任务自己还开着：提示可以完成父任务（不自动改状态）。 */
+const canFinish = computed(() => (item.value ? canFinishParent(item.value) : false))
+/** 子任务全被废弃、父任务自己还开着：该收口了。 */
+const allAbandoned = computed(() => (item.value ? parentAllAbandoned(item.value) : false))
+/** 搁置的任务有没有写怎么回来（旧规则之前搁置的可能没有）。 */
+const shelvedNoPath = computed(() => (item.value?.state === 'shelved' ? !hasResumePath(item.value) : false))
 const compacted = computed(() => (item.value ? isCompacted(item.value, props.now) : false))
 const stateTone = computed(() => (item.value ? TONE_CLASSES[WORK_STATE_META[item.value.state]?.tone || 'slate'] : TONE_CLASSES.slate))
 const canAddChild = computed(() => props.allowAddChild && !!item.value && !item.value.parent_id)
@@ -684,6 +707,9 @@ const chipIdle = 'border-border/70 text-muted-foreground hover:bg-muted hover:te
         </div>
       </section>
 
+      <!-- 计划：截止 / 不早于 / 前置（#330 R2）。规划信息而不是进展，自己保存、不绑在页脚的「保存」上；点前置里的 #N / Q<N> 与描述里的引用走同一条跳转 -->
+      <WorkScheduleSection :item="item" @click="onRefClick" />
+
       <!-- 状态与阶段：人可以置为任何状态；智能体在开发流程走完（回归 / e2e / 冒烟通过）后直接置为「已完成」并写下结论。阶段与「类型」「状态」互相独立 -->
       <section class="space-y-2 rounded-md border border-border/60 bg-muted/20 p-3">
         <div class="flex flex-wrap items-center gap-x-3 gap-y-1.5">
@@ -703,6 +729,14 @@ const chipIdle = 'border-border/70 text-muted-foreground hover:bg-muted hover:te
             </button>
           </div>
         </div>
+        <p v-if="item.state === 'shelved'" class="text-[11px] text-muted-foreground" data-testid="work-detail-shelved-note">
+          <template v-if="item.resume_when">怎么回来：<span class="text-foreground/90">{{ item.resume_when }}</span>。</template>
+          <template v-else-if="shelvedNoPath">这个任务没有写怎么回来（在「搁置必须写恢复条件」之前搁置的）：在下面的「计划」里补一句恢复条件、前置或不早于；决定不做了就改成「已废弃」。</template>
+          <template v-else>回来的路写在下面的「计划」里（前置 / 不早于）；条件满足时智能体的概览会提示恢复。</template>
+        </p>
+        <p v-if="item.state === 'abandoned'" class="text-[11px] text-muted-foreground" data-testid="work-detail-abandoned-note">
+          已废弃：决定不做了，不计入「未结束」数与完成度，列表里默认折叠。想重新做，把状态改回待办 / 进行中即可。
+        </p>
         <p v-if="item.state === 'review'" class="text-[11px] text-muted-foreground" data-testid="work-detail-review-note">
           验证中：开发已完成，智能体在跑回归 / e2e / 热更冒烟，通过后会直接置为「已完成」并写下结论。你发现问题可以退回「进行中」，或在下面发起改进需求。
         </p>
@@ -827,7 +861,7 @@ const chipIdle = 'border-border/70 text-muted-foreground hover:bg-muted hover:te
           <p class="text-[10px] text-muted-foreground">
             <template v-if="item.state === 'done'">已完成 = 100%</template>
             <template v-else-if="progress.from === 'explicit'">手动填写的完成度</template>
-            <template v-else-if="progress.from === 'children'">按子任务完成比例计算{{ batch ? `（${batch.done}/${batch.total}）` : '' }}</template>
+            <template v-else-if="progress.from === 'children'">按子任务完成比例计算{{ batch ? `（${batch.done}/${batch.total}${batch.abandoned ? `，不含 ${batch.abandoned} 个已废弃` : ''}）` : '' }}</template>
             <template v-else>没有填写具体完成度，进度条由状态推导；在「更多信息」里填写后以填写为准</template>
           </p>
         </div>
@@ -845,19 +879,20 @@ const chipIdle = 'border-border/70 text-muted-foreground hover:bg-muted hover:te
             <span>结论</span>
             <span class="font-mono font-normal normal-case" :class="conclusionHint.over ? 'text-destructive' : ''">{{ conclusionHint.count }}/{{ WORK_LIMITS.conclusion }}</span>
           </span>
-          <textarea v-model="form.conclusion" rows="2" data-testid="work-detail-conclusion" placeholder="1–3 行：最后做成了什么 / 为什么搁置。任务关闭很久之后，这是最终留下来的内容" :class="[fieldClass, 'resize-y py-1.5 leading-relaxed']" />
+          <textarea v-model="form.conclusion" rows="2" data-testid="work-detail-conclusion" placeholder="1–3 行：最后做成了什么 / 为什么搁置或废弃。任务关闭很久之后，这是最终留下来的内容" :class="[fieldClass, 'resize-y py-1.5 leading-relaxed']" />
         </label>
       </section>
 
       <!-- 关联的确认项（计划确认 / 提问 / 决策）：没有时不出现 -->
       <TaskConfirmSection v-if="item.workflow_id" :workflow-id="item.workflow_id" :task-seq="item.seq" />
 
-      <!-- 批次：有子任务或属于某个批次时才出现 -->
-      <section v-if="item.parent_id || store.children.length || canAddChild" class="space-y-1.5">
+      <!-- 父任务 / 子任务：有子任务或属于某个父任务时才出现（只有一层） -->
+      <section v-if="item.parent_id || store.children.length || canAddChild" class="space-y-1.5" data-testid="work-detail-children">
         <div class="flex items-center justify-between">
           <h4 class="flex items-center gap-1" :class="labelClass">
-            <Layers class="size-3" />批次
-            <span v-if="batch" class="font-mono font-normal normal-case">{{ batch.done }}/{{ batch.total }}</span>
+            <Layers class="size-3" />{{ item.parent_id ? '父任务' : '子任务' }}
+            <span v-if="batch" class="font-mono font-normal normal-case" data-testid="work-detail-children-count">{{ batch.done }}/{{ batch.total }}</span>
+            <span v-if="batch?.abandoned || item.child_abandoned" class="font-normal normal-case" data-testid="work-detail-children-abandoned">（另有 {{ item.child_abandoned }} 个已废弃，不计入）</span>
           </h4>
           <button v-if="canAddChild" type="button" class="inline-flex items-center gap-0.5 text-[11px] text-primary hover:underline cursor-pointer" @click="emit('add-child', item)">
             <Plus class="size-3" />添加子任务
@@ -873,8 +908,14 @@ const chipIdle = 'border-border/70 text-muted-foreground hover:bg-muted hover:te
           <span class="font-mono text-foreground/80">#{{ item.parent_seq }}</span>
           <span class="truncate">{{ item.parent_title }}</span>
         </button>
+        <p v-if="canFinish" class="rounded-xs border border-emerald-500/30 bg-emerald-500/5 px-2 py-1 text-[11px] text-emerald-700 dark:text-emerald-300" data-testid="work-detail-can-finish">
+          子任务都完成了，可以完成这个父任务。
+        </p>
+        <p v-else-if="allAbandoned" class="rounded-xs border border-amber-500/30 bg-amber-500/5 px-2 py-1 text-[11px] text-amber-700 dark:text-amber-300" data-testid="work-detail-all-abandoned">
+          子任务已全部废弃：这个父任务也一并废弃，或补上还要做的子任务。
+        </p>
         <ul v-if="store.children.length" class="space-y-1">
-          <li v-for="c in store.children" :key="c.id">
+          <li v-for="c in store.children" :key="c.id" :class="c.state === 'abandoned' ? 'opacity-60' : ''">
             <button
               type="button"
               class="flex w-full items-center gap-2 rounded-xs border border-border/70 px-2 py-1.5 text-left text-xs hover:bg-muted cursor-pointer"
@@ -1107,4 +1148,13 @@ const chipIdle = 'border-border/70 text-muted-foreground hover:bg-muted hover:te
       <ReuseBody />
     </SheetContent>
   </Sheet>
+
+  <WorkParkDialog
+    v-model:open="park.open.value"
+    :item="park.target.value"
+    :initial="park.initial.value"
+    :busy="park.busy.value"
+    :error="park.error.value"
+    @confirm="onParkConfirm"
+  />
 </template>

@@ -2,6 +2,7 @@ package termproto
 
 import (
 	"encoding/json"
+	"math"
 	"regexp"
 	"strings"
 	"unicode"
@@ -311,6 +312,9 @@ type GuiProbeRepo struct {
 	Repo      string `json:"repo"`
 	Rows      int    `json:"rows"`
 	NewAgents int    `json:"new_agents"` // 分组里 New Agent 按钮的个数
+	// NewEnabled 是其中当前可用（没有被禁用）的 New Agent 按钮个数。只有 GuiProbe.Level >= 1 的 Agent 才会报：
+	// 旧 Agent 缺这个字段，0 在那里不代表「全被禁用」，读的人必须先看 Level。
+	NewEnabled int `json:"new_enabled,omitempty"`
 }
 
 // GuiProbeComposer 是一个已挂载会话的输入框摘要：只有「有没有草稿」与提交按钮的文案 / 状态，不含草稿内容。
@@ -330,11 +334,49 @@ type GuiProbe struct {
 	Selected  string `json:"selected,omitempty"`  // 当前选中行的会话编号
 	Blockers  int    `json:"blockers,omitempty"`  // 窗口里可见的对话框个数
 
-	Checks    []GuiCheck         `json:"checks,omitempty"`
-	RowsTotal int                `json:"rows_total,omitempty"` // 侧栏里的会话行总数（Rows 可能被截断到 MaxGuiProbeRows）
-	Rows      []GuiProbeRow      `json:"rows,omitempty"`
-	Repos     []GuiProbeRepo     `json:"repos,omitempty"`
-	Composers []GuiProbeComposer `json:"composers,omitempty"`
+	// Level 是摘要的详细程度：缺省（0）= 只有基础字段的旧 Agent；1 起额外报告新建会话就绪度要用的事实
+	// （分组的 NewEnabled 与 ReposTotal、orphan_editors 和 foreground_draft 两项自检、Running）。
+	// Hub 据此区分「没有问题」与「这个 Agent 不报这一项」：后者只能是未知，不能当作通过。
+	Level int `json:"level,omitempty"`
+
+	Checks     []GuiCheck         `json:"checks,omitempty"`
+	RowsTotal  int                `json:"rows_total,omitempty"`  // 侧栏里的会话行总数（Rows 可能被截断到 MaxGuiProbeRows）
+	ReposTotal int                `json:"repos_total,omitempty"` // 侧栏里的仓库分组总数（Repos 可能被截断到 MaxGuiProbeRepos；Level 1 起才报）
+	Running    int                `json:"running,omitempty"`     // 行上状态文案是「运行中」的会话行个数（Level 1 起才报）
+	Rows       []GuiProbeRow      `json:"rows,omitempty"`
+	Repos      []GuiProbeRepo     `json:"repos,omitempty"`
+	Composers  []GuiProbeComposer `json:"composers,omitempty"`
+
+	// Proc 是 Cursor 进程树的只读指标：只在主机所有者于同意文件里开了 maintain=observe 时才有。
+	Proc *GuiProc `json:"proc,omitempty"`
+}
+
+// GuiProbeLevel 是当前 Agent 报告的摘要详细程度（见 GuiProbe.Level）。
+const GuiProbeLevel = 1
+
+// 进程指标的状态（GuiProc.State）。
+const (
+	GuiProcRunning     = "running"     // 找到了 Cursor 主进程，指标有效
+	GuiProcWarming     = "warming"     // 找到了，但采样还不够一个区间：CPU 还算不出来
+	GuiProcNotFound    = "not_found"   // 没有进程带着同意文件里那个调试端口（Cursor 没开，或没用调试端口启动）
+	GuiProcAmbiguous   = "ambiguous"   // 有多个这样的主进程，不挑一个
+	GuiProcUnsupported = "unsupported" // 这个平台读不了进程信息
+	GuiProcError       = "error"       // 读进程信息时出错
+)
+
+// GuiProc 是 Cursor 进程树的指标。**不含命令行、路径与任何参数。**
+// 主进程 = 命令行带 --remote-debugging-port=端口号（端口取自同意文件）且父进程没有带它的那个；进程树 = 主进程与它的全部后代。
+type GuiProc struct {
+	State     string `json:"state"`
+	Procs     int    `json:"procs,omitempty"`      // 进程树里的进程个数（含主进程）
+	UptimeSec int64  `json:"uptime_sec,omitempty"` // 主进程已经运行了多少秒
+	// CPUNow 是最近一个采样区间里整棵树的 CPU 使用率，CPUAvg 是窗口内的平均值；单位是「占一个逻辑核的百分比」（和 top 一样，可以超过 100）。
+	CPUNow    float64 `json:"cpu_now,omitempty"`
+	CPUAvg    float64 `json:"cpu_avg,omitempty"`
+	WindowSec int     `json:"window_sec,omitempty"` // CPUAvg 实际覆盖了多少秒（刚开始采样时小于配置的窗口）
+	Samples   int     `json:"samples,omitempty"`    // 窗口内的采样个数
+	RSSMB     int     `json:"rss_mb,omitempty"`     // 整棵树的常驻内存（MiB）
+	Note      string  `json:"note,omitempty"`       // 给人看的一句备注（已净化）
 }
 
 // GuiRes 是 Agent→Hub 的 GUI 动作应答。Outcome 是权威字段，OK 只是它的派生（sent / read 为真）。
@@ -462,6 +504,11 @@ func (p *GuiProbe) sanitized() *GuiProbe {
 		Selected:  guiProbeID(p.Selected),
 		Blockers:  clampGuiCount(p.Blockers),
 		RowsTotal: clampGuiCount(p.RowsTotal),
+
+		Level:      max(0, min(p.Level, maxGuiProbeLevel)),
+		ReposTotal: clampGuiCount(p.ReposTotal),
+		Running:    clampGuiCount(p.Running),
+		Proc:       p.Proc.sanitized(),
 	}
 	for _, c := range p.Checks {
 		if len(out.Checks) >= MaxGuiProbeChecks {
@@ -494,7 +541,9 @@ func (p *GuiProbe) sanitized() *GuiProbe {
 		if name == "" {
 			continue
 		}
-		out.Repos = append(out.Repos, GuiProbeRepo{Repo: name, Rows: clampGuiCount(repo.Rows), NewAgents: clampGuiCount(repo.NewAgents)})
+		out.Repos = append(out.Repos, GuiProbeRepo{
+			Repo: name, Rows: clampGuiCount(repo.Rows), NewAgents: clampGuiCount(repo.NewAgents), NewEnabled: clampGuiCount(repo.NewEnabled),
+		})
 	}
 	for _, c := range p.Composers {
 		if len(out.Composers) >= MaxGuiProbeComposers {
@@ -508,7 +557,55 @@ func (p *GuiProbe) sanitized() *GuiProbe {
 	if out.RowsTotal < len(out.Rows) {
 		out.RowsTotal = len(out.Rows)
 	}
+	if out.Level >= 1 && out.ReposTotal < len(out.Repos) {
+		out.ReposTotal = len(out.Repos)
+	}
 	return out
+}
+
+// maxGuiProbeLevel 是 Hub 认得的最高详细程度；Agent 报更高的值按它处理（更新的 Agent 一定兼容旧字段）。
+const maxGuiProbeLevel = GuiProbeLevel
+
+// 进程指标各字段的合理上限：Agent 的值不可信，夹在范围内再给人看。
+const (
+	maxGuiProcCount  = 100000
+	maxGuiProcUptime = 10 * 365 * 24 * 3600 // 十年
+	maxGuiProcCPU    = 1e6                  // 占一个逻辑核的百分比；远超任何真实机器
+	maxGuiProcWindow = 24 * 3600
+	maxGuiProcRSSMB  = 16 << 20 // 16 TiB
+)
+
+// sanitized 返回净化后的副本（p 为 nil 时返回 nil）：状态落在已知集合里（未知的按 error 处理），数值夹在范围内，备注按纯文本净化。
+func (p *GuiProc) sanitized() *GuiProc {
+	if p == nil {
+		return nil
+	}
+	out := &GuiProc{
+		Procs:     max(0, min(p.Procs, maxGuiProcCount)),
+		UptimeSec: max(0, min(p.UptimeSec, maxGuiProcUptime)),
+		CPUNow:    clampGuiFloat(p.CPUNow, maxGuiProcCPU),
+		CPUAvg:    clampGuiFloat(p.CPUAvg, maxGuiProcCPU),
+		WindowSec: max(0, min(p.WindowSec, maxGuiProcWindow)),
+		Samples:   max(0, min(p.Samples, maxGuiProcCount)),
+		RSSMB:     max(0, min(p.RSSMB, maxGuiProcRSSMB)),
+		Note:      SanitizeText(p.Note, 120),
+	}
+	switch p.State {
+	case GuiProcRunning, GuiProcWarming, GuiProcNotFound, GuiProcAmbiguous, GuiProcUnsupported, GuiProcError:
+		out.State = p.State
+	default:
+		out.State = GuiProcError
+	}
+	return out
+}
+
+// clampGuiFloat 把 v 夹在 [0, hi]；NaN 与无穷当作 0（它们既进不了 JSON，也说明数据不可信）。
+func clampGuiFloat(v, hi float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return 0
+	}
+	// 保留一位小数：界面只显示整数百分比，更多位数没有意义，还会让 JSON 变长
+	return math.Round(min(v, hi)*10) / 10
 }
 
 // guiProbeID 净化 probe 里的行编号：Cursor 的对话编号是小写 UUID，其余写法（别的会话类型）只允许 [A-Za-z0-9_-]，限 64 个字符，不合规的丢弃。

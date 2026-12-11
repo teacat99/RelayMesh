@@ -18,6 +18,7 @@ import PendingTopBar from '../components/shell/PendingTopBar.vue'
 import ArtifactPreviewPane from '../components/artifact/ArtifactPreviewPane.vue'
 import { useProjectDocStore } from '../stores/projectDocs'
 import WorkflowTaskStrip from '../components/feedback/WorkflowTaskStrip.vue'
+import CapsuleReminderBar from '../components/feedback/CapsuleReminderBar.vue'
 import { lazyDialog, lazyPage } from '../utils/lazyComponent'
 import { chunkLoaders } from '../utils/lazyChunks'
 import { useWorkItemStore } from '../stores/workItems'
@@ -30,10 +31,17 @@ import type { FeedbackSession, SessionImage } from '../api/types'
 import { toast } from 'vue-sonner'
 import { AlertTriangle, RefreshCw, WifiOff } from 'lucide-vue-next'
 import { perfMark, perfMeasure } from '../utils/perf'
-import { appendedToast, retractedToast } from '../lib/inbox'
+import { appendedToast, requeuedToast, retractedToast } from '../lib/inbox'
 import { isNotice, onlyRounds } from '../lib/asyncMode'
 import { isDeepLinkPending } from '../lib/notifyBus'
+import { homeLocation, routeWriting, workflowKeyOf } from '../lib/sessionRoute'
 import { setToastAnchor } from '../lib/toastAnchor'
+import { browserDraftStorage } from '../lib/localDraft'
+import { newOutboxOwner } from '../lib/sendOutbox'
+import { recoverOutbox, sendWithOutbox, type RestoredContent } from '../lib/sendOutboxFlow'
+import { nextRetractCheck, reconcileRetracts, runRetract, type RetractReport } from '../lib/retractFlow'
+import { retractAdapterFor, type RetractApis } from '../lib/retractAdapters'
+import type { RetractKind } from '../lib/retractPending'
 import {
   SIDEBAR_PREF_KEY,
   countVisibleWorkflows,
@@ -70,11 +78,15 @@ const docStore = useProjectDocStore()
 const activeItemType = ref<'feedback' | 'task'>('feedback')
 const activeItemId = ref<string | null>(null)
 
+// 界面此刻显示的工作流键，以及地址上的深链是不是还没处理完（#353 C1：处理完的地址一直带着 ?wf=<当前工作流>，所以要和它比；
+// 正在把选中写回地址的那一小段里地址是旧的、不算深链）。
+const selectedWfKey = computed(() => workflowKeyOf(sessionStore.selectedSession || sessionStore.currentSession))
+const deepLinkPending = computed(() => isDeepLinkPending(route.name, route.query, selectedWfKey.value, routeWriting.value))
 // 会话页（时间线）是否在显示。深链接（/?wf=…&s=…）解析完之前不算：此时「默认选中的会话」只是占位，马上会被目标取代，
 // 为它取整张会话表 / 任务 / 确认项都是白付的（#169）。
 const onSessionPane = computed(() =>
   !isWorkView.value && !isDocsView.value && !isGroupView.value && !isProjectsView.value &&
-  activeItemType.value === 'feedback' && !isDeepLinkPending(route.name, route.query),
+  activeItemType.value === 'feedback' && !deepLinkPending.value,
 )
 // 整张会话表只在会话页显示时才顺带加载（任务 / 文档 / 群聊 / 项目等页面不需要它）；切回来时 store 先秒开缓存、再回源
 watch(onSessionPane, shown => sessionStore.setTimelineActive(shown), { immediate: true })
@@ -112,6 +124,175 @@ watch(sessionJumpRequest, req => {
   void nextTick(() => messageListRef.value?.scrollToSession(req.sessionId))
 })
 const inputDockRef = ref<InstanceType<typeof FeedbackInputDock> | null>(null)
+
+// ───────────────────────── 发送队列（#345）─────────────────────────
+// 提交时先把用户的原始输入落到本机，再清空输入框、发请求：服务器收下才移除；请求没送到就放回输入框；
+// 页面在请求途中被关闭 / 刷新 / 崩溃，下次打开这个工作流时放回输入框（规则与存储见 lib/sendOutbox.ts、lib/sendOutboxFlow.ts）。
+const outboxOwner = newOutboxOwner()
+const outboxEnv = () => ({ store: browserDraftStorage(), owner: outboxOwner, now: () => Date.now() })
+
+// 放回输入框：只放进它所属的工作流的输入区（输入区此刻绑定的是别的工作流就返回 false，条目留在队列里等用户回到那个工作流）
+function restoreIntoDock(c: RestoredContent): boolean {
+  const dock = inputDockRef.value
+  return !!dock && dock.restoreFor(c.workflowId, { text: c.text, presets: c.presets, images: c.images as SessionImage[] })
+}
+
+let outboxTimer: ReturnType<typeof setTimeout> | null = null
+function recoverInterruptedSends() {
+  if (outboxTimer) {
+    clearTimeout(outboxTimer)
+    outboxTimer = null
+  }
+  const r = recoverOutbox({ ...outboxEnv(), restore: restoreIntoDock })
+  if (r.restored.length > 0) {
+    const n = r.restored.length
+    toast.warning(n === 1 ? '上次发送被中断，内容已放回输入框' : `有 ${n} 条发送被中断，内容已放回输入框`, {
+      description:
+        '页面在请求途中被关闭或刷新，服务器可能没有收到。若消息流里已经有这一条，清空输入框即可。' +
+        (r.droppedImages > 0 ? `另有 ${r.droppedImages} 张图片没能保留，请重新添加。` : ''),
+      duration: 20_000,
+    })
+  }
+  // 还有别的页面留下的、没到时间的条目：到点再看一次（那个页面也许只是请求慢，不是死了）
+  if (r.nextCheckIn !== null) outboxTimer = setTimeout(recoverInterruptedSends, r.nextCheckIn + 100)
+}
+// 页面启动、切换工作流之后（输入区已经按新工作流绑定并载入草稿）各看一次
+onMounted(() => void nextTick(recoverInterruptedSends))
+watch(feedWorkflowId, () => void nextTick(recoverInterruptedSends), { flush: 'post' })
+onUnmounted(() => {
+  if (outboxTimer) clearTimeout(outboxTimer)
+})
+
+// ───────────────────────── 撤回待确认（#382）─────────────────────────
+// 点「撤回」之后可能出现「服务端其实撤回成功了、响应却没回来」（页面正在重连、15 秒超时、反代断开）：以前只看到「撤回失败」，
+// 那条追加在服务端已经没了，内容却既不在队列里、也没放回输入框——文字就丢了。
+// 现在撤回前先把内容记在本机；没拿到确定答复就算「待确认」：重连 / 恢复在线 / 页面重新可见 / 定时退避 / 重新打开页面时自动对账，
+// 查清已撤回就放回输入框，查清没撤回就如实告诉用户（规则与存储见 lib/retractPending.ts、lib/retractFlow.ts、lib/retractAdapters.ts）。
+// 输入区绑定的工作流（模板里传给输入区的就是它）：放回输入框只放进它所属的工作流，所以条目记的也是这个。
+const dockWorkflowId = computed(() => sessionStore.selectedSession?.workflow_id || sessionStore.selectedSession?.session_id || 'default')
+const retractBusy = new Set<string>()
+const retractEnv = () => ({ store: browserDraftStorage(), owner: outboxOwner, now: () => Date.now(), busy: retractBusy })
+const retractApis: RetractApis = {
+  revokeQueued: (id, wf) => sessionStore.revokeQueuedFeedback(id, wf),
+  revokeSession: id => sessionStore.revokeFeedback(id),
+  getSession: id => sessionsApi.get(id),
+  refreshSessions: () => void sessionStore.fetchSessions(),
+}
+const retractAdapterOf = (kind: RetractKind, targetId: string, workflowId: string) => retractAdapterFor(retractApis, kind, targetId, workflowId)
+
+// 撤回之前本机看到的内容（撤回成功时以服务端给的为准；没拿到答复的会话回复靠它放回——服务端撤回后就清空了回复）
+function capturedQueuedAppend(id: number) {
+  const q = sessionStore.queuedFeedbacks.find(x => x.id === id)
+  return { text: q?.response_text || '', presets: q?.user_messages || [], imageCount: q?.images?.length || 0 }
+}
+function capturedSessionReply(sessionId: string) {
+  const pools: Array<FeedbackSession | null | undefined> = [
+    ...sessionStore.currentWorkflowSessions,
+    sessionStore.selectedSession,
+    sessionStore.currentSession,
+    ...sessionStore.sessions,
+  ]
+  // 简略列表里的同一轮可能没有正文：取正文最长的那份
+  const best = pools
+    .filter((s): s is FeedbackSession => !!s && s.session_id === sessionId)
+    .sort((a, b) => (b.response_text?.length ?? 0) - (a.response_text?.length ?? 0))[0]
+  return { text: best?.response_text || '', presets: best?.user_messages || [], imageCount: best?.images?.length || 0 }
+}
+
+// fromClick：这次结果是用户刚点撤回得到的（对账补上的结果提示不同；对账中「还没确认 / 放不回去」不重复弹提示，会一直自动重试）
+function reportRetract(report: RetractReport, fromClick: boolean) {
+  const { entry, outcome } = report
+  if (outcome.status === 'busy') return
+  // 「还没确认」与后面的结果提示是同一条撤回的前后两段：结果出来时先收起前一条，别让「还没确认」和「已确认」互相矛盾地同时挂着；
+  // 同一条撤回连点也共用这个 id，不会叠出好几条一模一样的「还没确认」
+  const pendingToastId = `retract-pending:${entry.kind}:${entry.targetId}`
+  if (outcome.status !== 'pending') toast.dismiss(pendingToastId)
+  if (outcome.status === 'restored') {
+    const c = outcome.content
+    const lost = entry.imageCount - c.images.length
+    const lostNote = lost > 0 ? `有 ${lost} 张图片没能放回，请重新添加。` : ''
+    if (outcome.viaReconcile) {
+      toast.success('撤回已确认，内容已放回输入框', { description: '刚才连接中断，没能拿到撤回的结果；现在已经补上。' + lostNote, duration: 12_000 })
+    } else if (entry.kind === 'queued') {
+      const note = (c.replay ? '这一条之前已经撤回过（上一次撤回的响应没有收到），这次把内容拿了回来。' : '') + lostNote
+      toast.success(retractedToast(c.agentNotified ?? c.delivered), note ? { description: note } : undefined)
+    } else {
+      toast.success('已撤回反馈，内容已还原至输入框', lostNote ? { description: lostNote } : undefined)
+    }
+  } else if (outcome.status === 'parked') {
+    if (fromClick) {
+      toast.warning('撤回已生效', { description: '输入区此刻不在这个会话上，内容已留在本机，回到这个会话时会放回输入框。', duration: 12_000 })
+    }
+  } else if (outcome.status === 'rejected') {
+    toast.error(
+      '撤回失败：' + outcome.reason,
+      fromClick ? undefined : { description: '刚才连接中断，当时没拿到结果；现在查清了：这一条没有被撤回。', duration: 12_000 },
+    )
+  } else if (fromClick) {
+    toast.warning('撤回结果还没确认', {
+      id: pendingToastId,
+      description:
+        '网络或服务暂时连不上，这一条的内容已经记在本机。连接恢复后会自动确认：撤回成功的话内容会放回输入框，没成功会告诉你原因；也可以再点一次「撤回」立即重试。',
+      duration: 15_000,
+    })
+  }
+}
+
+let retractTimer: ReturnType<typeof setTimeout> | null = null
+let retractRunning = false
+let retractDisposed = false
+function scheduleRetractTimer(ms: number | null = nextRetractCheck(retractEnv(), { workflowId: dockWorkflowId.value })) {
+  if (retractTimer) {
+    clearTimeout(retractTimer)
+    retractTimer = null
+  }
+  if (retractDisposed || ms === null) return
+  retractTimer = setTimeout(() => void reconcilePendingRetracts(), ms + 100)
+}
+// 对账一轮：一次只跑一轮（轮内每一条另有在途保护）；force = 重连 / 恢复在线 / 页面重新可见这类「现在值得再试」的触发
+async function reconcilePendingRetracts(force = false) {
+  if (retractTimer) {
+    clearTimeout(retractTimer)
+    retractTimer = null
+  }
+  if (retractRunning || retractDisposed) return
+  retractRunning = true
+  let next: number | null | undefined
+  try {
+    const r = await reconcileRetracts(
+      retractEnv(),
+      e => retractAdapterOf(e.kind, e.targetId, e.workflowId),
+      restoreIntoDock,
+      { workflowId: dockWorkflowId.value, force },
+    )
+    r.reports.forEach(rep => reportRetract(rep, false))
+    next = r.nextCheckIn
+  } catch (err) {
+    console.error('Pending retract reconcile failed', err)
+  } finally {
+    retractRunning = false
+  }
+  scheduleRetractTimer(next) // 出错时 next 是 undefined：按本机队列里的状态重排
+}
+const onRetractTrigger = () => {
+  if (document.visibilityState !== 'hidden') void reconcilePendingRetracts(true)
+}
+onMounted(() => {
+  void nextTick(() => reconcilePendingRetracts())
+  window.addEventListener('online', onRetractTrigger)
+  document.addEventListener('visibilitychange', onRetractTrigger)
+})
+// 切换工作流之后（输入区已经按新工作流绑定）、重新连上实时流之后各对一次
+watch(dockWorkflowId, () => void nextTick(() => reconcilePendingRetracts()), { flush: 'post' })
+watch(() => sessionStore.sseConnected, connected => {
+  if (connected) void reconcilePendingRetracts(true)
+})
+onUnmounted(() => {
+  retractDisposed = true
+  if (retractTimer) clearTimeout(retractTimer)
+  window.removeEventListener('online', onRetractTrigger)
+  document.removeEventListener('visibilitychange', onRetractTrigger)
+})
 // 手机软键盘为「输入区之外的输入框」（确认卡里的文本框、搜索框……）弹起时，底部输入区让位、不跟着键盘上顶（#288；规则见 lib/imeGuard.ts）
 // 诊断开关 ime（#290，临时）：桌面默认关 = 退回 #288 之前（不挂守卫；守卫本来就只在触屏上动作）；触屏设备默认开（#296，Q180 = a），?rm_diag=off 可整体关掉；崩溃排查完再改回无条件挂载
 const { suspended: dockImeSuspended } = diag.on('ime') ? useImeFocusGuard() : { suspended: ref(false) }
@@ -152,7 +333,7 @@ const workflowTimeline = computed(() => {
 //   · 简略列表第一次取数还没结果：还不知道有没有会话，不画「暂无交互对话」（生产录像里它先占了约 0.7～1 秒）；取数失败也算有结果，回到空状态。
 const timelineWaiting = computed(() => {
   if (sessionStore.currentWorkflowSessions.length > 0) return false
-  if (isDeepLinkPending(route.name, route.query)) return true
+  if (deepLinkPending.value) return true
   const sel = sessionStore.selectedSession
   if (!sel) return !sessionStore.sessionsListSettled
   return sessionStore.isWorkflowColdLoading(sel.workflow_id || sel.session_id || '')
@@ -163,30 +344,37 @@ const conversationRounds = computed(() => (timelineWaiting.value ? [] : onlyRoun
 const conversationNotices = computed(() => (timelineWaiting.value ? [] : workflowTimeline.value.filter(isNotice)))
 
 async function handleSelectItem(item: UnifiedItem) {
-  // 在任务清单 / 群聊里点了侧栏的会话：先回到会话页，等右侧的会话视图挂载好再选中、滚动
-  if (isWorkView.value || isGroupView.value || isProjectsView.value) {
-    await router.push('/')
+  // 在任务清单 / 群聊里点了侧栏的会话：先回到会话页，等右侧的会话视图挂载好再选中、滚动。
+  // 会话路由（#353 C1）：直接带着目标工作流回去（?wf=<键>）——先回 `/`、再选中的话，地址会先补写成「之前选中的那个」再改一次，历史里多出一条
+  const fromOtherPage = isWorkView.value || isGroupView.value || isProjectsView.value
+  if (fromOtherPage) {
+    await router.push(item.type === 'feedback' ? homeLocation({}, item.workflow_id || item.id) : '/')
     await nextTick()
   }
+  // 点的是不是另一个会话：从别的页面回来的、或原先选中的不是它（#402：决定要不要按阅读记忆还原位置，见 PreviewMessageList.arrive）
+  const switched = fromOtherPage || activeItemType.value !== item.type || activeItemId.value !== item.id
   activeItemType.value = item.type
   activeItemId.value = item.id
 
   if (item.type === 'feedback') {
     const rawSess = item.raw as FeedbackSession
-    sessionStore.selectSession(rawSess)
+    // 从别的页面回来的，地址已经带着目标（地址驱动，不再写）；就在会话页里点的，是用户的选择（地址新增一条历史）
+    sessionStore.selectSession(rawSess, fromOtherPage ? { source: 'route' } : undefined)
     const targetWId = item.workflow_id || item.id
     if (targetWId) {
       await sessionStore.loadWorkflowSessions(targetWId)
     }
     await nextTick()
-    if (item.status === 'pending') {
-      // 待回复的 Workflow：跳转到最新待确认会话卡片的开头（头部），便于第一时间阅读 AI 方案
-      const pendingSessionId = rawSess?.session_id || item.id
-      messageListRef.value?.scrollToSession(pendingSessionId)
-    } else {
-      // 已经回复的 Workflow：跳转到会话流的最末尾位置（底部）
-      messageListRef.value?.scrollToBottom(false)
-    }
+    // 落点交给会话列表（#402）：
+    //   · 切到了另一个会话：离开它时停在中间的还原到同一条内容的同一个位置，停在底部的仍贴底（列表在切换时已按阅读记忆安排好）；
+    //     没读过它（或出现了没读过的新提问）才照老规则——待回复的 Workflow 去最新待确认会话卡片的开头（头部，便于第一时间阅读 AI 方案；
+    //     瞬时到位，不再平滑飞过几万像素），已经回复的去会话流的最末尾（底部）；
+    //   · 点的还是正在看的会话：老行为不变。
+    messageListRef.value?.arrive({
+      wf: targetWId,
+      switched,
+      pendingSessionId: item.status === 'pending' ? (rawSess?.session_id || item.id) : null,
+    })
   } else if (item.type === 'task') {
     taskStore.fetchTaskDetail(item.id)
   }
@@ -231,12 +419,13 @@ async function openSessionFromWork(sessionId: string) {
   }
   // 详情抽屉刚刚关闭：它在浏览器历史里压过一条哨兵记录，要等关闭时的回退走完再跳转，否则回退会把新页面又退回 /work
   await settleDialogHistory()
-  await router.push('/')
-  await nextTick()
   const workflowId = target.workflow_id || target.session_id
+  // 带着目标工作流回会话页（#353 C1：地址驱动的选中，不再补写别的、历史里不多一条）
+  await router.push(homeLocation({}, workflowId))
+  await nextTick()
   activeItemType.value = 'feedback'
   activeItemId.value = workflowId
-  sessionStore.selectSession(target)
+  sessionStore.selectSession(target, { source: 'route' })
   await sessionStore.loadWorkflowSessions(workflowId)
   await nextTick()
   messageListRef.value?.scrollToSession(target.session_id)
@@ -299,7 +488,7 @@ function handleOpenArchive() {
   }
 }
 
-async function handleSubmit(data: { text: string; presets: string[]; images: SessionImage[] }) {
+async function handleSubmit(data: { text: string; presets: string[]; images: SessionImage[]; draft?: { text: string; presets: string[] } }) {
   // 关键防御：严格以用户当前在主视口选中的 selectedSession 为唯一真源，杜绝后台无关 pending 会话劫持！
   const targetSession = sessionStore.selectedSession || sessionStore.currentSession
   const targetWorkflowId = targetSession?.workflow_id || targetSession?.session_id || 'default'
@@ -312,80 +501,90 @@ async function handleSubmit(data: { text: string; presets: string[]; images: Ses
     finalMsg = '已确认'
   }
 
-  // 1. 如果当前会话处于 pending 状态，正常提交回复
+  // 三种去向（#345 之前三个分支各自「先清空输入框、再 await 请求」，请求一失败文字就没了，也没有任何提示）：
+  // 1. 当前会话处于 pending 状态：正常提交回复；2. 已完成但 AI 尚未提取消费：合并追加回复；
+  // 3. 当前无未消费交互：向工作流暂存追加指令（AI 下次发起交互直接秒回）。
+  // 请求之前先过发送队列（原始输入落本机 → 清空输入框 → 请求；失败放回输入框，页面中途死亡下次打开时放回）。
+  let send: (onAccepted: () => void) => Promise<unknown>
+  let successText: () => string
   if (targetSession && targetSession.status === 'pending') {
-    inputDockRef.value?.resetForm(targetWorkflowId)
-    await sessionStore.submitFeedback(
-      targetSession.session_id,
-      finalMsg,
-      data.presets,
-      data.images
-    )
-    toast.success('已提交反馈')
-  } 
-  // 2. 如果当前会话已完成但 AI 尚未提取消费，合并追加回复
-  else if (targetSession && targetSession.status === 'completed' && !targetSession.consumed_by_ai) {
-    inputDockRef.value?.resetForm(targetWorkflowId)
-    await sessionStore.submitFeedback(
-      targetSession.session_id,
-      finalMsg,
-      data.presets,
-      data.images
-    )
-    toast.success('已追加反馈 (已合并至待 AI 接收消息)')
-  } 
-  // 3. 当前无未消费交互，向工作流暂存追加指令（AI 下次发起交互直接秒回）
-  else {
-    inputDockRef.value?.resetForm(targetWorkflowId)
+    send = onAccepted => sessionStore.submitFeedback(targetSession.session_id, finalMsg, data.presets, data.images, { onAccepted })
+    successText = () => '已提交反馈'
+  } else if (targetSession && targetSession.status === 'completed' && !targetSession.consumed_by_ai) {
+    send = onAccepted => sessionStore.submitFeedback(targetSession.session_id, finalMsg, data.presets, data.images, { onAccepted })
+    successText = () => '已追加反馈 (已合并至待 AI 接收消息)'
+  } else {
     const hostName = targetSession?.host_name || settingsStore.settings.hostName || ''
     const projectDir = targetSession?.project_directory || ''
-    await sessionStore.appendWorkflowFeedback(
-      targetWorkflowId,
-      finalMsg,
-      data.presets,
-      data.images,
-      hostName,
-      projectDir
-    )
-    toast.success(appendedToast(sessionStore.inboxConfig))
+    send = onAccepted => sessionStore.appendWorkflowFeedback(targetWorkflowId, finalMsg, data.presets, data.images, hostName, projectDir, { onAccepted })
+    successText = () => appendedToast(sessionStore.inboxConfig)
   }
+
+  // 放回输入框用的是用户的原始输入：data.text 里已经拼上了追加规则，放回去会让规则重复追加
+  const raw = data.draft ?? { text: data.text, presets: data.presets }
+  const outcome = await sendWithOutbox(
+    outboxEnv(),
+    { workflowId: targetWorkflowId, text: raw.text, presets: raw.presets, images: data.images },
+    {
+      beforeSend: () => inputDockRef.value?.resetForm(targetWorkflowId),
+      send,
+      restore: restoreIntoDock,
+    },
+  )
+  if (outcome.status === 'failed') {
+    const err = outcome.error as any
+    toast.error('发送失败：' + (err?.response?.data?.error || err?.message || err), {
+      description: outcome.restored
+        ? '内容（含图片）已放回输入框，可以直接再发一次。若消息流里其实已经有这一条（连接中断但服务器收到了），清空输入框即可。'
+        : '输入区已经不在这个会话上，内容已保存在本机，回到这个会话时会放回输入框。',
+      duration: 15_000,
+    })
+    return
+  }
+  // 服务器已经收下，只是随后的本地补丁 / 校准出了错：这条已经送达，照常提示成功（错误留在控制台）
+  if (outcome.status === 'accepted') console.error('Feedback accepted, but local refresh failed', outcome.error)
+  toast.success(successText())
 
   nextTick(() => messageListRef.value?.scrollToBottom())
 }
 
+// 两种撤回都走「撤回待确认」流程（#382）：先把内容记在本机 → 发请求 → 确定成功就放回输入框；确定被拒就说原因；
+// 没拿到确定答复（断网 / 超时 / 页面重连 / 5xx）不当失败，记着自动对账（上面的 reconcilePendingRetracts）。
 async function handleRevokeSession(sessionId: string) {
   if (import.meta.env.DEV) perfMark('revoke:click')
-  try {
-    const revoked = await sessionStore.revokeFeedback(sessionId)
-    if (revoked) {
-      inputDockRef.value?.loadSpecificContent({
-        text: revoked.response_text || '',
-        presets: revoked.user_messages || [],
-        images: revoked.images || []
-      })
-      if (import.meta.env.DEV) nextTick(() => perfMeasure('revoke:click→filled', 'revoke:click'))
-      toast.success('已撤回反馈，内容已还原至输入框')
-    }
-  } catch (err: any) {
-    toast.error('撤回失败: ' + (err.response?.data?.error || err.message || err))
-  }
+  const workflowId = dockWorkflowId.value
+  const report = await runRetract(
+    retractEnv(),
+    { kind: 'session', targetId: sessionId, workflowId, ...capturedSessionReply(sessionId) },
+    retractAdapterOf('session', sessionId, workflowId),
+    restoreIntoDock,
+  )
+  if (import.meta.env.DEV && report.outcome.status === 'restored') nextTick(() => perfMeasure('revoke:click→filled', 'revoke:click'))
+  reportRetract(report, true)
+  if (report.outcome.status === 'pending') scheduleRetractTimer()
 }
 
 async function handleRevokeQueued(queuedId: number) {
+  const workflowId = dockWorkflowId.value
+  const report = await runRetract(
+    retractEnv(),
+    { kind: 'queued', targetId: queuedId, workflowId, ...capturedQueuedAppend(queuedId) },
+    retractAdapterOf('queued', String(queuedId), workflowId),
+    restoreIntoDock,
+  )
+  reportRetract(report, true)
+  if (report.outcome.status === 'pending') scheduleRetractTimer()
+}
+
+// 已过期、智能体始终没读到的追加「重新排队」（Q257 c）：复制成一条新的追加，原来那条保持已过期；成功后列表由收件箱事件刷新
+async function handleRequeueQueued(queuedId: number) {
   try {
     const targetSession = sessionStore.selectedSession || sessionStore.currentSession
     const targetWorkflowId = targetSession?.workflow_id || ''
-    const revoked = await sessionStore.revokeQueuedFeedback(queuedId, targetWorkflowId)
-    if (revoked) {
-      inputDockRef.value?.loadSpecificContent({
-        text: revoked.response_text || '',
-        presets: revoked.user_messages || [],
-        images: revoked.images || []
-      })
-      toast.success(retractedToast(revoked.agent_notified ?? revoked.delivered))
-    }
+    await sessionStore.requeueQueuedFeedback(queuedId, targetWorkflowId)
+    toast.success(requeuedToast())
   } catch (err: any) {
-    toast.error('撤回失败: ' + (err.response?.data?.error || err.message || err))
+    toast.error('重新排队失败: ' + (err.response?.data?.error || err.message || err))
   }
 }
 
@@ -613,6 +812,9 @@ onUnmounted(() => {
         <!-- 项目任务总览：一行，点一下进入任务清单；这个项目没有任务时不出现 -->
         <WorkflowTaskStrip />
 
+        <!-- 恢复胶囊该更新了（#348）：仅当这个会话的有效配置打开了「会话页黄条」且服务端判定到点才出现；默认配置零请求 -->
+        <CapsuleReminderBar :workflow-id="feedWorkflowId" />
+
         <!--
           搜索消息入口：一行小字，不占地方（手机宽度改放进输入区上方的芯片条，见 FeedbackInputDock）。
           行本身从第一帧起就占着位置（#186 C1）：以前整行等选中了会话才出现，把下面的会话列表整体往下推 21 px（生产实测 CLS 0.1～0.2）；
@@ -633,6 +835,7 @@ onUnmounted(() => {
           @scroll-state-change="(scrolled) => isChatScrolledUp = scrolled"
           @revoke-session="handleRevokeSession"
           @revoke-queued="handleRevokeQueued"
+          @requeue-queued="handleRequeueQueued"
         />
 
         <!-- Bottom Feedback Submission Dock (常驻底部面板) -->
@@ -640,7 +843,7 @@ onUnmounted(() => {
           ref="inputDockRef"
           :class="{ 'dock-ime-suspended': dockImeSuspended }"
           :is-scrolled-up="isChatScrolledUp"
-          :workflow-id="sessionStore.selectedSession?.workflow_id || sessionStore.selectedSession?.session_id || 'default'"
+          :workflow-id="dockWorkflowId"
           @submit="handleSubmit"
           @scroll-to-bottom="messageListRef?.scrollToBottom()"
           @open-settings="handleOpenSettings"

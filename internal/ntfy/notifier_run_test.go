@@ -33,7 +33,7 @@ func TestNotifier_RunEndSendsPush(t *testing.T) {
 	if !strings.Contains(got.Body.Message, "跑全量回归测试") || !strings.Contains(got.Body.Message, "用时 5 分钟") {
 		t.Errorf("正文应有说明与用时：%q", got.Body.Message)
 	}
-	if got.Body.Priority != 3 || got.Body.Click != "https://rm.example.com/" || got.Header.Get("Authorization") != "Bearer tk_abc" {
+	if got.Body.Priority != 3 || got.Body.Click != "https://rm.example.com/exec/r/t1ab?run=r1" || got.Header.Get("Authorization") != "Bearer tk_abc" {
 		t.Errorf("优先级 / 点击地址 / 认证不对：%+v %v", got.Body, got.Header)
 	}
 	waitFor(t, "状态更新", func() bool { return h.n.Status().Sent == 1 })

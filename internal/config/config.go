@@ -24,6 +24,7 @@ type Config struct {
 	TrustedProxies           string // RELAYMESH_TRUSTED_PROXIES，语义与校验见 api.ResolveTrustedProxies
 	CSPMode                  string // RELAYMESH_CSP：off / report / enforce（默认 enforce），语义见 api.ResolveCSPMode
 	AllowQueryToken          bool   // RELAYMESH_ALLOW_QUERY_TOKEN：SSE 端点是否仍接受 URL 上的 ?token=（兼容旧前端，默认开启；生产可关闭）
+	ImageLegacyAnon          bool   // RELAYMESH_IMAGE_LEGACY_ANON：匿名图片直链是否恢复「不带哈希也能取」的旧行为（默认关；#366 起链接里的 ?hash= 是取图凭据，仅作紧急回退）
 	TerminalMode             string // RELAYMESH_TERMINAL：auto（默认，满足安全前置条件才启用）/ off（强制关闭，只能关不能开），语义见 terminal.ResolveMode
 	TerminalExec             string // RELAYMESH_TERMINAL_EXEC：off（默认）/ on（允许模型经 MCP 在已授权的主机上执行命令；仍需终端总闸开启），语义见 terminal.ResolveExec
 	TerminalFiles            string // RELAYMESH_TERMINAL_FILES：off（默认）/ on（允许模型经 MCP 查看、拉取、写入已授权主机上令牌允许目录内的文件；还需要 RELAYMESH_TERMINAL_EXEC=on），语义见 terminal.ResolveFiles
@@ -32,9 +33,13 @@ type Config struct {
 	TerminalRecordDays       int    // RELAYMESH_TERMINAL_RECORD_DAYS：记录保留天数上限（0 表示不额外限制，主机本机默认 30 天；只能比主机本机配置更严格）
 	TerminalRecordSessionMB  int    // RELAYMESH_TERMINAL_RECORD_SESSION_MB：单会话记录大小上限 MiB（0 表示不额外限制）
 	TerminalRecordHostMB     int    // RELAYMESH_TERMINAL_RECORD_HOST_MB：单台主机记录总量上限 MiB（0 表示不额外限制）
+	TerminalRunMax           int    // RELAYMESH_TERMINAL_RUN_MAX：模型运行记录（terminal_runs）总条数上限（缺省 100000，0 表示不限；超出时每天清理按「最旧的已结束记录」先删，进行中的永不删）
+	RecordEncrypt            bool   // RELAYMESH_RECORD_ENCRYPT：模型运行记录里的命令 / 说明 / 目录 / 输出预览是否加密后落库（缺省关；开启只影响新写入的记录，旧记录保持原样；关掉后已加密的记录仍可读，前提是密钥还在）
+	RecordKey                string // RELAYMESH_RECORD_KEY：记录主密钥（base64 编码的 32 字节随机数）；留空且开关开着时在数据目录 keys/records.key 自动生成（权限 0600），丢了密钥就解不开已加密的记录
 	SSHSecretKey             string // RELAYMESH_SSH_SECRET_KEY：SSH 主机凭据的加密主密钥（独立于 JWT 密钥；未设置或过弱时 SSH 后端整块关闭）
 	AllowedOrigins           string // RELAYMESH_ALLOWED_ORIGINS：终端浏览器 WebSocket 额外允许的 Origin（逗号分隔，含协议与端口）
 	AgentDistDir             string // RELAYMESH_AGENT_DIST_DIR：Agent 各平台二进制的分发目录（Web 生成的安装命令从服务端下载）；留空自动探测可执行文件旁 / 容器内 /app 下的 agent-dist
+	FrontDir                 string // RELAYMESH_FRONT_DIR：升级前置门（relaymesh front）的配置目录；留空时只在 <数据目录>/front 已存在的情况下启用，语义见 api.ResolveFrontDir
 	WaitAfterMinutes         int
 	MaxNoFeedbackChecks      int
 	WaitInstruction          string
@@ -62,6 +67,7 @@ type Config struct {
 
 	// 同样只供实验与端到端测试：「指派久无人接」提醒里的「一分钟」缩短到这么多毫秒（阈值与扫描间隔都按它换算），生产不要设。
 	BoardStaleUnitMs int // RELAYMESH_BOARD_STALE_UNIT_MS：默认 0 = 真实的一分钟
+	CapsuleScanMs    int // RELAYMESH_CAPSULE_SCAN_MS：恢复胶囊提醒后台扫描的间隔（毫秒），默认 0 = 60 秒；只给实验与端到端测试缩短用
 
 	// 同样只供实验与端到端测试：分支请示「超时升级」里的「一分钟」缩短到这么多毫秒（时限与扫描间隔都按它换算），生产不要设。
 	BranchEscalateUnitMs int // RELAYMESH_BRANCH_ESCALATE_UNIT_MS：默认 0 = 真实的一分钟
@@ -115,6 +121,7 @@ func LoadWithMode(mode string) *Config {
 		TrustedProxies:           getEnv("RELAYMESH_TRUSTED_PROXIES", ""),
 		CSPMode:                  getEnv("RELAYMESH_CSP", ""),
 		AllowQueryToken:          getEnvBool("RELAYMESH_ALLOW_QUERY_TOKEN", true),
+		ImageLegacyAnon:          getEnvBool("RELAYMESH_IMAGE_LEGACY_ANON", false),
 		TerminalMode:             getEnv("RELAYMESH_TERMINAL", ""),
 		TerminalExec:             getEnv("RELAYMESH_TERMINAL_EXEC", ""),
 		TerminalFiles:            getEnv("RELAYMESH_TERMINAL_FILES", ""),
@@ -123,9 +130,13 @@ func LoadWithMode(mode string) *Config {
 		TerminalRecordDays:       getEnvInt("RELAYMESH_TERMINAL_RECORD_DAYS", 0),
 		TerminalRecordSessionMB:  getEnvInt("RELAYMESH_TERMINAL_RECORD_SESSION_MB", 0),
 		TerminalRecordHostMB:     getEnvInt("RELAYMESH_TERMINAL_RECORD_HOST_MB", 0),
+		TerminalRunMax:           getRunMax(),
+		RecordEncrypt:            getEnvBool("RELAYMESH_RECORD_ENCRYPT", false),
+		RecordKey:                getEnv("RELAYMESH_RECORD_KEY", ""),
 		SSHSecretKey:             getEnv("RELAYMESH_SSH_SECRET_KEY", ""),
 		AllowedOrigins:           getEnv("RELAYMESH_ALLOWED_ORIGINS", ""),
 		AgentDistDir:             getEnv("RELAYMESH_AGENT_DIST_DIR", ""),
+		FrontDir:                 getEnv("RELAYMESH_FRONT_DIR", ""),
 		WaitAfterMinutes:         getEnvInt("RELAYMESH_WAIT_AFTER_MINUTES", getEnvInt("TWH_LITE_WAIT_AFTER_MINUTES", 5)),
 		MaxNoFeedbackChecks:      getEnvInt("RELAYMESH_MAX_NO_FEEDBACK_CHECKS", getEnvInt("TWH_LITE_MAX_NO_FEEDBACK_CHECKS", 24)),
 		WaitInstruction:          getEnv("RELAYMESH_WAIT_INSTRUCTION", getEnv("TWH_LITE_WAIT_INSTRUCTION", "请等待 {minutes} 分钟后再次调用 MCP 获取反馈。")),
@@ -150,6 +161,7 @@ func LoadWithMode(mode string) *Config {
 		TerminalAutoResumeOKSec:      getEnvInt("RELAYMESH_TERMINAL_AUTORESUME_OK_SEC", 0),
 
 		BoardStaleUnitMs: getEnvInt("RELAYMESH_BOARD_STALE_UNIT_MS", 0),
+		CapsuleScanMs:    getEnvInt("RELAYMESH_CAPSULE_SCAN_MS", 0),
 
 		BranchEscalateUnitMs: getEnvInt("RELAYMESH_BRANCH_ESCALATE_UNIT_MS", 0),
 	}
@@ -170,6 +182,18 @@ func getEnvInt(key string, fallback int) int {
 		}
 	}
 	return fallback
+}
+
+// DefaultTerminalRunMax 是模型运行记录总条数的缺省上限（RELAYMESH_TERMINAL_RUN_MAX）。
+const DefaultTerminalRunMax = 100000
+
+// getRunMax 读 RELAYMESH_TERMINAL_RUN_MAX：缺省 DefaultTerminalRunMax，0 表示不限，负数当作写错、按缺省处理。
+func getRunMax() int {
+	n := getEnvInt("RELAYMESH_TERMINAL_RUN_MAX", DefaultTerminalRunMax)
+	if n < 0 {
+		return DefaultTerminalRunMax
+	}
+	return n
 }
 
 func getEnvBool(key string, fallback bool) bool {

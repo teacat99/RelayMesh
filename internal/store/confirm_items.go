@@ -32,7 +32,7 @@ type ConfirmCreateInput struct {
 	Body          string
 	Options       []model.ConfirmOption
 	Multi         bool
-	AllowNote     bool
+	AllowNote     bool // 是否允许用户附备注，由创建方决定：MCP async_ask 与文档决策围栏都是「不写 = 允许」（#342），显式写 false 才关；这里的零值就是不允许
 	DefaultOption string
 	Risk          string
 	TaskSeq       int
@@ -449,7 +449,7 @@ func (s *Store) ConfirmView(ctx context.Context, item *model.ConfirmItem) (model
 //
 // 自定义答复（#183）是「预设选项都不合适」时的出路，所有确认项都接受，不需要智能体事先开启：
 // 单选时它与预设选项二选一（给了自定义就不能再选选项），多选时可以与选中的选项并存；
-// 只写自定义、一个选项都不选是合法的。备注仍受 allow_note 约束，与自定义答复互不替代。
+// 只写自定义、一个选项都不选是合法的。备注仍受 allow_note 约束（创建时默认允许、显式写 false 才关，#342），与自定义答复互不替代。
 // 返回规整（去首尾空白）后的备注与自定义答复。
 func validateConfirmAnswer(item *model.ConfirmItem, optionIDs []string, note, custom string) (string, string, error) {
 	opts := decodeConfirmOptions(item.OptionsJSON)

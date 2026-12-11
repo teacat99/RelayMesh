@@ -322,7 +322,8 @@ type CreateWebWorkflowResult struct {
 }
 
 // CreateWebWorkflow 新建一个工作流：落一行占位会话 + 写入自定义标题，返回占位会话与启动提示词。
-// 工作流编号已存在（给定编号撞了）返回冲突错误；名字或编号不合规返回入参错误。
+// 给定的编号被一条没有归档的会话占着时返回冲突错误；编号上只有已归档的会话时，把它们整体搬到新编号再建（#322，结果里带 Session.Released）；
+// 名字或编号不合规返回入参错误。
 func (s *Store) CreateWebWorkflow(ctx context.Context, input CreateWebWorkflowInput) (*CreateWebWorkflowResult, error) {
 	title, err := NormalizeWebWorkflowTitle(input.Title)
 	if err != nil {
@@ -394,13 +395,22 @@ func (s *Store) CreateWebWorkflow(ctx context.Context, input CreateWebWorkflowIn
 
 	var session model.FeedbackSession
 	var linked *model.WorkflowBranch
+	var released *model.WorkflowRelease
 	err = s.WithTx(ctx, func(tx *gorm.DB) error {
+		// 编号懒释放（#322）：归档的会话不占编号。编号上只有已归档的会话时，先把它们整体搬到新编号，新会话用这个编号；
+		// 别的东西还指着编号（仍在群聊里、有进行中的分支、有待答复的确认卡）时，这里直接报冲突并写明办法。
+		rel, err := releaseArchivedWorkflowTx(tx, workflowID, now)
+		if err != nil {
+			return err
+		}
+		released = rel
+
 		var existing int64
 		if err := tx.Model(&model.FeedbackSession{}).Where("workflow_id = ?", workflowID).Count(&existing).Error; err != nil {
 			return err
 		}
 		if existing > 0 {
-			return NewConflictError(fmt.Sprintf("workflow_id %q already exists", workflowID), 0)
+			return NewConflictError(fmt.Sprintf("编号 %q 已存在：它被一条没有归档的会话占着。换一个编号，或者先把那条会话归档（归档之后，这个编号就能用来开新会话）。", workflowID), 0)
 		}
 
 		// host_name：用户在「高级选项」里指定的最优先；否则与汇报一致（没有凭据可看）：全局设置 > 服务环境变量 > 默认。
@@ -476,5 +486,6 @@ func (s *Store) CreateWebWorkflow(ctx context.Context, input CreateWebWorkflowIn
 			_, _ = s.NotifyMainBranchCreated(ctx, *linked)
 		}
 	}
+	session.Released = released
 	return &CreateWebWorkflowResult{Session: &session, StartPrompt: prompt, Branch: linked}, nil
 }

@@ -31,6 +31,9 @@ const (
 	KindHostOffline   = "host_offline"   // ExecMesh 主机掉线
 	KindSecurityAlert = "security_alert" // 安全告警
 	KindBoardStale    = "board_stale"    // 共享任务板上有指派派出很久没人接（一次性提醒，#180 B3d）
+
+	// 恢复胶囊该更新了（#348）：真正的开关是恢复胶囊提醒设置里的「ntfy 推送」，这一行只管优先级、以及能不能在这里整体关掉。
+	KindCapsuleDue = "capsule_due"
 )
 
 // 表里的分组：只影响设置页怎么排版。
@@ -81,6 +84,9 @@ var kindTable = []KindInfo{
 	{ID: KindGroupCooling, Group: GroupNeedYou, Label: "群聊过密，已暂停投递",
 		Desc:      "群里 Agent 之间的消息太密，系统已暂停互相投递，提醒你它们在空转。",
 		DefaultOn: true, DefaultPriority: 4},
+	{ID: KindCapsuleDue, Group: GroupNeedYou, Label: "恢复胶囊该更新了",
+		Desc:      "会话的恢复胶囊久没更新（时间、轮数到点，或阶段 / 交付变了）。要先在「等待策略 → 恢复胶囊提醒」里打开「ntfy 推送」才会推；同一个会话两次推送至少隔一个冷却时间，受免打扰与会话静音约束。",
+		DefaultOn: true, DefaultPriority: 2},
 
 	{ID: KindRunTrouble, Group: GroupRun, Label: "模型命令出状况",
 		Desc:      "模型经 ExecMesh 发起的命令失败、超时、结果丢失或被主机中断（需要先打开「运行结束推送」）。",
@@ -270,6 +276,8 @@ func eventPushKind(gateKind string) (string, bool) {
 		return KindGroupCooling, true
 	case "board_stale":
 		return KindBoardStale, true
+	case "capsule_due":
+		return KindCapsuleDue, true
 	}
 	return "", false
 }

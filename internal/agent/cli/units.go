@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/xml"
 	"fmt"
+	"path/filepath"
 	"strings"
 )
 
@@ -55,6 +56,103 @@ func systemdQuote(arg string) (string, error) {
 	}
 	b.WriteByte('"')
 	return b.String(), nil
+}
+
+// systemdSplitWords 把 ExecStart= 后面的命令行按 systemd 的规则拆成单词，是 systemdQuote 的逆运算：
+// 空白分隔；单 / 双引号包起来的部分算同一个词（引号内 `\\`、`\"` 还原）；`%%` 与 `$$` 还原成 `%` 与 `$`。
+// 遇到这里没法求值的东西（别的 % 说明符、$ 变量、引号外的反斜杠、没闭合的引号）就返回 false——宁可不解析，也不猜。
+func systemdSplitWords(s string) ([]string, bool) {
+	var words []string
+	var cur strings.Builder
+	inWord := false
+	rs := []rune(s)
+	for i := 0; i < len(rs); i++ {
+		r := rs[i]
+		switch {
+		case r == '"' || r == '\'':
+			inWord = true
+			closed := false
+			for i++; i < len(rs); i++ {
+				c := rs[i]
+				if c == r {
+					closed = true
+					break
+				}
+				if c == '\\' && i+1 < len(rs) {
+					i++
+					cur.WriteRune(rs[i])
+					continue
+				}
+				cur.WriteRune(c)
+			}
+			if !closed {
+				return nil, false
+			}
+		case r == ' ' || r == '\t':
+			if inWord {
+				words = append(words, cur.String())
+				cur.Reset()
+				inWord = false
+			}
+		case r == '\\':
+			return nil, false
+		default:
+			inWord = true
+			cur.WriteRune(r)
+		}
+	}
+	if inWord {
+		words = append(words, cur.String())
+	}
+	for i, w := range words {
+		var b strings.Builder
+		for j := 0; j < len(w); j++ {
+			c := w[j]
+			if c == '%' || c == '$' {
+				if j+1 < len(w) && w[j+1] == c {
+					b.WriteByte(c)
+					j++
+					continue
+				}
+				return nil, false
+			}
+			b.WriteByte(c)
+		}
+		words[i] = b.String()
+	}
+	return words, true
+}
+
+// systemdUnitDataDir 从 systemd 单元的 ExecStart 里取出 --data-dir 的值（装服务时指定过才有；`--data-dir X` 与 `--data-dir=X` 两种写法都认）。
+// 没有这一项、值不是绝对路径、或命令行里有这里没法求值的东西时返回空串——调用方退回默认位置，不去猜。
+func systemdUnitDataDir(unit string) string {
+	for _, line := range strings.Split(unit, "\n") {
+		rest, ok := strings.CutPrefix(strings.TrimSpace(line), "ExecStart=")
+		if !ok {
+			continue
+		}
+		words, ok := systemdSplitWords(rest)
+		if !ok {
+			return ""
+		}
+		for i, w := range words {
+			v := ""
+			switch {
+			case w == "--data-dir" && i+1 < len(words):
+				v = words[i+1]
+			case strings.HasPrefix(w, "--data-dir="):
+				v = strings.TrimPrefix(w, "--data-dir=")
+			default:
+				continue
+			}
+			if filepath.IsAbs(v) {
+				return v
+			}
+			return ""
+		}
+		return "" // 只看第一条 ExecStart
+	}
+	return ""
 }
 
 // renderSystemdUnit 生成单进程模式（会话内嵌在 Agent 里）的 systemd 单元文件。
@@ -155,7 +253,19 @@ func renderLaunchdHolderPlist(argv []string, stdoutPath string) (string, error) 
 	return renderLaunchdJob(launchdHolderLabel, argv, stdoutPath)
 }
 
+// renderLaunchdUpdaterPlist 生成升级器的一次性任务的 plist（#338 / M5 切片 C）：载入即运行一次，退出后不再拉起
+// （没有 KeepAlive，也没有 ThrottleInterval）。它不写进 launchd 的自动加载目录，所以重启之后不会再被加载；
+// 日志由升级器自己的 --log-file 负责，这里不设标准输出文件。
+func renderLaunchdUpdaterPlist(label string, argv []string) (string, error) {
+	return renderLaunchdJobWith(label, argv, "", true)
+}
+
 func renderLaunchdJob(label string, argv []string, stdoutPath string) (string, error) {
+	return renderLaunchdJobWith(label, argv, stdoutPath, false)
+}
+
+// renderLaunchdJobWith 是两种任务共用的渲染：常驻服务（oneShot=false，KeepAlive）与一次性任务（oneShot=true）。
+func renderLaunchdJobWith(label string, argv []string, stdoutPath string, oneShot bool) (string, error) {
 	if len(argv) == 0 || !strings.HasPrefix(argv[0], "/") {
 		return "", fmt.Errorf("可执行文件必须是绝对路径")
 	}
@@ -186,8 +296,12 @@ func renderLaunchdJob(label string, argv []string, stdoutPath string) (string, e
 	}
 	b.WriteString("\t</array>\n")
 	b.WriteString("\t<key>RunAtLoad</key>\n\t<true/>\n")
-	b.WriteString("\t<key>KeepAlive</key>\n\t<true/>\n")
-	b.WriteString("\t<key>ThrottleInterval</key>\n\t<integer>5</integer>\n")
+	if oneShot {
+		b.WriteString("\t<key>KeepAlive</key>\n\t<false/>\n")
+	} else {
+		b.WriteString("\t<key>KeepAlive</key>\n\t<true/>\n")
+		b.WriteString("\t<key>ThrottleInterval</key>\n\t<integer>5</integer>\n")
+	}
 	if stdoutPath != "" {
 		e, err := esc(stdoutPath)
 		if err != nil {

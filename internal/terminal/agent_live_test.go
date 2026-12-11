@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -46,6 +47,7 @@ type liveAgent struct {
 	t      *testing.T
 	a      *agent.Agent
 	code   string
+	holder agent.HolderMode // 启动时用的持有方式（零值 = 内嵌），enrollLive 据此决定要不要等守护进程链路
 	cancel context.CancelFunc
 	done   chan struct{}
 
@@ -92,7 +94,7 @@ func startLiveAgent(t *testing.T, e *testEnv, o liveOpts) *liveAgent {
 	if shell == nil {
 		shell = testShell(t.TempDir())
 	}
-	la := &liveAgent{t: t, code: id.MachineCode(), done: make(chan struct{})}
+	la := &liveAgent{t: t, code: id.MachineCode(), holder: o.holder, done: make(chan struct{})}
 	a, err := agent.New(agent.Options{
 		Server:        target,
 		Trust:         trust,
@@ -221,6 +223,22 @@ func (e *testEnv) enrollLive(la *liveAgent, hdr []string, remark string) {
 	}
 	la.waitState(mark, agent.StateOnline)
 	eventually(e.t, liveWait, "Hub 登记为在线", func() bool { return e.hub.onlineAgent(la.code) != nil })
+	e.waitEmbeddedHolderReady(la)
+}
+
+// waitEmbeddedHolderReady 等 Hub 收到内嵌守护进程「就绪」的上报。
+//
+// 「在线」不等于「能转发给守护进程」：Agent 在收到 approved 之后才异步启动与守护进程的连接维护
+// （relay.start → holderLoop → attachHolder，最后才发 holder 帧）。启用后立刻开会话 / 附着，
+// 可能赶在链路建立之前，被 Agent 以「session holder unavailable」拒绝（Hub 回 502 agent_refused）——
+// 这是测试自己的竞态（TestLiveAgent_LargeOutputThroughHub 偶发失败的根因），不是产品缺陷：
+// 链路没通时 Agent 本来就该如实拒绝。外置守护进程的用例（可能故意没有守护进程）自己管理就绪，不在这里等。
+func (e *testEnv) waitEmbeddedHolderReady(la *liveAgent) {
+	e.t.Helper()
+	if la.holder != "" && la.holder != agent.HolderEmbedded {
+		return
+	}
+	e.waitHolderState(la.code, termproto.HolderReady)
 }
 
 // liveSetup 是最常见的开局：开发现窗口 → 启动持久身份的真实 Agent → 启用。
@@ -617,6 +635,7 @@ func TestLiveAgent_GateFlipKillsSessionsAndRecovers(t *testing.T) {
 	mark = la.mark()
 	e.creds.set(testUser, testPassword, nil)
 	la.waitState(mark, agent.StateOnline)
+	e.waitEmbeddedHolderReady(la) // 重连后守护进程链路是新建的：立刻开会话会赶在它之前
 	hdr2 := e.admin()
 	sid2 := e.openLiveSession(la.code, hdr2, "reborn")
 	c2 := e.attachLive(la.code, sid2, hdr2, 0, true)
@@ -881,22 +900,28 @@ func TestLiveAgent_TLSTrustModes(t *testing.T) {
 
 	t.Run("TOFU：确认一次后记住，指纹变化后拒绝", func(t *testing.T) {
 		known := filepath.Join(t.TempDir(), "known_servers")
-		prompted := 0
+		// 询问回调跑在 Agent 的 TLS 握手协程里，可能比这个子用例还晚：这里只记下「被问了几次」，断言放在用例本体里。
+		// （回调里直接 t.Error 的老写法：子用例结束、临时目录被清掉后，Agent 还在重试的握手找不到记录又问了一次，
+		// 对已结束的用例调 t.Error 会让整个测试进程 panic，同包的其它用例全部丢掉结果。）
+		var prompted, promptedAgain, promptedOnMismatch atomic.Int32
 		first := startLiveAgent(t, e, liveOpts{trust: &agent.TrustOptions{
 			KnownServersPath: known,
-			Prompt:           func(h, fp string) bool { prompted++; return h == host && fp == pin },
+			Prompt:           func(h, fp string) bool { prompted.Add(1); return h == host && fp == pin },
 		}})
 		first.waitState(0, agent.StatePending)
-		if prompted != 1 {
-			t.Fatalf("首次应询问一次，得到 %d", prompted)
+		if n := prompted.Load(); n != 1 {
+			t.Fatalf("首次应询问一次，得到 %d", n)
 		}
 
 		// 第二个 Agent 沿用同一份记录：不再询问即可连接。
 		second := startLiveAgent(t, e, liveOpts{trust: &agent.TrustOptions{
 			KnownServersPath: known,
-			Prompt:           func(string, string) bool { t.Error("已记录的服务器不应再次询问"); return false },
+			Prompt:           func(string, string) bool { promptedAgain.Add(1); return false },
 		}})
 		second.waitState(0, agent.StatePending)
+		if n := promptedAgain.Load(); n != 0 {
+			t.Errorf("已记录的服务器不应再次询问，却问了 %d 次", n)
+		}
 
 		// 记录被改成另一个指纹（模拟服务端证书被中间人替换）：拒绝，且不询问。
 		if err := os.WriteFile(known, []byte(host+" sha256:"+strings.Repeat("cd", 32)+"\n"), 0o600); err != nil {
@@ -904,11 +929,14 @@ func TestLiveAgent_TLSTrustModes(t *testing.T) {
 		}
 		third := startLiveAgent(t, e, liveOpts{trust: &agent.TrustOptions{
 			KnownServersPath: known,
-			Prompt:           func(string, string) bool { t.Error("指纹不一致时不应询问"); return true },
+			Prompt:           func(string, string) bool { promptedOnMismatch.Add(1); return true },
 		}})
 		third.waitEvent(0, "指纹不一致", func(ev agent.Event) bool {
 			return ev.State == agent.StateRetrying && strings.Contains(ev.Detail, "不一致")
 		})
 		neverPending(t, third)
+		if n := promptedOnMismatch.Load(); n != 0 {
+			t.Errorf("指纹不一致时不应询问，却问了 %d 次", n)
+		}
 	})
 }

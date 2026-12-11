@@ -121,6 +121,15 @@ describe('重点通知（#275）接线：卡片、摘要条与侧栏徽标', () 
     assert.match(card, /:data-key-notice="pending \? 'unacked' : acked \? 'acked' : undefined"/)
   })
 
+  it('通知卡：已确认标签按「智能体是否已知晓（ack_told_at）」单勾 / 双勾，宽屏才接「智能体已知晓」，悬停说明随之变化（#377）', () => {
+    assert.match(card, /const agentTold = computed\(\(\) => isAgentToldKeyNotice\(session\.value\)\)/)
+    assert.match(card, /:data-agent-told="agentTold \? 'true' : 'false'"/)
+    assert.match(card, /<CheckCheck v-if="agentTold"[^>]*data-testid="key-notice-told-icon"/)
+    assert.match(card, /<Check v-else class="size-3"/)
+    assert.match(card, /<span v-if="agentTold" class="hidden sm:inline" data-testid="key-notice-told">\{\{ keyNoticeToldSuffix\(\) \}\}<\/span>/)
+    assert.match(card, /:title="keyNoticeAckedTitle\(session\.acked_at, session\.ack_told_at\)"/)
+  })
+
   it('通知卡：滑块放在正文门里面（正文还没取回时不出现，避免没看内容就确认），滑到位调 store 的确认', () => {
     assert.match(card, /<PreviewBodyGate :session="session">[\s\S]*<SlideToConfirm v-if="pending"[\s\S]*<\/PreviewBodyGate>/)
     assert.match(card, /@confirm="onAck"/)

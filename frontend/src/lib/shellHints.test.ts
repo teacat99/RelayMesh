@@ -354,18 +354,20 @@ describe('外壳件占位记忆（#246）：接线（组件不进单测，钉住
   it('侧栏「群聊」：群列表没回来之前按上次的行数画同样高的骨架行（对读屏隐藏）；取到后记下行数；取失败不占位', () => {
     const side = read('components/sidebar/SidebarGroups.vue')
     assert.ok(/readSidebarGroupRows\(\)/.test(side), '挂载时读上次的行数')
-    // 折叠时也不占位（#278：折叠时没有东西会晚到）；展开时的条件不变
-    assert.ok(/!expanded\.value \|\| groups\.loaded \|\| groups\.error \? 0 : rowsHint/.test(side), '折叠 / 取到了 / 取失败都不占位')
+    // 群列表在 #403 之后是一个分类、没有折叠：取到了 / 取失败都不占位（不再有「折叠时不占位」）
+    assert.ok(/groups\.loaded \|\| groups\.error \? 0 : rowsHint/.test(side), '取到 / 取失败都不占位')
     assert.ok(/writeSidebarGroupRows\(n\)/.test(side) && /if \(loaded\)/.test(side), '取到之后记下这次的行数')
     assert.ok(/v-if="reservedRows > 0 && !shown\.length"[\s\S]{0,200}aria-hidden="true"|aria-hidden="true"[\s\S]{0,200}data-testid="sidebar-groups-reserved"/.test(side), '骨架对读屏隐藏，真行出来它就让位')
-    // 骨架行与真行用同一组盒子样式（py-1、12px 字），行高才一致
-    const rowClass = 'flex w-full items-center gap-2 rounded-sm px-2.5 py-1 text-left text-[12px]'
-    assert.ok(side.includes(`class="${rowClass}"`), '骨架行的盒子样式与真行一致')
-    assert.ok(side.includes('flex w-full cursor-pointer items-center gap-2 rounded-sm px-2.5 py-1 text-left text-[12px]'), '真行的盒子样式（改它要同步改骨架）')
+    // 骨架行与真行用同一组盒子样式（行高才一致）：真行是 ROW_BOX + 选中 / 未选中态（未选中态带 border-transparent），骨架行把它们写在一起
+    assert.ok(side.includes("const ROW_BOX = 'flex w-full flex-col gap-0.5 rounded-xs border p-2.5 text-left compact:p-2 low:p-1.5'"), '真行的盒子样式（改它要同步改骨架）')
+    assert.ok(side.includes("const ROW_IDLE = 'border-transparent hover:border-border/60 hover:bg-muted/30'"))
+    assert.ok(side.includes('class="flex w-full flex-col gap-0.5 rounded-xs border border-transparent p-2.5 text-left compact:p-2 low:p-1.5"'), '骨架行的盒子样式与真行一致')
+    assert.ok(side.includes('<span class="flex h-4 items-center">') && side.includes('<span class="flex h-[15px] items-center pl-5">'), '骨架里的两行与真行的两行（12px 字 16px 行高 / 10px 字 15px 行高）同高')
   })
 
   it('usePendingDeepLinkWf：只在 isDeepLinkPending 时给出 wf（深链处理完、没有深链都是空串）', () => {
-    assert.ok(pending.includes('isDeepLinkPending(route.name, route.query)'))
+    // 会话路由（#353 C1）：处理完的地址一直带着 ?wf=<当前工作流>，所以要和界面选中的工作流比
+    assert.ok(pending.includes('isDeepLinkPending(route.name, route.query, selectedKey, routeWriting.value)'))
     assert.ok(pending.includes('deepLinkTarget(route.query).wf'))
   })
 
@@ -381,13 +383,14 @@ describe('外壳件占位记忆（#246）：接线（组件不进单测，钉住
     assert.ok(/data-testid="quick-lead-reserved"/.test(dock), '骨架有自己的测试标识')
     assert.ok(/aria-hidden="true"[\s\S]{0,120}data-testid="quick-lead-reserved"|data-testid="quick-lead-reserved"[\s\S]{0,120}aria-hidden="true"/.test(dock), '骨架对读屏隐藏')
     assert.ok(/v-if="!currentWorkflowId && leadReserved > 0"/.test(dock), '芯片一挂载骨架就让位（否则骨架会把芯片推右）')
-    // 容器必须把全部会话相关芯片包进去（Agent 状态芯片起，到常驻规则芯片止），预设按钮在容器外
+    // 容器必须把全部会话相关芯片包进去（Agent 状态芯片起，到「会话规范」按钮止——授权与常驻合并成了一个入口，#388 / #422），预设按钮在容器外
     const open = dock.indexOf('data-testid="quick-lead"')
     const agent = dock.indexOf('<AgentStatusChip v-if="currentWorkflowId"')
-    const resident = dock.indexOf('<ResidentPromptChip v-if="currentWorkflowId"')
+    const resident = dock.indexOf('<SessionRulesChip v-if="currentWorkflowId"')
     const pills = dock.indexOf('v-for="preset in activeQuickPresets"')
     assert.ok(open > 0 && open < agent && agent < resident && resident < pills, '容器 → 全部芯片 → 容器结束 → 预设按钮')
-    assert.ok(/<ResidentPromptChip v-if="currentWorkflowId"[^>]*\/>\s*<\/div>/.test(dock), '容器在常驻规则芯片之后立刻结束，预设按钮不在容器里')
+    assert.ok(/<SessionRulesChip v-if="currentWorkflowId"[^>]*\/>\s*<\/div>/.test(dock), '容器在会话规范按钮之后立刻结束，预设按钮不在容器里')
+    assert.ok(!dock.includes('<AuthProfileChip') && !dock.includes('<ResidentPromptChip'), '授权与常驻已经合并，输入区不再有单独的两个小标签')
   })
 
   it('输入区状态条：手机宽度下容器沿用条的版式（不换行、不收缩、子项不收缩），并且不被 max-w-full 卡在条的可视宽度里', () => {

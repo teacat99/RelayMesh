@@ -8,8 +8,16 @@
 //   - 状态与已持续多久，疑似卡住 / 疑似等批准这类软标记带着理由；
 //   - 基础状态四项（S-1）：最后交互 / 最后查询 / 推送已收到 / 已读——只用 Hub 已有记录，没有 hook 也能显示；
 //   - 最近工具、本轮用时、会话运行时长。
-// 这个工作流从来没收到过 hook 汇报或 MCP 调用时整块不出现（收件箱芯片已经在提示「hook 未装」）。
 // 数据与刷新节奏在 stores/agentState.ts；文字与颜色的翻译在 lib/agentState.ts。
+//
+// 并入收件箱（#375，Q322 a）：原来还有一条独立的 hook 状态条（InboxStatusChip），两条状态条合成这一条，写法是
+//   「工作中」·「收件箱图标」␠「时间」·「工具类型」（手机上工具类型照旧隐藏，收件箱段留着）：
+//   - 收件箱段 = 图标 + hook 最近一次来问收件箱距今多久（紧凑写法 3s / 42s / 5m / 3h / 2d / 99d，lib/inbox.ts 的 compactAge）；
+//     图标颜色承接原来那颗小圆点的语义（正常 / 偏旧 / 没装 / 已关提醒）；hook 层开着却从没来过时时间位写 `--`；
+//     排队中（Agent 还没读到）的追加在图标右上角给一个角标，「待确认」只在浮层里；
+//   - 点开的浮层只有一个：上半是智能体卡片，下半接着「收件箱」一节（InboxPanel：提醒方式、hook 状态与安装命令、异步对话开关）；
+//   - 没有会话（这个工作流还没收到过 hook 汇报或 MCP 调用）时，只画收件箱段，浮层里只有「收件箱」一节；
+//   - 追加的轮询（有未确认条目时每 15 秒、否则每 60 秒，页面在后台时不拉）与相对时间的时钟也都在这里（5 秒一跳）。
 //
 // 占位（#246）：芯片要等实时流连上、取到 Agent 状态概览之后才有，生产上比第一屏晚到 0.2 ～ 1.5 秒，晚到的那一刻状态条里其余芯片
 // 整体被推右一个芯片的宽度（实测 142 ～ 158px）。上次这个工作流有芯片时，概览还在路上就先占一个同样宽的位置
@@ -17,7 +25,7 @@
 // 芯片宽度跟着状态文字走、不为子活动文字预留空白（Q74 选 b），所以占位只是个估计：状态没变时一动不动，变了只挪两者的差。
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, type Component } from 'vue'
 import { useMediaQuery, useResizeObserver } from '@vueuse/core'
-import { Check, CircleDot, CircleOff, Hourglass, LoaderCircle, Moon, Pencil, ShieldQuestion, TriangleAlert, X } from 'lucide-vue-next'
+import { Check, CircleDot, CircleOff, Hourglass, Inbox, LoaderCircle, Moon, Pencil, ShieldQuestion, TriangleAlert, X } from 'lucide-vue-next'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import BrailleSpinner from '@/components/ui/spinner/BrailleSpinner.vue'
 import { toast } from '@/components/ui/sonner'
@@ -25,7 +33,9 @@ import { useSessionStore } from '@/stores/session'
 import { useAgentStateStore } from '@/stores/agentState'
 import { isImeKey } from '@/lib/ime'
 import { IDENTITY_NAME_MAX } from '@/lib/identity'
+import { hasLiveItems, inboxChipTextIsTimed, inboxIconClass, inboxSegmentView } from '@/lib/inbox'
 import { chipReservation, patchShellHint, readShellHint } from '@/lib/shellHints'
+import InboxPanel from './InboxPanel.vue'
 import {
   basicFacts,
   chipSpanText,
@@ -51,6 +61,8 @@ const sessionStore = useSessionStore()
 const open = ref(false)
 const now = ref(Date.now())
 let clock: number | undefined
+/** 上一次拉取追加队列的时刻：有未确认条目时每 15 秒、否则每 60 秒拉一次（页面在后台时不拉）。 */
+let lastPoll = Date.now()
 
 const entry = computed(() => store.entryFor(props.workflowId))
 const session = computed(() => entry.value.primary)
@@ -113,6 +125,29 @@ const stateIcon = computed<{ icon: Component; cls: string }>(() => {
 const chipSpan = computed(() => chipSpanText(session.value, now.value))
 const chipTokens = computed(() => (typeof session.value?.tokens_live === 'number' ? tokensText(session.value.tokens_live) : ''))
 
+// ---- 收件箱段（#375）----
+const queuedItems = computed(() => sessionStore.queuedFeedbacks ?? [])
+/** 配置还没取到时是 null（整段不出现）。 */
+const inbox = computed(() =>
+  inboxSegmentView({
+    cfg: sessionStore.inboxConfig,
+    hookSeenAt: sessionStore.hookLastSeenAt,
+    activityAt: sessionStore.agentLastActivityAt,
+    items: queuedItems.value,
+    nowMs: now.value,
+  }),
+)
+/** 随时间变的时间文字固定最小宽度（3ch，状态条是等宽字体），后面的芯片才不会被一次次推着走（#197）。 */
+const inboxTimeTimed = computed(() => !!inbox.value && inboxChipTextIsTimed(inbox.value.level))
+/** 按钮的读屏名：智能体状态 + 收件箱各一句（悬停提示分别挂在各自的段上，见模板）。 */
+const chipAriaLabel = computed(() =>
+  [session.value ? `Agent 状态 ${label.value} ${view.value.text}` : '', inbox.value?.label ?? ''].filter(Boolean).join('；'),
+)
+/** 智能体段的悬停提示（挂在整个按钮上；收件箱段自己有 title，悬停在它上面时以它为准）。 */
+const chipTitle = computed(() =>
+  session.value ? `${label.value} · ${view.value.text}${chipDetail.value ? ' · ' + chipDetail.value : ''}\n${view.value.title}` : undefined,
+)
+
 // ---- 占位与宽度记忆（#246）----
 const wide = useMediaQuery('(min-width: 640px)')
 const chipEl = ref<HTMLElement | null>(null)
@@ -128,11 +163,19 @@ const reservedWidth = computed(() =>
     supported: store.supported,
   }),
 )
+/**
+ * 芯片画不画：有会话就画完整的；没有会话、但上次有（占位在等概览）时让位给占位，免得概览一到整排芯片被推右；
+ * 其余情况只要有收件箱段（配置已取到）就只画收件箱段。
+ */
+const showChip = computed(() => !!session.value || (reservedWidth.value === 0 && !!inbox.value))
 let rememberTimer: ReturnType<typeof setTimeout> | undefined
 /** 量一次芯片现在的宽度并记下；状态文字变化会让宽度跟着变，等 600ms 稳定下来再写，免得每次变化都落盘。 */
 function scheduleRemember() {
   clearTimeout(rememberTimer)
   rememberTimer = setTimeout(() => {
+    // 只记「有 Agent 会话」时的整体宽度：没有会话时画的是只有收件箱段的小芯片，被记成下次的占位的话，
+    // 从来没有任务也没有 Agent 的会话也会在放行前占出一块空位（#246 的「空会话任何时候都不占位」）
+    if (!session.value) return
     const w = chipEl.value?.getBoundingClientRect().width ?? 0
     if (w > 0 && props.workflowId) patchShellHint(props.workflowId, { chip: { w, wide: wide.value } })
   }, 600)
@@ -207,6 +250,7 @@ function onEscapeKeyDown(e: KeyboardEvent) {
 watch(open, isOpen => {
   if (isOpen) {
     now.value = Date.now()
+    lastPoll = now.value
     void store.refreshWorkflow(props.workflowId)
     void store.refreshIdentities()
     void sessionStore.fetchQueuedFeedbacks(props.workflowId)
@@ -215,12 +259,22 @@ watch(open, isOpen => {
   }
 })
 
+/** 5 秒一跳：推动相对时间；顺带按节奏重新拉取追加队列（有未确认条目 15 秒、否则 60 秒；页面在后台时不拉）。 */
+function tick() {
+  const t = Date.now()
+  now.value = t
+  store.ensureFresh()
+  if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return
+  const every = hasLiveItems(queuedItems.value) ? 15_000 : 60_000
+  if (t - lastPoll >= every) {
+    lastPoll = t
+    void sessionStore.fetchQueuedFeedbacks(props.workflowId)
+  }
+}
+
 onMounted(() => {
   store.ensureFresh(15_000)
-  clock = window.setInterval(() => {
-    now.value = Date.now()
-    store.ensureFresh()
-  }, 5000)
+  clock = window.setInterval(tick, 5000)
 })
 onBeforeUnmount(() => {
   clearTimeout(rememberTimer)
@@ -232,32 +286,62 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <Popover v-if="session" v-model:open="open">
+  <Popover v-if="showChip" v-model:open="open">
     <PopoverTrigger as-child>
+      <!-- 一个按钮、一个浮层（#375）：有会话时是「状态 · 收件箱图标 时间 · 工具类型」，没有会话时只有收件箱段（测试标识 status-chip） -->
       <button
         ref="chipEl"
         type="button"
-        data-testid="agent-status-chip"
-        :data-key="view.key"
-        :data-tone="view.tone"
-        :aria-label="`Agent 状态 ${label} ${view.text}`"
-        :title="`${label} · ${view.text}${chipDetail ? ' · ' + chipDetail : ''}\n${view.title}`"
+        :data-testid="session ? 'agent-status-chip' : 'status-chip'"
+        :data-key="session ? view.key : undefined"
+        :data-tone="session ? view.tone : undefined"
+        :aria-label="chipAriaLabel"
+        :title="chipTitle"
         class="inline-flex items-center gap-1.5 px-2 py-1 rounded-sm border text-[11px] sm:text-xs font-mono shrink-0 max-w-[16rem] sm:max-w-[30rem] bg-card/95 hover:bg-muted border-border/80 text-foreground cursor-pointer select-none outline-none focus-visible:ring-1 focus-visible:ring-ring transition-colors"
       >
-        <span
-          data-testid="agent-status-dot"
-          class="inline-block w-1.5 h-1.5 rounded-full shrink-0"
-          :class="dotToneClass(view.tone, view.pulse)"
-        ></span>
-        <component
-          :is="stateIcon.icon"
-          data-testid="agent-status-icon"
-          class="w-3.5 h-3.5 shrink-0"
-          :class="stateIcon.cls"
-        />
-        <!-- 名称只给读屏（同一页里通常只有一个会话，名字在身份卡里）；状态文字常驻，子活动宽屏才露出，窄屏看悬停提示；状态来源只在点开的身份卡里（#159） -->
-        <span data-testid="agent-status-label" class="sr-only">{{ label }}</span>
-        <span data-testid="agent-status-text" class="shrink-0 font-medium" :class="textToneClass(view.tone)">{{ view.text }}</span>
+        <template v-if="session">
+          <span
+            data-testid="agent-status-dot"
+            class="inline-block w-1.5 h-1.5 rounded-full shrink-0"
+            :class="dotToneClass(view.tone, view.pulse)"
+          ></span>
+          <component
+            :is="stateIcon.icon"
+            data-testid="agent-status-icon"
+            class="w-3.5 h-3.5 shrink-0"
+            :class="stateIcon.cls"
+          />
+          <!-- 名称只给读屏（同一页里通常只有一个会话，名字在身份卡里）；状态文字常驻，子活动宽屏才露出，窄屏看悬停提示；状态来源只在点开的身份卡里（#159） -->
+          <span data-testid="agent-status-label" class="sr-only">{{ label }}</span>
+          <span data-testid="agent-status-text" class="shrink-0 font-medium" :class="textToneClass(view.tone)">{{ view.text }}</span>
+        </template>
+        <!-- 收件箱段（#375）：图标（颜色 = hook 状态）+ hook 最近一次来问收件箱距今的紧凑时间 + 排队中的角标；手机上也留着 -->
+        <template v-if="inbox">
+          <span v-if="session" class="text-muted-foreground/50" aria-hidden="true">·</span>
+          <span
+            data-testid="inbox-chip"
+            :data-level="inbox.level"
+            :title="inbox.title"
+            class="inline-flex shrink-0 items-center gap-1"
+          >
+            <span class="relative inline-flex shrink-0" :class="inbox.queued > 0 ? 'mr-1.5' : ''">
+              <Inbox data-testid="inbox-chip-icon" class="w-3.5 h-3.5" :class="inboxIconClass(inbox.level)" />
+              <span
+                v-if="inbox.queued > 0"
+                data-testid="inbox-chip-queued"
+                class="absolute -top-1.5 -right-2 h-3.5 min-w-3.5 rounded-full bg-amber-500 px-0.5 text-center text-[9px] leading-[14px] font-medium text-white tabular-nums"
+                :title="`待提取 ${inbox.queued}：排队中，Agent 还没读到`"
+              >{{ inbox.queued > 9 ? '9+' : inbox.queued }}</span>
+            </span>
+            <!-- 随时间变的时间固定最小宽度 3ch（状态条是等宽字体，最宽的 99d 正好三个字符）；text-left：按钮里的 flex 项不写会继承居中（#222 / #833） -->
+            <span
+              v-if="inbox.time"
+              data-testid="inbox-chip-time"
+              class="tabular-nums text-left"
+              :class="inboxTimeTimed ? 'min-w-[3ch]' : ''"
+            >{{ inbox.time }}</span>
+          </span>
+        </template>
         <template v-if="chipDetail">
           <span class="hidden sm:inline text-muted-foreground/50" aria-hidden="true">·</span>
           <!-- 子活动文字（思考 / 回应 / 工具 Shell…）：宽度完全跟着文字走，不预留空白（用户确认项 Q74 选 b，2026-10-21）。
@@ -274,7 +358,7 @@ onBeforeUnmount(() => {
           <span data-testid="agent-status-tokens" class="tabular-nums text-muted-foreground">{{ chipTokens }}</span>
         </template>
         <span
-          v-if="view.flag === 'stalled_soft'"
+          v-if="session && view.flag === 'stalled_soft'"
           data-testid="agent-status-flag"
           class="shrink-0 text-amber-600 dark:text-amber-400"
           :title="view.flagText"
@@ -285,10 +369,10 @@ onBeforeUnmount(() => {
     <!-- data-testid 放在里面的容器上：PopoverContent 的根是 Teleport，挂在它上面的属性不会落到 DOM 里 -->
     <PopoverContent
       align="start"
-      class="w-[min(24rem,calc(100vw-1.5rem))] max-h-[calc(var(--radix-popover-content-available-height)-0.5rem)] overflow-y-auto overscroll-contain p-3 font-mono text-[11px] sm:text-xs"
+      class="w-[min(26rem,calc(100vw-1.5rem))] max-h-[calc(var(--radix-popover-content-available-height)-0.5rem)] overflow-y-auto overscroll-contain p-3 font-mono text-[11px] sm:text-xs"
       @escape-key-down="onEscapeKeyDown"
     >
-      <div data-testid="agent-status-card" :data-key="view.key" class="space-y-2.5">
+      <div v-if="session" data-testid="agent-status-card" :data-key="view.key" class="space-y-2.5">
         <!-- 名称（可改） -->
         <div class="min-w-0">
           <div v-if="!editing" class="flex items-center gap-1.5 min-w-0">
@@ -434,6 +518,17 @@ onBeforeUnmount(() => {
           {{ screen.note }}
         </p>
       </div>
+
+      <!-- 收件箱一节（#375）：接在智能体卡片下面；没有会话时浮层里只有它 -->
+      <InboxPanel
+        v-if="inbox"
+        :workflow-id="workflowId"
+        :now="now"
+        :queued="inbox.queued"
+        :delivered="inbox.delivered"
+        :with-agent-card="!!session"
+        :class="session ? 'mt-2.5' : ''"
+      />
     </PopoverContent>
   </Popover>
   <!-- 占位（#246）：概览还在路上，位置先占住；盒子的边、内边距、字号与真芯片一致（高度由里面不可见的一个字撑出来），不可点、对读屏隐藏 -->

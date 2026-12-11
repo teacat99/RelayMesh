@@ -14,6 +14,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/teacat99/RelayMesh/v2/internal/recordcrypt"
 )
 
 // ErrNotFound 表示没有这个会话的记录（从未录制、已被清理或已过保留期）。
@@ -308,8 +310,11 @@ func readInfo(dir, sid string) (*Info, error) {
 }
 
 // Page 是一次读取的结果：若干个完整事件的原始编码（与分段文件里的编码完全一致）。
+// 加密分段（RMR2）的页只含一个分段：Header 是它的密钥头（recordcrypt.HeaderLen 字节），Data 是一串「len uvarint | 密文体」，
+// Agent 只能原样转交，只有持有私钥的 Hub 解得开；明文页的 Header 为 nil。
 type Page struct {
 	Data    []byte `json:"-"`
+	Header  []byte `json:"-"`
 	Seg     uint32 `json:"seg"` // 本页数据实际起点所在分段
 	Off     uint32 `json:"off"` // 本页数据在该分段（解压后，含 4 字节文件头）内的偏移
 	NextSeg uint32 `json:"next_seg"`
@@ -365,25 +370,48 @@ func readPage(dir string, seg, off uint32, max int) (*Page, error) {
 	}
 	pg.Seg, pg.Off = files[idx].seq, off
 
-	var out []byte
+	var out, hdr []byte
 	curSeq, curOff := files[idx].seq, off
 	for ; idx < len(files); idx++ {
 		f := files[idx]
 		if f.seq != curSeq {
 			curSeq, curOff = f.seq, 0
 		}
-		chunk, nextOff, atEnd, err := readSegment(f, curOff, max-len(out))
+		want := wantAny
+		if len(out) > 0 && hdr == nil {
+			want = wantPlain // 页里已有明文：不能再并入加密分段（一页只有一种格式、至多一个密钥头）
+		}
+		r, err := readSegment(f, curOff, max-len(out), want)
 		if err != nil {
 			if len(out) > 0 {
 				break
 			}
 			return nil, err
 		}
-		out = append(out, chunk...)
-		curOff = nextOff
-		if !atEnd {
+		if r.mixed {
+			// 下一个分段是加密的，而本页已有明文：页在它之前收，游标指向它的开头。
+			pg.Data, pg.NextSeg, pg.NextOff = out, f.seq, 0
+			return pg, nil
+		}
+		out = append(out, r.data...)
+		curOff = r.next
+		if r.hdr != nil {
+			hdr = r.hdr
+		}
+		if !r.atEnd {
 			// 预算用尽，游标停在这个分段中间。
-			pg.Data, pg.NextSeg, pg.NextOff = out, curSeq, curOff
+			pg.Data, pg.Header, pg.NextSeg, pg.NextOff = out, hdr, curSeq, curOff
+			return pg, nil
+		}
+		if hdr != nil {
+			// 加密页只含一个分段：读到分段末尾就收页；还有后续分段时游标指向它的开头，否则已到当前记录的末尾。
+			pg.Data, pg.Header = out, hdr
+			if idx+1 >= len(files) {
+				pg.EOF = true
+				pg.NextSeg, pg.NextOff = curSeq, curOff
+			} else {
+				pg.NextSeg, pg.NextOff = files[idx+1].seq, 0
+			}
 			return pg, nil
 		}
 		if idx+1 >= len(files) {
@@ -400,9 +428,28 @@ func readPage(dir string, seg, off uint32, max int) (*Page, error) {
 	return pg, nil
 }
 
-// readSegment 读取一个分段从 off 起至多 budget 字节的完整事件。
-// atEnd 表示读到了文件末尾（没有更多完整事件），否则表示预算用尽。
-func readSegment(f segFile, off uint32, budget int) (data []byte, next uint32, atEnd bool, err error) {
+// segWant 是 readSegment 允许的分段格式。
+type segWant int
+
+const (
+	wantAny   segWant = iota // 明文或加密都行
+	wantPlain                // 只要明文：遇到加密分段就什么都不读，让调用方在它之前收页
+)
+
+// segRead 是 readSegment 的结果。
+type segRead struct {
+	data  []byte
+	next  uint32 // 下一次读取的偏移
+	atEnd bool   // 读到了文件末尾（没有更多完整事件）；否则表示预算用尽
+	// hdr 非空表示这是加密分段（RMR2），值是它的密钥头；此时 data 是一串「len uvarint | 密文体」。
+	hdr []byte
+	// mixed 表示这是加密分段、而调用方只允许明文（wantPlain）：没有读任何数据。
+	mixed bool
+}
+
+// readSegment 读取一个分段从 off 起至多 budget 字节的完整事件（加密分段则是完整的记录）。
+func readSegment(f segFile, off uint32, budget int, want segWant) (res segRead, err error) {
+	res.next = off
 	fh, err := os.Open(f.path)
 	if err != nil && f.gz == false && errors.Is(err, os.ErrNotExist) {
 		// 刚好被压缩替换：改读 .gz。
@@ -410,7 +457,7 @@ func readSegment(f segFile, off uint32, budget int) (data []byte, next uint32, a
 		fh, err = os.Open(f.path)
 	}
 	if err != nil {
-		return nil, off, false, err
+		return res, err
 	}
 	defer fh.Close()
 
@@ -418,57 +465,115 @@ func readSegment(f segFile, off uint32, budget int) (data []byte, next uint32, a
 	if f.gz {
 		gr, gerr := gzip.NewReader(fh)
 		if gerr != nil {
-			return nil, off, false, gerr
+			return res, gerr
 		}
 		defer gr.Close()
 		r = gr
 	}
 	br := bufio.NewReaderSize(r, 64<<10)
 
-	if off == 0 {
-		hdr := make([]byte, len(segMagic))
-		if _, err := io.ReadFull(br, hdr); err != nil {
-			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				return nil, 0, true, nil // 刚创建、文件头还没落盘
+	// 文件头：先认格式。刚创建、文件头还没落盘时当作「已到末尾」，调用方稍后重试。
+	notYet := func(err error) bool {
+		return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+	}
+	var magic [len(segMagic)]byte
+	if _, err := io.ReadFull(br, magic[:]); err != nil {
+		if notYet(err) {
+			res.next, res.atEnd = 0, true
+			return res, nil
+		}
+		return res, err
+	}
+	pre := uint32(len(segMagic))
+	switch string(magic[:]) {
+	case segMagic:
+	case segMagicSealed:
+		if want == wantPlain {
+			res.mixed, res.next = true, 0
+			return res, nil
+		}
+		var hl [2]byte
+		if _, err := io.ReadFull(br, hl[:]); err != nil {
+			if notYet(err) {
+				res.next, res.atEnd = 0, true
+				return res, nil
 			}
-			return nil, 0, false, err
+			return res, err
 		}
-		if string(hdr) != segMagic {
-			return nil, 0, false, errors.New("record: bad segment header")
+		n := int(binary.BigEndian.Uint16(hl[:]))
+		if n != recordcrypt.HeaderLen {
+			return res, errors.New("record: unsupported sealed segment header")
 		}
-		off = uint32(len(segMagic))
-	} else if _, err := io.CopyN(io.Discard, br, int64(off)); err != nil {
-		if errors.Is(err, io.EOF) {
-			return nil, off, true, nil // 请求的偏移超出文件：当作已到末尾
+		hdr := make([]byte, n)
+		if _, err := io.ReadFull(br, hdr); err != nil {
+			if notYet(err) {
+				res.next, res.atEnd = 0, true
+				return res, nil
+			}
+			return res, err
 		}
-		return nil, off, false, err
+		res.hdr = hdr
+		pre = uint32(sealedPreambleLen)
+	default:
+		return res, errors.New("record: bad segment header")
+	}
+	if off < pre {
+		off = pre // 偏移落在文件头里（只会来自损坏的游标）：从第一条内容开始
+	} else if off > pre {
+		if _, err := io.CopyN(io.Discard, br, int64(off-pre)); err != nil {
+			if errors.Is(err, io.EOF) {
+				res.next, res.atEnd = off, true // 请求的偏移超出文件：当作已到末尾
+				return res, nil
+			}
+			return res, err
+		}
 	}
 
 	pos := off
 	for {
 		hdr, perr := br.Peek(1 + 2*binary.MaxVarintLen64)
 		if len(hdr) == 0 {
-			return data, pos, true, nil
+			res.next, res.atEnd = pos, true
+			return res, nil
 		}
 		if perr != nil && !errors.Is(perr, io.EOF) && !errors.Is(perr, bufio.ErrBufferFull) {
-			return data, pos, true, nil
+			res.next, res.atEnd = pos, true
+			return res, nil
 		}
-		// 先只解析头部算出事件长度，再决定是否放得进预算。
-		total, ok := eventLen(hdr)
+		// 先只解析头部算出整条记录的长度，再决定是否放得进预算。
+		var total int
+		var ok bool
+		if res.hdr != nil {
+			total, ok = sealedRecordLen(hdr)
+		} else {
+			total, ok = eventLen(hdr)
+		}
 		if !ok {
-			return data, pos, true, nil
+			res.next, res.atEnd = pos, true
+			return res, nil
 		}
-		if len(data)+total > budget {
-			return data, pos, false, nil
+		if len(res.data)+total > budget {
+			res.next = pos
+			return res, nil
 		}
 		buf, rerr := br.Peek(total)
 		if rerr != nil {
-			return data, pos, true, nil // 尾部事件还没写完
+			res.next, res.atEnd = pos, true // 尾部记录还没写完
+			return res, nil
 		}
-		data = append(data, buf...)
+		res.data = append(res.data, buf...)
 		_, _ = br.Discard(total)
 		pos += uint32(total)
 	}
+}
+
+// sealedRecordLen 从加密记录的开头（len uvarint）算出整条记录占用的字节数；数据不足或长度不合法时返回 false。
+func sealedRecordLen(hdr []byte) (int, bool) {
+	ln, n := binary.Uvarint(hdr)
+	if n <= 0 || ln == 0 || ln > maxSealedBody {
+		return 0, false
+	}
+	return n + int(ln), true
 }
 
 // eventLen 从事件头部算出整个事件占用的字节数；头部数据不足时返回 false。

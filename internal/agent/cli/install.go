@@ -5,7 +5,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	osuser "os/user"
@@ -34,6 +33,14 @@ type sysOps struct {
 	run func(name string, args ...string) (string, error)
 	// sleep 在需要等一等服务起来时使用；为 nil 时真的睡眠，测试里替换成空函数。
 	sleep func(time.Duration)
+	// host 探测主机是不是正在关机 / 重启（自动回滚升级在替换程序之前、以及重启被拒绝时看一眼）；nil 表示不探测。
+	host *agent.HostProbe
+	// txnEnv 是升级事务依赖的系统环境（时钟、进程存活、开机标识）；零值取真实实现，测试可注入。
+	txnEnv agent.TxnEnv
+	// win 是 Windows 上的系统操作（计划任务、已装映像的位置）。Windows 的服务流程完全独立（wintask.go），不走 svcManager；
+	// 只有少数命令（web-upgrade on 要确认「装成了常驻任务」）需要在 sysOps 的入口里顺带问一句，由它回答。
+	// 其它平台与不需要它的流程里为 nil。
+	win *winOps
 }
 
 func (s sysOps) wait(d time.Duration) {
@@ -72,6 +79,7 @@ func realSys() (sysOps, error) {
 		home:     home,
 		exe:      exe,
 		userName: currentUserName(),
+		host:     agent.DefaultHostProbe(),
 		run: func(name string, args ...string) (string, error) {
 			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 			defer cancel()
@@ -98,6 +106,25 @@ type serviceScope struct {
 	// 会话守护进程的单元（与 Agent 单元是两个独立的服务）。
 	holderUnitPath string
 	holderLogPath  string
+
+	// 下面几项只有 userland（没有系统服务管理器、由程序自带看护运行，#347）用得上，其余服务管理器忽略。
+	// 在 userland 下，unitPath / holderUnitPath 是看护清单（JSON）的位置，由 stateDir 放看护的锁、状态与日志。
+	// stateDir 是看护的状态目录；autostartPath 是桌面登录自启文件（XDG autostart 的 .desktop），没有主目录时为空。
+	stateDir      string
+	autostartPath string
+	// dataDir 是 Agent 的数据目录，写进清单（升级之后写的同意文件等以它为准）；由 doInstall 在拿到配置后填上。
+	dataDir string
+	// binPath 与 svcArgs 是调用本程序 supervise 子命令所需：已安装程序的路径，以及主程序形态里的前缀参数（["agent"]）。
+	// 它们依赖 Env，所以由用到命令的流程（安装、卸载、升级）用 withEnv 补上。
+	binPath string
+	svcArgs []string
+}
+
+// withEnv 补上调用本程序所需的路径与前缀参数（见 serviceScope.binPath）；不涉及这些的服务管理器照常忽略。
+func (sc serviceScope) withEnv(env Env) serviceScope {
+	sc.binPath = filepath.Join(sc.binDir, installedName(env))
+	sc.svcArgs = env.ServiceArgs
+	return sc
 }
 
 var (
@@ -112,6 +139,9 @@ func (s sysOps) systemScope() (serviceScope, bool) {
 	case "linux":
 		if s.onProcdHost() {
 			return procdSystemScope(), true
+		}
+		if s.onUserlandHost() {
+			return s.userlandSystemScope(), true
 		}
 		return serviceScope{
 			binDir:         "/usr/local/bin",
@@ -142,6 +172,15 @@ func (s sysOps) scopeFor(wantUser bool) (serviceScope, error) {
 				return serviceScope{}, errNeedRoot
 			}
 			return procdSystemScope(), nil
+		}
+		if s.onUserlandHost() {
+			if wantUser {
+				return s.userlandUserScope()
+			}
+			if s.euid != 0 {
+				return serviceScope{}, errNeedRootUserland
+			}
+			return s.userlandSystemScope(), nil
 		}
 		if s.euid == 0 && !wantUser {
 			sc, _ := s.systemScope()
@@ -210,6 +249,14 @@ type installResult struct {
 	Linger       lingerState
 	LingerUser   string
 	LingerDetail string
+
+	// AutostartPath 是 userland 写下的桌面登录自启文件；空表示没写（没有主目录，或写入失败——原因见 AutostartErr）。
+	AutostartPath string
+	AutostartErr  string
+
+	// UpgradeUnsupportedShown 表示这次安装的输出里已经因为 --auto-upgrade 打过一遍「这个平台暂不支持自动升级和 Web 一键升级」
+	// （见 enableAutoUpgradeAfter 的 ⚠）：页脚据此不再重复同一句，只说怎么手动升级（#358）。
+	UpgradeUnsupportedShown bool
 }
 
 // svcCmd 是一条服务管理命令。tag 用来在失败回滚时判断「哪些步骤已经生效」。
@@ -274,6 +321,7 @@ func doInstall(env Env, c common, cfg resolved, s sysOps) (installResult, error)
 		return res, errNoSystem
 	}
 	res.User, res.UnitPath, res.DataDir = scope.user, scope.unitPath, cfg.dataDir
+	scope.dataDir = cfg.dataDir
 
 	agentB := newUnitBackup(s, scope.unitPath, mgr.fileMode())
 	holderB := newUnitBackup(s, scope.holderUnitPath, mgr.fileMode())
@@ -303,6 +351,7 @@ func doInstall(env Env, c common, cfg resolved, s sysOps) (installResult, error)
 	res.MachineCode = id.MachineCode()
 
 	res.BinPath = filepath.Join(scope.binDir, installedName(env))
+	scope = scope.withEnv(env)
 	if err := installBinary(s.exe, s.p(res.BinPath)); err != nil {
 		return res, fmt.Errorf("复制可执行文件到 %s 失败: %w", res.BinPath, err)
 	}
@@ -357,8 +406,13 @@ func doInstall(env Env, c common, cfg resolved, s sysOps) (installResult, error)
 		}
 		return res, errors.New(msg + "\n\n" + note)
 	}
-	// 服务已经装好并在运行：最后才处理 linger，这样安装失败回滚时不会留下对系统设置的改动。
-	res.Linger, res.LingerUser, res.LingerDetail = ensureLinger(c, cfg, s, scope)
+	// 服务已经装好并在运行：最后才处理 linger 与服务管理器自己的收尾，这样安装失败回滚时不会留下对系统设置的改动。
+	if mgr.kind() == svcSystemd {
+		res.Linger, res.LingerUser, res.LingerDetail = ensureLinger(c, cfg, s, scope)
+	}
+	if x, ok := mgr.(extraManager); ok {
+		x.afterInstall(s, scope, &res)
+	}
 	return res, nil
 }
 
@@ -414,51 +468,17 @@ func serviceFailureHint(prog, goos string, user bool, out string) string {
 	return ""
 }
 
-// installBinary 原子地把 src 复制到 dst（先写同目录临时文件再重命名，升级时不会留下半截可执行文件）。
-func installBinary(src, dst string) error {
-	if a, errA := os.Stat(src); errA == nil {
-		if b, errB := os.Stat(dst); errB == nil && os.SameFile(a, b) {
-			return nil // 已经在目标位置
-		}
-	}
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(dst), ".tmp-"+filepath.Base(dst)+"-*")
-	if err != nil {
-		return err
-	}
-	name := tmp.Name()
-	cleanup := func() { _ = os.Remove(name) }
-	if _, err := io.Copy(tmp, in); err != nil {
-		_ = tmp.Close()
-		cleanup()
-		return err
-	}
-	if err := tmp.Chmod(0o755); err != nil {
-		_ = tmp.Close()
-		cleanup()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		cleanup()
-		return err
-	}
-	if err := os.Rename(name, dst); err != nil {
-		cleanup()
-		return err
-	}
-	return nil
-}
+// installBinary 原子且持久地把 src 复制到 dst：先写同目录临时文件并 fsync，再重命名，最后 fsync 目录——
+// 升级时不会留下半截可执行文件，断电之后 dst 也只会是完整的旧文件或完整的新文件（实现见 agent.InstallBinary）。
+func installBinary(src, dst string) error { return agent.InstallBinary(src, dst) }
 
-// writeFileAtomic 先写同目录临时文件再原子替换。
+// renameReplace 是本包里所有「原子改名」用的函数：Windows 上遇到文件被杀毒软件 / 索引服务短暂占用时会退避重试（#343 F2），
+// 其它情况等同 os.Rename。做成变量，是为了让测试能换成会偶发失败的实现，验证调用方在重试之后照常完成。
+var renameReplace = agent.RenameReplace
+
+// writeFileAtomic 先写同目录临时文件并 fsync，再原子替换并 fsync 目录。
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-"+filepath.Base(path)+"-*")
+	tmp, err := os.CreateTemp(filepath.Dir(path), agent.TempPrefix(path)+"*")
 	if err != nil {
 		return err
 	}
@@ -474,15 +494,20 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 		cleanup()
 		return err
 	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
 	if err := tmp.Close(); err != nil {
 		cleanup()
 		return err
 	}
-	if err := os.Rename(name, path); err != nil {
+	if err := renameReplace(name, path); err != nil {
 		cleanup()
 		return err
 	}
-	return nil
+	return agent.SyncDir(filepath.Dir(path))
 }
 
 // ---------- uninstall ----------
@@ -492,6 +517,8 @@ type uninstallResult struct {
 	Commands []string
 	Found    bool
 	Deferred bool // Windows：有文件被占用，已安排在本进程退出后清理
+	// Leftovers 是该清理却没能删掉的已知内容（路径）：卸载本身已经完成，但要如实告诉使用者去手动删。
+	Leftovers []string
 	// LingerReleased 表示关闭了安装时由安装器开启的 linger；LingerNote 是没能关闭时要告诉使用者的话。
 	LingerReleased bool
 	LingerNote     string
@@ -520,6 +547,8 @@ func doUninstallCore(env Env, c common, purge bool, cfg resolved, s sysOps) (uni
 	if err != nil {
 		return res, err
 	}
+	scope = scope.withEnv(env)
+	scope.dataDir = cfg.dataDir
 	exists := func(path string) bool {
 		if path == "" {
 			return false
@@ -558,12 +587,28 @@ func doUninstallCore(env Env, c common, purge bool, cfg resolved, s sysOps) (uni
 			_, _ = s.run(argv[0], argv[1:]...)
 		}
 	}
+	// 服务管理器自己的收尾（userland 的桌面自启文件与状态目录）不依赖「单元还在不在」：
+	// 上一次卸载中途失败留下的残余，再卸载一次要能清掉——指向已不存在的程序的自启文件会在每次登录时报错。
+	if x, ok := mgr.(extraManager); ok {
+		if removed := x.afterUninstall(s, scope); len(removed) > 0 {
+			res.Removed = append(res.Removed, removed...)
+			res.Found = true
+		}
+	}
+
+	// Web 升级时现建的一次性升级器单元：正常情况下升级器结束时自己就删了，这里清的是中途失败或被打断留下的。
+	res.Removed = append(res.Removed, removePosixUpdaterResidue(s, cfg.dataDir)...)
 
 	bin := filepath.Join(scope.binDir, installedName(env))
 	if err := os.Remove(s.p(bin)); err == nil {
 		res.Removed = append(res.Removed, bin)
 		res.Found = true
 	}
+	// 升级机制的产物跟着程序走，每次卸载都清（不论 --purge）：上一版的备份 <程序>.prev、升级目录、升级器日志（#343 F8）。
+	if err := os.Remove(s.p(bin + prevSuffix)); err == nil {
+		res.Removed = append(res.Removed, bin+prevSuffix)
+	}
+	removeUpgradeArtifacts(&res, cfg.dataDir)
 
 	// 取走安装时留下的 linger 记号（要在清理数据目录之前，否则目录里的记号会让它清不空）；关闭 linger 本身排在最后，见 doUninstall。
 	res.lingerPending = takeLingerMarker(cfg, s, scope)
@@ -580,6 +625,8 @@ func doUninstallCore(env Env, c common, purge bool, cfg resolved, s sysOps) (uni
 		if err := os.Remove(known); err == nil {
 			res.Removed = append(res.Removed, known)
 		}
+		// Agent 在数据目录里创建的其余已知内容：同意标记与设置、GUI 唤醒的文件、命令输出、终端记录、SSH 网关的密钥与凭据。
+		purgeData(&res, cfg.dataDir)
 		// 清空后连目录一并移除，卸载不留空壳。os.Remove 只删空目录：目录里若还有别的文件
 		// （比如用户把 --data-dir 指到了自己的目录）会原样保留，符号链接只删链接本身。
 		for _, dir := range []string{cfg.dataDir, cfg.cfgDir} {
@@ -592,6 +639,9 @@ func doUninstallCore(env Env, c common, purge bool, cfg resolved, s sysOps) (uni
 }
 
 // ---------- 命令入口 ----------
+
+// installRealSys 是 cmdInstall 取「真实系统」的入口，测试里换成假主机（与 upgradeRealSys 同理）。
+var installRealSys = realSys
 
 func cmdInstall(ctx context.Context, args []string, env Env) int {
 	var c common
@@ -617,7 +667,7 @@ func cmdInstall(ctx context.Context, args []string, env Env) int {
 		env.errorf("配置错误: %v\n", err)
 		return 2
 	}
-	s, err := realSys()
+	s, err := installRealSys()
 	if err != nil {
 		env.errorf("%v\n", err)
 		return 1
@@ -633,6 +683,17 @@ func cmdInstall(ctx context.Context, args []string, env Env) int {
 	}
 	if s.goos == "windows" {
 		return installWindows(ctx, env, c, cfg)
+	}
+	// 假 root（Android 上的 Linux 环境里模拟出来的 sudo）与「另一个范围里已经装过」的核对（#371 / Q321）：
+	// 只对没有系统服务管理器的 Linux 主机生效，说清楚之后有终端就问一句；改成仅当前用户安装时配置要按新的选项重新算。
+	switch preflightInstallHost(env, s, &c) {
+	case adviceCancelled:
+		return 1
+	case adviceSwitched:
+		if cfg, err = c.resolve(env, false); err != nil {
+			env.errorf("配置错误: %v\n", err)
+			return 2
+		}
 	}
 	res, err := doInstall(env, c, cfg, s)
 	if err != nil {
@@ -660,26 +721,47 @@ func cmdInstall(ctx context.Context, args []string, env Env) int {
 		autoFailed = !enableAutoUpgradeAfterInstall(env, s, autoOpts, cfg.dataDir, c.user)
 	}
 	env.printf("\n下一步：在 RelayMesh Web 的「接入主机」里核对上面的机器码，确认后点击「启用」。这台主机之前已经启用过的话（升级、重装都沿用同一个机器码），不需要再启用。\n")
-	if mgr := s.manager(); mgr != nil {
-		scope, _ := s.scopeFor(c.user)
-		mgr.installFooter(env, res, scope)
-	}
+	printInstallFooter(env, s, c, res, autoOpts)
 	if autoFailed {
 		return 1 // 服务已经装好并在运行；只是请求的自动升级没能开启——用非零退出码让脚本与使用者都注意到
 	}
 	return 0
 }
 
+// printInstallFooter 打印安装结尾各服务管理器自己的说明（怎么看日志、怎么自启、怎么升级……）。
+//
+// 请求了 --auto-upgrade、而这个平台永远给不了自己升级的能力：enableAutoUpgradeAfter 刚刚已经打过一遍「暂不支持自动升级和
+// Web 一键升级」（⚠ 那一行；平台检查排在一切之前，所以与这里是同一个判断），页脚就不再重复同一句，只讲怎么手动升级（#358）。
+func printInstallFooter(env Env, s sysOps, c common, res installResult, autoOpts autoUpgradeOpts) {
+	mgr := s.manager()
+	if mgr == nil {
+		return
+	}
+	scope, _ := s.scopeFor(c.user)
+	res.UpgradeUnsupportedShown = autoOpts.Mode != "" && isPlatformNoSelf(autoUpgradePlatformError(s, autoOpts.Mode))
+	mgr.installFooter(env, res, scope)
+}
+
 // enableAutoUpgradeAfterInstall 在服务装好之后开启自动升级（同意文件写在服务使用的数据目录里）。
 // 失败不回滚已装好的服务：打印原因与可以直接执行的补救命令。返回 false 表示调用方应以非零退出码结束
 // （请求的自动升级没能开启，而且装好之后重试有意义）。
 func enableAutoUpgradeAfterInstall(env Env, s sysOps, opts autoUpgradeOpts, dataDir string, wantUser bool) bool {
+	return enableAutoUpgradeAfter(env, s, opts, dataDir, wantUser, autoStageInstall)
+}
+
+// enableAutoUpgradeAfter 是 install 与 upgrade 共用的收尾：stage 只决定提示里的措辞（「装好」/「升级好」），逻辑完全相同——
+// 同意文件在服务已经就位之后才写，写失败不回滚服务，只告诉使用者补开的命令（#349）。
+func enableAutoUpgradeAfter(env Env, s sysOps, opts autoUpgradeOpts, dataDir string, wantUser bool, stage string) bool {
+	state, retryWhen := "装好", "装好之后"
+	if stage == autoStageUpgrade {
+		state, retryWhen = "升级好", "升级之后"
+	}
 	res, err := doAutoUpgradeWith(s, "enable", opts, dataDir, wantUser)
 	if err != nil {
-		if errors.Is(err, errProcdNoSelf) {
+		if isPlatformNoSelf(err) {
 			// 这是平台的限制，不是临时故障：没有「装好之后重试」这回事，所以只提示，不算安装失败——
 			// Web 生成的安装命令默认就带 --auto-upgrade，OpenWrt 上每次都以非零退出码收场只会让人白白担心服务没装好。
-			env.printf("\n⚠ 服务已经装好并在运行，但没有开启自动升级：%v\n", err)
+			env.printf("\n⚠ 服务已经%s并在运行，但没有开启自动升级：%v\n", state, err)
 			return true
 		}
 		retry := env.Prog + " auto-upgrade enable --mode " + opts.Mode
@@ -692,8 +774,8 @@ func enableAutoUpgradeAfterInstall(env Env, s sysOps, opts autoUpgradeOpts, data
 		if dataDir != agent.DefaultDataDir() {
 			retry += " --data-dir " + dataDir
 		}
-		env.printf("\n⚠ 服务已经装好，但没能开启自动升级：%v\n", err)
-		env.printf("  装好之后可以随时重试：%s\n", cmdLine(retry))
+		env.printf("\n⚠ 服务已经%s，但没能开启自动升级：%v\n", state, err)
+		env.printf("  %s可以随时重试：%s\n", retryWhen, cmdLine(retry))
 		return false
 	}
 	env.printf("\n")
@@ -745,7 +827,7 @@ func cmdUninstall(ctx context.Context, args []string, env Env) int {
 	var purge, yes bool
 	fs := newFlagSet("uninstall", env)
 	c.bind(fs, env)
-	fs.BoolVar(&purge, "purge", false, "同时删除身份文件与已信任服务器记录（机器码将永久丢失）")
+	fs.BoolVar(&purge, "purge", false, purgeFlagHelp)
 	fs.BoolVar(&yes, "yes", false, "会话守护进程里还有运行中的会话时不再询问，直接卸载（会结束这些会话）")
 	if err := parse(fs, args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -787,6 +869,7 @@ func cmdUninstall(ctx context.Context, args []string, env Env) int {
 	for _, p := range res.Removed {
 		env.printf("已删除: %s\n", p)
 	}
+	printLeftovers(env, res)
 	if res.LingerReleased {
 		env.printf("已关闭安装时开启的 linger。\n")
 	}
@@ -868,21 +951,35 @@ func cmdStatus(ctx context.Context, args []string, env Env) int {
 		return statusWindows(ctx, env)
 	}
 	reportService(env, s)
+	reportIdentityCheck(env, s, dataDir)
 	return 0
 }
 
 // reportService 报告两种范围（系统 / 用户）下服务的安装与运行状态。
 func reportService(env Env, s sysOps) {
 	found := false
+	var swapItems []swapItem // 已安装的东西装在哪里：运行时更新会整体替换根文件系统的环境里要核对它们在不在保留目录里（#371）
 	for _, user := range []bool{false, true} {
 		scope, err := s.scopeFor(user)
 		if err != nil {
-			continue
+			// 普通用户看系统级安装：scopeFor 给「安装」设了管理员门槛，状态是只读的，不能因此说成「未安装」（#370 F2）。
+			if user || !(errors.Is(err, errNeedRoot) || errors.Is(err, errNeedRootUserland)) {
+				continue
+			}
+			sc, ok := s.systemScope()
+			if !ok {
+				continue
+			}
+			scope = sc
 		}
 		if _, err := os.Stat(s.p(scope.unitPath)); err != nil {
 			continue
 		}
 		found = true
+		swapItems = append(swapItems,
+			swapItem{What: "程序", Path: filepath.Join(scope.binDir, installedName(env)), Kind: swapBin},
+			swapItem{What: "服务配置", Path: scope.unitPath, Kind: swapUnit},
+			swapItem{What: "看护状态目录", Path: scope.stateDir, Kind: swapState})
 		label := "系统服务"
 		if scope.user {
 			label = "用户服务"
@@ -902,5 +999,7 @@ func reportService(env Env, s sysOps) {
 	}
 	if !found {
 		env.printf("  常驻服务 : 未安装（可用 %s install --server … 安装）\n", env.Prog)
+		return
 	}
+	reportRuntimeSwapRisk(env, s, swapItems)
 }

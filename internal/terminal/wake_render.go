@@ -23,16 +23,19 @@ type launcherWake struct {
 	WorkflowID string
 	// Project 是这次运行的工作目录（预设里配的），%project 取它；空则取工作流最近一条会话的目录。
 	Project string
-	// MaxRunSec > 0 时：内置默认后面补一句「本次运行最长 N」（升级前就是这样）；用户自己写的模板里可以用 %limit 放在想放的位置。
-	// NoLimitNote 为真时不补（会话页运行升级前就没有时限提醒）。
+	// MaxRunSec > 0 时：%limit 变量有值（本次运行实际生效的最长运行时间，没设时是平台上限）——用户自己写的模板里可以用 %limit 放在想放的位置。
+	// LimitSet 为真（预设自己设了「最长运行时间」）时，内置默认后面才会自动补一句「本次运行最长 N」；没设时那是平台上限 7 天，
+	// 对模型没有信息量、还让「继续」后面多出一句话，所以不补（#393 C，Q337）。
+	// NoLimitNote 为真时两者都不给（会话页运行升级前就没有时限提醒）。
 	MaxRunSec   int
+	LimitSet    bool
 	NoLimitNote bool
 }
 
 // renderLauncherWake 渲染一次运行的提示词。
 //
 // 升级前的行为保持：预设自己写了正文就按它渲染；没写正文才用默认，并且只有内置默认才补时限提醒（用户自己写的话一个字不加）。
-// 新增的是：没写正文时，先看会话模板、再看全局覆盖，最后才是内置默认。
+// 新增的是：没写正文时，先看会话模板、再看全局覆盖，最后才是内置默认；时限提醒只在预设自己设了最长运行时间时才补（LimitSet）。
 func renderLauncherWake(ctx context.Context, st *store.Store, w launcherWake) store.WakeResult {
 	note := ""
 	if w.MaxRunSec > 0 && !w.NoLimitNote {
@@ -42,7 +45,7 @@ func renderLauncherWake(ctx context.Context, st *store.Store, w launcherWake) st
 		Kind: w.Kind, WorkflowID: strings.TrimSpace(w.WorkflowID), PresetBody: w.Custom,
 		Base: sessionprompt.Vars{Project: strings.TrimSpace(w.Project), Limit: note},
 	})
-	if res.Layer == store.WakeLayerBuiltin && note != "" {
+	if res.Layer == store.WakeLayerBuiltin && note != "" && w.LimitSet {
 		res.Text += " " + note
 	}
 	return res

@@ -7,6 +7,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/teacat99/RelayMesh/v2/internal/capsule"
 	"github.com/teacat99/RelayMesh/v2/internal/model"
 )
 
@@ -133,12 +134,7 @@ const anchorWarning = "anchor_warning: commit 参数无法解析（应为 `git l
 
 // sameCommit 判断两个哈希是否指向同一提交（长短不一时按前缀比较）。
 func sameCommit(a, b string) bool {
-	a = strings.ToLower(strings.TrimSpace(a))
-	b = strings.ToLower(strings.TrimSpace(b))
-	if a == "" || b == "" {
-		return false
-	}
-	return a == b || strings.HasPrefix(a, b) || strings.HasPrefix(b, a)
+	return capsule.SameCommit(a, b) // 与恢复胶囊提醒共用同一份判断，免得两处口径漂移
 }
 
 // injectHeaderLine 把一行文本插到回执响应头的末尾（第一个 `=== 标记 ===` 之前）。

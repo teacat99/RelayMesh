@@ -254,7 +254,7 @@ func TestRunEndHookMayCallBackIntoService(t *testing.T) {
 	}
 	select {
 	case <-done:
-	case <-time.After(3 * time.Second):
+	case <-time.After(slowMachineWait):
 		t.Fatal("挂钩里回调服务卡住了（疑似在持锁时调用挂钩）")
 	}
 }

@@ -1,7 +1,9 @@
 package model
 
 import (
+	"crypto/sha256"
 	"database/sql/driver"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -210,13 +212,60 @@ type SessionImage struct {
 	URL      string `json:"url,omitempty"`
 }
 
-// BuildSessionImageRelativeURL 统一定义图片标准相对访问路径（带不可变内容哈希）
+// BuildSessionImageRelativeURL 统一定义图片标准相对访问路径（带不可变内容哈希）。
+//
+// 哈希不只是缓存标识：图片接口是匿名的（网页 <img> 与智能体直链都带不了登录头），#366 起服务端要求链接里的
+// ?hash= 与图片自己的哈希一致才给图——它就是「凭链接取图」的凭据。所以所有生成链接的地方都必须带上它，
+// 没有哈希可带时（hash 为空）链接对匿名访问者是取不到的。
 func BuildSessionImageRelativeURL(sessionID string, index int, hash string) string {
 	hashQuery := ""
 	if strings.TrimSpace(hash) != "" {
 		hashQuery = "?hash=" + strings.TrimSpace(hash)
 	}
 	return fmt.Sprintf("/api/v1/sessions/%s/images/%d%s", sessionID, index, hashQuery)
+}
+
+// ImageContentHash 是图片内容哈希的唯一算法：对（去掉 data:…, 前缀的）Base64 正文文本取 SHA-256 的前 8 字节，
+// 十六进制 16 个字符。会话图片、追加收件箱图片、聊天附件与 MCP 回执里的直链都用它，图片接口也用它核对链接。
+// 空内容返回空串。
+func ImageContentHash(data string) string {
+	raw := strings.TrimSpace(data)
+	if raw == "" {
+		return ""
+	}
+	if comma := strings.Index(raw, ","); comma != -1 {
+		raw = raw[comma+1:]
+	}
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:8])
+}
+
+// PlausibleImageHash 判断一个字符串的形状够不够当图片取图凭据：8～64 个字母数字 / 下划线 / 连字符。
+// 网页端上传图片时自带的哈希是 16 位十六进制（见前端 computeImageHash），服务端现算的也是 16 位十六进制；
+// 太短（可被猜中）或带路径、空白、控制字符的值不能当凭据——存进来的值再怪，也不能因此留出一把弱凭据。
+// 图片接口也用它在读库之前挡掉明显没带哈希的扫描。
+func PlausibleImageHash(s string) bool {
+	if len(s) < 8 || len(s) > 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		switch {
+		case ch >= '0' && ch <= '9', ch >= 'a' && ch <= 'z', ch >= 'A' && ch <= 'Z', ch == '_', ch == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// ContentHash 返回这张图片的哈希：存的值形状合格（见 PlausibleImageHash）就用存的，否则按正文现算；
+// 两者都没有时返回空串。生成直链的地方与图片接口核对链接的地方都用它，保证两头永远是同一个值。
+func (img SessionImage) ContentHash() string {
+	if h := strings.TrimSpace(img.Hash); PlausibleImageHash(h) {
+		return h
+	}
+	return ImageContentHash(img.Data)
 }
 
 type SessionImages []SessionImage
@@ -270,8 +319,14 @@ type FeedbackSession struct {
 	// 可空的只增列：旧二进制可打开新库，历史会话保持空值。
 	NoticeLevel string `gorm:"size:16" json:"notice_level,omitempty"`
 	// AckedAt 是用户在网页上确认「已收到」这条重点通知的时间；空 = 还没确认（或不是重点通知）。
-	// 确认只是网页侧的记录：不反向通知智能体、不进收件箱、不影响任何等待与收尾。可空的只增列。
-	AckedAt          *time.Time `json:"acked_at,omitempty"`
+	// 确认不进收件箱、不计未读、不唤醒任何等待者、不影响等待与收尾；智能体只在异步会话的下一次回执里被「静默告知」一次（#377，见 AckToldAt）。
+	// 可空的只增列。
+	AckedAt *time.Time `json:"acked_at,omitempty"`
+	// AckToldAt 是智能体被告知「用户已确认这条重点通知」的时间（#377）：回执头 / 收件箱 / chat read 带出 ack: 行时记下，
+	// 空 = 还没告知。它既是「只告知一次」的游标，也是网页卡片上「智能体已知晓」的依据。
+	// 只对 acked_at 非空的行有意义；确认早于新鲜期（store.KeyAckTellWindow）的存量行永远不会被告知，这一列保持空。
+	// 可空的只增列：旧二进制可打开新库，历史会话保持空值。
+	AckToldAt        *time.Time `json:"ack_told_at,omitempty"`
 	CredentialID     *uint      `gorm:"index" json:"credential_id,omitempty"`
 	HostName         string     `gorm:"size:128;index:idx_fs_wf_proj,priority:4" json:"host_name,omitempty"`
 	ProjectDirectory string     `gorm:"size:512;index:idx_fs_wf_proj,priority:3" json:"project_directory"`
@@ -306,6 +361,14 @@ type FeedbackSession struct {
 	// 都是可空的只增列：旧二进制可打开新库，没有线索（绝大多数回复）保持 NULL，接口里也不输出。
 	ReplyHints   Hints      `gorm:"type:text" json:"reply_hints,omitempty"`
 	ReplyHintsAt *time.Time `json:"reply_hints_at,omitempty"`
+	// OriginalWorkflowID 是「编号懒释放」（#322）留下的记号：这条会话原本的工作流编号。
+	// 一个工作流编号同一时刻只属于一条没有归档的会话；归档的会话不占编号——有人要用这个编号开新会话时，
+	// 旧会话（连同它的轮次、追加指令、阶段、检查点、备忘、草稿）被整体改名为「<原编号>.arch-<时间>」，这一列记下原编号。
+	// 取消归档时据此尽量改回原编号（原编号已被占用就用现在的编号恢复，不合并）。
+	// 可空的只增列，没有索引（只会随着同一个工作流的行一起读）：旧二进制可打开新库，也不认识它；历史会话保持空值，接口里也不输出。
+	OriginalWorkflowID string `gorm:"size:128" json:"original_workflow_id,omitempty"`
+	// Released 只在「这次创建把一条已归档的旧会话腾走了」时出现（不入库）：写明旧会话现在叫什么，供回执与网页提示用。
+	Released *WorkflowRelease `gorm:"-" json:"released,omitempty"`
 	// CreatedAt 还有两个索引：单列 idx_fs_created 让「按创建时间倒序取最新 N 行」（侧栏会话列表的窗口查询）直接顺着索引读 N 行，
 	// 不再整表扫描 + 临时排序；与 Status 的复合索引 idx_fs_status_created 见上（#177，向后兼容的只增索引，旧版本照常读写）。
 	CreatedAt time.Time `gorm:"index:idx_fs_wf_created,priority:2;index:idx_fs_created;index:idx_fs_status_created,priority:2" json:"created_at"`
@@ -326,16 +389,43 @@ type FeedbackSession struct {
 	BodyOmitted bool `gorm:"-" json:"body_omitted,omitempty"`
 }
 
+// WorkflowRelease 是一次「编号懒释放」（#322）的结果：一个工作流编号上原本只有已归档的会话，有人用这个编号开了新会话，
+// 旧会话被整体改名腾出编号。它不入库，只随创建结果带给调用方（智能体回执里的说明、网页新建后的提示）。
+type WorkflowRelease struct {
+	// WorkflowID 是被腾出来的原编号（也就是新会话现在用的编号）。
+	WorkflowID string `json:"workflow_id"`
+	// MovedTo 是旧会话现在的编号（<原编号>.arch-<时间>），它仍在归档库里，可照常查看、取消归档、删除。
+	MovedTo string `json:"moved_to"`
+	// Rounds 是随旧会话一起搬走的轮次数。
+	Rounds int `json:"rounds"`
+}
+
+// QueuedFeedback 是追加指令收件箱里的一行（也承载分支会话、群聊 @ 投递、确认项答复）。
+//
+// 索引说明：
+// 三个部分索引（#346 生产卡顿排查）。hook 每次上报、每条 MCP 回执头、会话列表的分支徽标都要数「待告知撤回」「待读追加」
+// 「分支待读」，这些行绝大多数时候是 0 条，但只靠 workflow_id 索引会把该工作流历史上的每一行
+// （带正文，几 KB 一行；最大的工作流 4 千多行 / 12 MB）都读出来逐行判断，生产机内存紧、页缓存常被挤掉，等于每次都在读盘，
+// 又因为库是单连接，这一条慢查询会堵住后面所有请求。部分索引只收 status='revoked' / 'pending' 的行，几乎是空的。
+//
+//	idx_qf_retract_pending(workflow_id, retract_noticed_at) WHERE status='revoked'   ← retractNoticePending 的三处用法
+//	idx_qf_pending_sender(workflow_id, kind, sender_ref)    WHERE status='pending'   ← 分支待读计数（branches.go）
+//	idx_qf_pending(workflow_id, delivered_at, created_at)   WHERE status='pending'   ← 收件箱「未读」列表
+//
+// 键列故意写得比 workflow_id 更具体：SQLite 没有统计信息时，等值列数更多的索引才会被严格偏好，
+// 否则平局时谁「最新建」谁赢，以后随手加一个 workflow_id 开头的索引就会把它们挤掉（守卫测试 inbox_index_test.go 钉着）。
+// 查询里必须原样带着 status 字面量（retractNoticePending、status = 'pending'），SQLite 才认得出可用部分索引。
+// 纯新增索引：旧二进制打开新库照常工作，回滚不需要动库。
 type QueuedFeedback struct {
 	ID               uint          `gorm:"primaryKey" json:"id"`
-	WorkflowID       string        `gorm:"index;index:idx_qf_wf_created,priority:1;size:128" json:"workflow_id"`
+	WorkflowID       string        `gorm:"index;index:idx_qf_wf_created,priority:1;index:idx_qf_retract_pending,priority:1,where:status = 'revoked';index:idx_qf_pending_sender,priority:1,where:status = 'pending';index:idx_qf_pending,priority:1,where:status = 'pending';size:128" json:"workflow_id"`
 	HostName         string        `gorm:"size:128" json:"host_name,omitempty"`
 	ProjectDirectory string        `gorm:"size:512" json:"project_directory"`
 	ResponseText     string        `gorm:"type:text" json:"response_text"`
 	UserMessages     StringArray   `gorm:"type:text" json:"user_messages"`
 	Images           SessionImages `gorm:"type:text" json:"images"`
 	Status           string        `gorm:"size:32;default:'pending'" json:"status"` // pending, consumed, revoked, expired
-	CreatedAt        time.Time     `gorm:"index:idx_qf_wf_created,priority:2" json:"created_at"`
+	CreatedAt        time.Time     `gorm:"index:idx_qf_wf_created,priority:2;index:idx_qf_pending,priority:3" json:"created_at"`
 	UpdatedAt        time.Time     `json:"updated_at"`
 
 	// OriginRef 记录这条追加「去了哪里」：被并进某一轮的秒回时写 s:<会话编号>；确认项答复写 c:Q12（多个用逗号分隔）。
@@ -345,7 +435,7 @@ type QueuedFeedback struct {
 	// 群聊投递（阶段 2b）：kind = chat_mention 的行记下它对应哪个群的哪条消息、谁发的。可空的只增列。
 	ConversationID string `gorm:"size:64" json:"conversation_id,omitempty"`
 	MessageID      uint   `json:"message_id,omitempty"`
-	SenderRef      string `gorm:"size:128" json:"sender_ref,omitempty"`
+	SenderRef      string `gorm:"size:128;index:idx_qf_pending_sender,priority:3" json:"sender_ref,omitempty"`
 
 	// 发言者（#236 分支会话）：kind = branch 的行记下是谁说的——主会话 Agent、分支 Agent，或用户在另一个会话页里的发言被抄送过来。
 	// 紧凑 JSON（见 MsgActor）；空 = 用户 / 本会话 Agent，与以前一样，所以不是分支消息的行响应里没有这个字段。可空的只增列。
@@ -356,15 +446,15 @@ type QueuedFeedback struct {
 	// 旁支：revoked（Agent 完全不知道时被撤回）、retracted（Agent 读到、或被 hook / 提示行提醒过之后被撤回）、expired（超过保留期）。
 	// 状态由 Status 与下面的时间戳推导（见 DeriveState），旧版本只认 Status，因此回滚到旧版本时：
 	// pending 的行照旧会在 Agent 下次发起交互时被取走，不会丢。
-	Kind             string     `gorm:"size:16;default:'append'" json:"kind"`   // append（预留 interrupt）；空串按 append 处理
-	DeliveredAt      *time.Time `json:"delivered_at,omitempty"`                 // Agent 第一次读到全文的时间
-	DeliveredVia     string     `gorm:"size:16" json:"delivered_via,omitempty"` // feedback | hook | receipt | tool：是经哪条路径被发现的
+	Kind             string     `gorm:"size:16;default:'append';index:idx_qf_pending_sender,priority:2" json:"kind"` // append（预留 interrupt）；空串按 append 处理
+	DeliveredAt      *time.Time `gorm:"index:idx_qf_pending,priority:2" json:"delivered_at,omitempty"`               // Agent 第一次读到全文的时间
+	DeliveredVia     string     `gorm:"size:16" json:"delivered_via,omitempty"`                                      // feedback | hook | receipt | tool：是经哪条路径被发现的
 	AckedAt          *time.Time `json:"acked_at,omitempty"`
 	NotifiedCount    int        `gorm:"default:0" json:"notified_count"` // hook 提醒过几次（有上限）
 	LastNotifiedAt   *time.Time `json:"last_notified_at,omitempty"`
-	ReceiptHintAt    *time.Time `json:"receipt_hint_at,omitempty"` // 回执里的 inbox: 提示行最近一次提醒的时间
-	RetractedAt      *time.Time `json:"retracted_at,omitempty"`    // 智能体读到之后、或被 hook / 提示行提醒过之后又被撤回的时间（完全不知道的撤回不记）
-	RetractNoticedAt *time.Time `json:"-"`                         // 已把「这条撤回了」告诉 Agent 的时间
+	ReceiptHintAt    *time.Time `json:"receipt_hint_at,omitempty"`                        // 回执里的 inbox: 提示行最近一次提醒的时间
+	RetractedAt      *time.Time `json:"retracted_at,omitempty"`                           // 智能体读到之后、或被 hook / 提示行提醒过之后又被撤回的时间（完全不知道的撤回不记）
+	RetractNoticedAt *time.Time `gorm:"index:idx_qf_retract_pending,priority:2" json:"-"` // 已把「这条撤回了」告诉 Agent 的时间
 
 	// Hints 是挂在这条追加上的「相关线索」（#303 D，Q191 a）：用户发出这条消息后，服务端在后台按它的含义做一次语义检索，
 	// 把可能相关的旧内容（时间 · 类型 · 标题 · 编号）记在这里；智能体读到这条追加时一并看到，只是线索，不是指令。
@@ -375,6 +465,14 @@ type QueuedFeedback struct {
 
 	// State 是派生字段，不入库：queued | delivered | acked | revoked | retracted | expired。
 	State string `gorm:"-" json:"state"`
+
+	// RequeuedAt 记下「这条已过期的追加被用户点了『重新排队』」的时间（Q257 c）：复制出的新追加是另一行，这里只做标记，
+	// 保证同一条过期记录不会被重复排队、界面上也能说清「已重新排队」。可空的只增列：旧二进制可打开新库，没有这回事的行保持 NULL。
+	RequeuedAt *time.Time `json:"requeued_at,omitempty"`
+
+	// ExpiresAt 是这条追加将被标为过期的时间（Q257 c）：只有仍是 pending（排队中，或已被读到但还没确认）、
+	// 且保留期不是「永不过期」的行才有，由 store 按当前保留期（创建时间 + 保留期）填；派生字段，不入库，没有时接口里不输出。
+	ExpiresAt *time.Time `gorm:"-" json:"expires_at,omitempty"`
 }
 
 // 收件箱条目的状态名。
@@ -838,6 +936,11 @@ type WorkflowPhaseState struct {
 	HumanPreferredPhaseID string    `gorm:"size:64;not null;default:'assess'" json:"human_preferred_phase_id"`
 	PhasesJSON            string    `gorm:"type:text" json:"phases_json"`
 	UpdatedAt             time.Time `json:"updated_at"`
+	// PhaseChangedAt 是当前阶段「真的换过」的最近一次时间，PrevPhaseID 是那次切换之前的阶段（#348 恢复胶囊的「阶段切换」事件要用）。
+	// 不能用 UpdatedAt 代替：异步汇报每次带 phase 参数、重复点同一个阶段、编辑阶段列表都会刷新 UpdatedAt，而阶段并没有变。
+	// 只在阶段与之前不同时才写；从没切换过（或旧库里的行）为空。可空的只增列：旧二进制可打开新库，不认识它们。
+	PhaseChangedAt *time.Time `json:"phase_changed_at,omitempty"`
+	PrevPhaseID    string     `gorm:"size:64" json:"prev_phase_id,omitempty"`
 }
 
 // ==========================================

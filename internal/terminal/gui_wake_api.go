@@ -23,6 +23,9 @@ type guiProbeRequest struct {
 	Host string `json:"host"`
 	// Conv 可选：只探查这一个会话行（小写 UUID）。
 	Conv string `json:"conv"`
+	// Repo 可选：侧栏仓库分组编号（repo:github.com/owner/name）。给了就在结果里附上「在这个仓库下新建会话」的就绪度；
+	// 只在 Hub 里评估，不发给 Agent。不能与 conv 同时给。
+	Repo string `json:"repo"`
 }
 
 // guiWakeFail 把服务返回的错误写成 HTTP 响应：*wakeError 带着自己的状态码与错误码，其余按内部错误处理。
@@ -103,7 +106,7 @@ func (h *Hub) handleGuiWakeProbe(c *gin.Context) {
 	if n, err := termproto.NormalizeMachineCode(req.Host); err == nil {
 		req.Host = n
 	}
-	res, err := h.guiWake.Probe(c.Request.Context(), req.Host, req.Conv, guiActorOf(c))
+	res, err := h.guiWake.ProbeFor(c.Request.Context(), req.Host, req.Conv, req.Repo, guiActorOf(c))
 	if err != nil {
 		h.guiWakeFail(c, err, "GUI 探查")
 		return

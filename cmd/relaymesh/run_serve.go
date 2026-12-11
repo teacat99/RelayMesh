@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"crypto/sha256"
-	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
@@ -65,13 +64,8 @@ func runServe() {
 	server.Start()
 
 	addr := fmt.Sprintf("%s:%d", cfg.Host, cfg.Port)
-	httpServer := &http.Server{
-		Addr:         addr,
-		Handler:      server.Engine(),
-		ReadTimeout:  30 * time.Second,
-		WriteTimeout: 600 * time.Second, // Long timeout for MCP interactive feedback
-		IdleTimeout:  120 * time.Second,
-	}
+	// 超时与请求头上限见 server_params.go（写超时偏长是为了 MCP 交互式反馈挂起等用户回复）。
+	httpServer := newHubServer(addr, server.Engine(), nil)
 
 	// 4. Start HTTP Server in background
 	go func() {
@@ -103,14 +97,7 @@ func runServe() {
 				}
 			}
 			httpsAddr := fmt.Sprintf("%s:%d", cfg.Host, cfg.HTTPSPort)
-			httpsServer = &http.Server{
-				Addr:         httpsAddr,
-				Handler:      server.Engine(),
-				TLSConfig:    &tls.Config{Certificates: []tls.Certificate{tlsCert}},
-				ReadTimeout:  30 * time.Second,
-				WriteTimeout: 600 * time.Second,
-				IdleTimeout:  120 * time.Second,
-			}
+			httpsServer = newHubServer(httpsAddr, server.Engine(), hubTLSConfig(tlsCert))
 			go func() {
 				log.Printf("RelayMesh HTTPS server listening on https://%s (Microphone & Secure Web UI)", httpsAddr)
 				log.Printf("  - HTTPS Web UI: https://%s/", httpsAddr)
@@ -159,6 +146,12 @@ func runServe() {
 		go drain("HTTPS", httpsServer)
 	}
 	wg.Wait()
+
+	// 数据库收尾：停掉后台索引协程、关闭连接；WAL 模式下顺带把 WAL 写回库文件并清空，
+	// 这样容器停下之后库文件本身是完整的（部署脚本的冷拷贝备份与回滚点不必依赖旁边的 -wal 文件）。失败不挡退出（下次打开时 SQLite 自己恢复）。
+	if err := st.Close(); err != nil {
+		log.Printf("closing database: %v", err)
+	}
 
 	log.Printf("RelayMesh exited cleanly.")
 }

@@ -36,7 +36,7 @@ RelayMesh 是一个单二进制的人机协同中枢：同一个服务同时提�
 | 把岔出去的一块工作拆成分支会话、与主会话 / 分支互发消息、读分支的汇报 | `branch`（`list` / `create` / `say` / `read` / `close`） | `feedback` 或 `sessions` | `branch-sessions` |
 | 读 / 改分支的会话参数（主会话在用户开放的范围内改分支的常驻规则、阶段、标题、唤醒词、异步开关） | `session_params`（`get` / `set`） | `feedback` 或 `sessions` | `branch-sessions` |
 | 压缩上下文后重读用户给本会话写的常驻规则 | `workflow_context`（`resident_get`，只读） | `feedback` 或 `sessions` | `session-prompts` |
-| 保存检查点、会话文档、AI 笔记 | `workflow_context`（`checkpoint_save`、`session_doc_save` 等） | `feedback` 或 `sessions` | `faq` |
+| 保存检查点、会话文档、AI 笔记（回执里出现 `capsule:` 行 = 用户设定的规则判定恢复胶囊该更新了） | `workflow_context`（`checkpoint_save`、`session_doc_save` 等） | `feedback` 或 `sessions` | `faq`、`capsule-reminder` |
 | 维护任务清单、模块规划 | `task_board`，以及 `workflow_context` 的 `task_*` | `feedback` 或 `sessions` | `shared-task-board` |
 | 存取项目文档、授权文档访问 | `project_docs` | `feedback` 或 `sessions` | `project-docs`、`projects-and-access` |
 | 查最近的会话、取某个工作流的历史 | `list_sessions`、`get_session_history` | `sessions` | `faq` |
@@ -72,7 +72,7 @@ RelayMesh 是一个单二进制的人机协同中枢：同一个服务同时提�
 | `/projects/<项目>/docs/<工作流>/<文档>` | 项目里的单篇文档：阅读、编辑、修订历史、评论、决策卡 | `project-docs` |
 | `/docs/<工作流>` | 还没归入项目的工作流的文档库（属于项目的工作流会自动跳到项目页） | `project-docs` |
 | `/archive` | 历史会话归档库：已归档的反馈会话；每条可「删除」（整条移进回收站，默认保留 30 天，期间在「最近删除」页签里恢复），确认要输入会话名；「最近删除」页签里会话与已删除的群聊混排（群聊条目带「群聊」徽章） | `faq` |
-| `/settings` | 设置：登录与凭据、权限位、推送、OAuth、终端偏好、记录与保留等 | `credentials-and-permissions`、`notifications`、`oauth` |
+| `/settings` | 设置：登录与凭据、权限位、推送、恢复胶囊提醒、OAuth、终端偏好、记录与保留等 | `credentials-and-permissions`、`notifications`、`capsule-reminder`、`oauth` |
 | `/exec` | ExecMesh：终端会话，侧栏是会话清单 | `terminal-operations` |
 | `/exec/t/<会话 ID>` | 一个具体的终端会话，地址可收藏、可在别的设备打开 | `terminal-operations` |
 | `/exec/r/<线程>` | 模型执行线程：看模型在主机上跑的每条命令 | `terminal-operations`、`execmesh-migration` |
@@ -92,12 +92,13 @@ RelayMesh 是一个单二进制的人机协同中枢：同一个服务同时提�
 | `shared-task-board` | 任务清单怎么用：模块规划、状态与阶段、管理 Agent 与普通 Agent 的分工 |
 | `credentials-and-permissions` | 凭据类型与每个权限位的含义、令牌三档、能力 URL、运行预设 |
 | `confirm-items` | `async_ask`：不阻塞的提问、计划确认、文档决策卡、风险等级 |
-| `async-mode` | 异步对话：`wait:false` 发进度、授权档位、回复窗口 |
+| `async-mode` | 异步对话：不阻塞地发进度（默认不写 `wait` 就不阻塞）、授权档位、收尾判定（`wrapup:` 行与 stop hook 追问） |
 | `inbox` | 追加指令收件箱：用户在你干活时补充的话如何送达、已读与确认 |
 | `branch-sessions` | 分支会话：把岔出去的一块工作做成独立会话，`branch` 工具、开放范围、回执里的 `branch:` 行、分支消息与抄送、`branch-link` 运维命令 |
 | `session-prompts` | 会话提示词：常驻规则（回执头里的 `resident:`、改过只提醒一次、压缩后怎么重读、不能放宽授权）与唤醒词（四类、四层优先级、`%变量` 清单、预览） |
 | `project-docs` | 项目文档库：保存、搜索、修订、导入导出、决策卡 |
 | `notifications` | 手机或桌面推送（ntfy）的配置与行为 |
+| `capsule-reminder` | 恢复胶囊久没更新时的主动提醒：触发规则、三个渠道（回执 `capsule:` 行 / 会话页黄条 / 手机推送）、冷却与静默、对单个会话单独设置 |
 | `terminal-operations` | 远程终端与模型执行的运维手册（很长，用 `search` 找小节） |
 | `execmesh-migration` | 从独立 ExecMesh 迁移、兼容命名、能力 URL、SSH 主机、远程文件 |
 | `oauth` | ChatGPT、Claude 等连接器通过 OAuth 2.1 接入 |

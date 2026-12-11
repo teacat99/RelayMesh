@@ -39,6 +39,9 @@ const (
 	streamSniffLen  = 4 << 10   // 超长行保留并「嗅探」的开头长度
 	streamMaxFlight = 64        // 同时跟踪的在途工具调用数上限
 	streamKeepBuf   = 64 << 10  // 行缓冲涨过这个就在用完后释放，不长期占着
+	// streamStatsKeep 是一次 takeStatsAll 最多交出多少条 rm_stats（#401）：按一页输出 64 KiB、一行约 120 字节算，一页最多五六百条，
+	// 取 4096 已经远超；万一没人取（不是 SDK 运行的监视），解析器自己也只留最近这么多条，不会无限长。
+	streamStatsKeep = 4096
 )
 
 // streamParser 是按字节流喂入的增量解析器。零值可用；不是并发安全的（一个运行一个解析器，由监视协程独占）。
@@ -48,6 +51,38 @@ type streamParser struct {
 	skip    bool              // 丢弃到下一个换行（输出有缺口之后，当前位置多半在一行中间）
 	flights map[string]string // 在途的工具调用：call_id → 工具名
 	order   []string          // 在途调用的开始顺序（最后一个是最近开始的）
+	stats   *rmStats          // 自上次 takeStats 以来读到的最新一条 system/rm_stats（SDK 垫片或 CLI 主机守护进程写的；旁路数据，不是状态信号）
+	// statsAll 是自上次 takeStatsAll 以来读到的全部 rm_stats（按出现顺序）：资源曲线（#401）要按分钟聚合每一行，不能只留最新一条。
+	statsAll []rmStats
+}
+
+// takeStats 返回自上次调用以来读到的最新一条 system/rm_stats（没有则 nil）并清空。资源数字不是「智能体在干什么」的信号，
+// 所以不走 runSignal、不进状态机：运行监视在每次 Feed 之后取走它，存起来给界面看。
+func (p *streamParser) takeStats() *rmStats {
+	s := p.stats
+	p.stats = nil
+	return s
+}
+
+// takeStatsAll 返回自上次调用以来读到的全部 system/rm_stats（按出现顺序；没有则 nil）并清空，最多交出最近的 streamStatsKeep 条。
+// 与 takeStats 各取各的：一个给「运行页上此刻的资源」，一个给「按分钟聚合的资源曲线」。
+func (p *streamParser) takeStatsAll() []rmStats {
+	s := p.statsAll
+	p.statsAll = nil
+	if len(s) > streamStatsKeep {
+		s = s[len(s)-streamStatsKeep:]
+	}
+	return s
+}
+
+// noteStats 记下刚解出的一条 rm_stats：最新一条给 takeStats，每一条都进 statsAll（无人来取时只留最近的一批，免得无限长）。
+func (p *streamParser) noteStats(st rmStats) {
+	p.stats = &st
+	if len(p.statsAll) >= 2*streamStatsKeep {
+		n := copy(p.statsAll, p.statsAll[len(p.statsAll)-streamStatsKeep:])
+		p.statsAll = p.statsAll[:n]
+	}
+	p.statsAll = append(p.statsAll, st)
 }
 
 // Feed 喂入一段输出，返回其中完整行产生的信号（按出现顺序）。半行留在缓冲里等下一次。
@@ -139,13 +174,26 @@ type rawStreamEvent struct {
 	IsError   bool            `json:"is_error"`
 	SessionID string          `json:"session_id"`
 	ToolCall  json.RawMessage `json:"tool_call"`
+	// 下面几个只有 RelayMesh 自己写的行里才有：system/rm_stats 的资源数字与 result 的内存峰值（Cursor SDK 垫片写的，#384；
+	// 开了「记录资源占用」的 CLI 预设里由主机守护进程往输出里加的 rm_stats，#407）。Cursor CLI 自己的输出里没有，解出来都是零值。
+	T      int64   `json:"t"`
+	RSSMB  int64   `json:"rss_mb"`
+	Procs  int     `json:"procs"`
+	CPUPct float64 `json:"cpu_pct"`
+	PeakMB int64   `json:"peak_mb"`
+	// StoreMB 是运行起点的对话存储大小（MB，#407，只有 CLI 主机守护进程量得到时才带）。
+	StoreMB int64 `json:"store_mb"`
 }
 
 func (p *streamParser) classify(out []runSignal, ev rawStreamEvent) []runSignal {
 	switch ev.Type {
 	case "system":
-		if ev.Subtype == "init" {
+		switch ev.Subtype {
+		case "init":
 			out = append(out, runSignal{Name: agentstate.EvPrompt, Conv: ev.SessionID})
+		case "rm_stats":
+			// 资源行（SDK 垫片或 CLI 主机守护进程写的）：不产生信号，只记下来供运行监视取走（最新一条给运行页，每一条给资源曲线）。其余不认识的 system 子类型照旧忽略。
+			p.noteStats(rmStats{T: ev.T, RSSMB: ev.RSSMB, Procs: ev.Procs, CPUPct: ev.CPUPct, PeakMB: ev.PeakMB, StoreMB: ev.StoreMB})
 		}
 	case "thinking":
 		out = append(out, runSignal{Name: agentstate.EvThought})

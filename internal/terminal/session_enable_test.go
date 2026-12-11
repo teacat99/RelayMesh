@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/teacat99/RelayMesh/v2/internal/sessionprompt"
 	"github.com/teacat99/RelayMesh/v2/internal/store"
 	"github.com/teacat99/RelayMesh/v2/internal/termproto"
 )
@@ -75,6 +76,10 @@ func TestSessionEnablePreviewIsReadOnlyAndExplainsWhatIsMissing(t *testing.T) {
 	if !previewHasWarning(pv, "没有带 --force") || !previewHasWarning(pv, "会新开一个对话") {
 		t.Fatalf("应提示白名单与新开对话: %s", res.Raw)
 	}
+	// 没填最长运行时间：生效的是平台上限，不是用户的选择，默认提示词（命令里的与弹窗里预览的）都不补「本次运行最长 7 天」（#393 C）。
+	if prompt, _ := pv["prompt"].(string); prompt == "" || !strings.Contains(prompt, wf) || strings.Contains(prompt, "本次运行最长") || strings.Contains(cmd, "本次运行最长") {
+		t.Fatalf("没填最长运行时间时默认提示词不该补时限提醒: %s", res.Raw)
+	}
 
 	// 选「放开全部命令」：命令里有 --force；最长运行时间按给的值（24 小时）。
 	res = f.env.call("POST", url, map[string]any{"workflow_id": wf, "dir": "/work/app", "posture": "force", "max_run_minutes": 1440}, login...)
@@ -82,6 +87,10 @@ func TestSessionEnablePreviewIsReadOnlyAndExplainsWhatIsMissing(t *testing.T) {
 	cmd, _ = pv["command"].(string)
 	if pv["posture"] != "force" || !strings.Contains(cmd, " --force ") || pv["max_run_minutes"] != float64(1440) || !strings.Contains(cmd, "本次运行最长 1 天") {
 		t.Fatalf("force 预览不对: %s", res.Raw)
+	}
+	// 自己设了 24 小时：命令里的提示词与弹窗里预览的提示词都补那一句（两处同一口径）。
+	if prompt, _ := pv["prompt"].(string); !strings.HasSuffix(prompt, "本次运行最长 1 天，到点会被强制结束：请在那之前先向 RelayMesh 汇报进度，没做完的写清下一步。") {
+		t.Fatalf("设了最长运行时间时预览的提示词应补时限提醒: %s", res.Raw)
 	}
 
 	// 主机不对、系统不支持、选项不合法：各自有明确原因。
@@ -105,6 +114,57 @@ func TestSessionEnablePreviewIsReadOnlyAndExplainsWhatIsMissing(t *testing.T) {
 	// 预览不产生任何东西。
 	if f.sim.runCount() != 0 || len(f.enablePresets(t)) != 0 {
 		t.Fatalf("预览不该提交运行或建预设: runs=%d presets=%d", f.sim.runCount(), len(f.enablePresets(t)))
+	}
+}
+
+// #410（Q360）：预览同时说明「没写提示词时用的默认正文」取自哪一层——弹窗据此在提示词框下写明留空时发出的是哪一份。
+func TestSessionEnablePreviewNamesTheWakeLayerBehindTheDefaultPrompt(t *testing.T) {
+	f, wf := enableFixture(t)
+	ctx := context.Background()
+	login := []string{"Authorization", humanAuth(testUser)}
+	url := "/api/v1/terminal/session-enable/preview"
+	preview := func() map[string]any {
+		t.Helper()
+		res := f.env.call("POST", url, map[string]any{"workflow_id": wf, "dir": "/work/app"}, login...)
+		pv, _ := res.Body["preview"].(map[string]any)
+		if res.Status != 200 || pv == nil {
+			t.Fatalf("预览不对: %d %s", res.Status, res.Raw)
+		}
+		return pv
+	}
+
+	// 什么模板都没写：内置默认，正文就是内置的那一份（带编号占位 %workflow，原样保留）。
+	pv := preview()
+	if pv["default_prompt_layer"] != string(store.WakeLayerBuiltin) || pv["default_prompt"] == "" {
+		t.Fatalf("没有任何模板时应是内置默认: layer=%v", pv["default_prompt_layer"])
+	}
+
+	// 只写了「续聊」那一格：待接入的会话启用的是新开对话，那一格不该串进来。
+	if _, _, err := f.env.store.SaveWakeTemplate(ctx, wf, sessionprompt.KindResume, "续聊 %workflow", "test", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if pv = preview(); pv["default_prompt_layer"] != string(store.WakeLayerBuiltin) || strings.Contains(pv["default_prompt"].(string), "续聊 ") {
+		t.Fatalf("续聊那一格不该影响新开对话的默认提示词: layer=%v prompt=%v", pv["default_prompt_layer"], pv["default_prompt"])
+	}
+
+	// 写了「新开对话」那一格：会话模板，默认正文就是它（%workflow 不替换，真正发出的 prompt 里才替换）。
+	if _, _, err := f.env.store.SaveWakeTemplate(ctx, wf, sessionprompt.KindNew, "接班 %workflow", "test", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	pv = preview()
+	if pv["default_prompt_layer"] != string(store.WakeLayerSession) || pv["default_prompt"] != "接班 %workflow" {
+		t.Fatalf("会话写了新开对话模板时应是会话模板: layer=%v prompt=%v", pv["default_prompt_layer"], pv["default_prompt"])
+	}
+	if prompt, _ := pv["prompt"].(string); prompt != "接班 "+wf {
+		t.Fatalf("实际发出的提示词应是替换过 %%workflow 的会话模板: %q", prompt)
+	}
+
+	// 清空之后又回到内置默认。
+	if _, _, err := f.env.store.SaveWakeTemplate(ctx, wf, sessionprompt.KindNew, "", "test", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if pv = preview(); pv["default_prompt_layer"] != string(store.WakeLayerBuiltin) {
+		t.Fatalf("清空会话模板后应回到内置默认: layer=%v", pv["default_prompt_layer"])
 	}
 }
 
@@ -164,7 +224,7 @@ func TestSessionEnableNeedsUnlockCreatesPresetRunsAndAuditsWithoutPromptOrComman
 	eventually(t, 2*time.Second, "假主机收到运行", func() bool { return f.sim.runCount() == 1 })
 	hostRun := f.sim.lastRun()
 	if strings.Contains(hostRun.Cmd, "--resume") || !strings.Contains(hostRun.Cmd, " --force ") || !strings.Contains(hostRun.Cmd, "--model 'claude-sonnet-5-5-max'") ||
-		!strings.Contains(hostRun.Cmd, "workflow_id \""+wf+"\"") || hostRun.TimeoutSec != 1440*60 {
+		!strings.Contains(hostRun.Cmd, "workflow_id："+wf) || !strings.Contains(hostRun.Cmd, "一律带这个 workflow_id") || hostRun.TimeoutSec != 1440*60 {
 		t.Fatalf("命令不对: %+v", hostRun)
 	}
 	f.waitRunFinal(t, runID)
@@ -282,8 +342,9 @@ func TestSessionEnableRefusals(t *testing.T) {
 
 	t.Run("预设已满", func(t *testing.T) {
 		f, wf := enableFixture(t)
+		f.env.store.SetTerminalLauncherLimit(3) // 安全阀调小（只改这个测试自己的库，不串扰并行的测试）：占位预设的编号只用 'a'+i，不必真的建几百条
 		ctx := context.Background()
-		for i := 0; i < store.MaxTerminalLaunchers; i++ {
+		for i := 0; i < f.env.store.TerminalLauncherLimit(); i++ {
 			l := store.TerminalLauncher{ID: "fill-" + string(rune('a'+i)), Name: "占位" + string(rune('A'+i)), Host: f.a.code, Dir: "/work/app"}
 			if _, _, err := f.env.store.UpsertTerminalLauncher(ctx, l); err != nil {
 				t.Fatal(err)

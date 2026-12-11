@@ -141,7 +141,8 @@ func (s *Store) BoardKeyOf(ctx context.Context, workflowID string) (string, erro
 	return boardKeyOn(ctx, s.db, workflowID)
 }
 
-// boardKeyOn 返回工作流现在使用的板，粘性优先：
+// boardKeyOn 返回工作流现在使用的板。第 0 条是用户的显式选择（#379，见 explicitBoardOn），其余粘性优先：
+//  0. 它是一条活动关系里的分支，并且用户在关系上选了任务板模式（继承 / 独立）→ 按模式；
 //  1. 工作流已有归板的任务 → 最近一条任务所在的板；
 //  2. 否则已有归板的规划节点 → 最近一个节点所在的板（先规划后建任务时，任务要和规划树在同一张板）；
 //  3. 否则它是一条活动关系里的分支、自己的会话目录又没有登记进任何未归档项目 → 沿用主会话现在所在的板（#284，见 inheritedBoardOn）；
@@ -159,6 +160,12 @@ func boardKeyHops(ctx context.Context, db *gorm.DB, workflowID string, hops int)
 	wf := strings.TrimSpace(workflowID)
 	if wf == "" {
 		return "", NewInvalidInputError("workflow_id 不能为空")
+	}
+	// 第 0 条：用户在活动关系上显式选了任务板模式（#379），先于粘性。
+	if k, rel, err := explicitBoardOn(ctx, db, wf, hops); err != nil {
+		return "", err
+	} else if rel != nil {
+		return k, nil
 	}
 	key, _, err := stickyBoardOn(ctx, db, wf)
 	if err != nil {
@@ -179,6 +186,41 @@ func boardKeyHops(ctx context.Context, db *gorm.DB, workflowID string, hops int)
 		return inh.Key, nil
 	}
 	return info.Key, nil
+}
+
+// explicitBoardOn 是板解析的第 0 条规则（#379）：工作流是一条「活动」关系里的分支，并且用户在关系上显式选了任务板模式时，
+// 板由模式决定，先于「已有任务钉住」那一层：
+//   - own     → 自己的独立板 w:<工作流编号>；
+//   - inherit → 主会话现在的板（按它自己的规则现算，沿用 maxInheritHops 防环；超限时这条规则不生效，落回原有规则）。
+//
+// 没有关系、关系已结束、模式是自动（空串）都返回 rel == nil，由调用方继续走原有的规则。
+// 它不会让任务静默换板：切换模式的流程（board_mode.go）在改列之前先处理完独立板上的内容（合并 / 删除 / 本来就是空的），
+// 切到 own 时留在原板上的任务按用户已批准的约定不带走。boardKeyOn 与 boardWhyOn 共用这一处，保证口径只有一个。
+func explicitBoardOn(ctx context.Context, db *gorm.DB, wf string, hops int) (key string, rel *model.WorkflowBranch, err error) {
+	var rows []model.WorkflowBranch
+	if err := db.WithContext(ctx).Where("branch_workflow_id = ? AND status = ? AND board_mode <> ''", wf, model.BranchStatusActive).
+		Limit(1).Find(&rows).Error; err != nil {
+		return "", nil, err
+	}
+	if len(rows) == 0 {
+		return "", nil, nil
+	}
+	r := rows[0]
+	switch r.BoardMode {
+	case model.BoardModeOwn:
+		return WorkflowBoardKey(wf), &r, nil
+	case model.BoardModeInherit:
+		parent := strings.TrimSpace(r.ParentWorkflowID)
+		if parent == "" || parent == wf || hops >= maxInheritHops {
+			return "", nil, nil
+		}
+		k, err := boardKeyHops(ctx, db, parent, hops+1)
+		if err != nil {
+			return "", nil, err
+		}
+		return k, &r, nil
+	}
+	return "", nil, nil
 }
 
 // maxInheritHops 是「分支沿用主会话的板」最多沿几跳。正常数据里分支下面没有分支（深度只有一层），一跳就够；
@@ -262,6 +304,8 @@ const (
 	// BoardWhyInherited：分支沿用主会话的任务板（#284）——它是一条活动关系里的分支，自己的会话目录没有登记进任何项目；
 	// 名下的任务 / 规划节点若就在这张板上（沿用期间自己建出来的），原因仍然是「沿用」，不算被钉住。
 	BoardWhyInherited = "inherited"
+	// BoardWhyOwnBoard：用户在分支关系上把任务板设成了「独立」（#379）——它用自己的独立板，和主会话不共用，也派不了单。
+	BoardWhyOwnBoard = "own_board"
 )
 
 // IsBoardPinned 判断归板原因代码是不是「被已有任务 / 规划节点钉住」。
@@ -290,8 +334,10 @@ type BoardWhy struct {
 	DirProject string
 	// Archived 在目录属于一个已归档的项目时是它的 slug，只用来把「没算项目板」讲准。
 	Archived string
-	// From 在 Code 为 inherited 时是主会话的工作流编号（分支沿用的是它所在的板）。
+	// From 在 Code 为 inherited 时是主会话的工作流编号（分支沿用的是它所在的板）；用户显式选了模式时（Mode 非空）也带着主会话的编号。
 	From string
+	// Mode 是用户在分支关系上显式选的任务板模式（model.BoardModeInherit / BoardModeOwn，#379）；空串 = 没选，按原有规则解析。
+	Mode string
 	// self 是被说明的工作流自己，只在读取时用来把「别的工作流的独立板」说准（见 boardPhrase）；不对外。
 	self string
 }
@@ -310,6 +356,12 @@ func boardWhyOn(ctx context.Context, db *gorm.DB, workflowID string) (BoardWhy, 
 	wf := strings.TrimSpace(workflowID)
 	if wf == "" {
 		return BoardWhy{}, NewInvalidInputError("workflow_id 不能为空")
+	}
+	// 第 0 条：用户显式选了任务板模式（#379）；与 boardKeyHops 共用 explicitBoardOn，Key 恒等于 BoardKeyOf。
+	if k, rel, err := explicitBoardOn(ctx, db, wf, 0); err != nil {
+		return BoardWhy{}, err
+	} else if rel != nil {
+		return explicitBoardWhyOn(ctx, db, wf, k, rel)
 	}
 	sticky, by, err := stickyBoardOn(ctx, db, wf)
 	if err != nil {
@@ -354,6 +406,41 @@ func boardWhyOn(ctx context.Context, db *gorm.DB, workflowID string) (BoardWhy, 
 	}
 	w.Pinned = int(n)
 	if pid, _, ok := ParseBoardKey(sticky); ok && pid != 0 {
+		if slug, err := projectSlugOn(ctx, db, pid); err == nil {
+			w.KeyProject = slug
+		}
+	}
+	return w, nil
+}
+
+// explicitBoardWhyOn 说明「用户显式选了任务板模式」时的归板原因（#379）：
+//   - own：BoardWhyOwnBoard，自己的独立板；
+//   - inherit：分支自己的目录就在主会话所在的项目板里时仍报 BoardWhyProjectDir——它本来就是这个项目的成员，
+//     不能因为用户点了「继承」就降成「客人」（对别人建的任务只读）；其余报 BoardWhyInherited。
+//
+// key 是 explicitBoardOn 算出的板；按目录该落的板记在 Dir*，没被钉住所以 Pinned 恒为 0。
+func explicitBoardWhyOn(ctx context.Context, db *gorm.DB, wf, key string, rel *model.WorkflowBranch) (BoardWhy, error) {
+	info, err := resolveBoardOn(ctx, db, wf)
+	if err != nil {
+		return BoardWhy{}, err
+	}
+	w := BoardWhy{
+		Key: key, DirReason: info.Why, DirKey: info.Key, Archived: info.Archived, self: wf,
+		Mode: rel.BoardMode, From: strings.TrimSpace(rel.ParentWorkflowID),
+	}
+	if info.Project != nil {
+		w.DirProject = info.Project.Slug
+	}
+	if rel.BoardMode == model.BoardModeOwn {
+		w.Code = BoardWhyOwnBoard
+		return w, nil
+	}
+	if info.Project != nil && info.Key == key {
+		w.Code, w.KeyProject = BoardWhyProjectDir, info.Project.Slug
+		return w, nil
+	}
+	w.Code = BoardWhyInherited
+	if pid, _, ok := ParseBoardKey(key); ok && pid != 0 {
 		if slug, err := projectSlugOn(ctx, db, pid); err == nil {
 			w.KeyProject = slug
 		}

@@ -2,6 +2,7 @@ import { watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { toast } from 'vue-sonner'
 import { relayNoticeId, relayRequestNotice } from '../lib/crossNotice'
+import { homeLocation, workflowKeyOf } from '../lib/sessionRoute'
 import { useModeStore } from '../stores/mode'
 import { useNotifyStore } from '../stores/notify'
 import { useSessionStore } from '../stores/session'
@@ -23,7 +24,13 @@ export function useCrossModeNotice() {
   function openRequest(sessionId: string) {
     const target = sessions.sessions.find(s => s.session_id === sessionId)
       ?? (sessions.currentSession?.session_id === sessionId ? sessions.currentSession : null)
-    if (target) sessions.selectSession(target)
+    if (target) {
+      // 会话路由（#353 C1）：「记住的 RelayMesh 位置」里带着离开时的 ?wf=，先选中这条请求的会话再跳过去，会被地址上那个旧的改回去；
+      // 所以直接带着目标工作流回会话页（地址驱动，选中与地址一致、不再被改）
+      sessions.selectSession(target, { source: 'route' })
+      void router.push(homeLocation({}, workflowKeyOf(target)))
+      return
+    }
     void router.push(modeStore.targetOf('relay'))
   }
 

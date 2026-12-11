@@ -45,13 +45,14 @@ describe('预览视图贴底（#186 C1）：两个出口', () => {
     assert.match(list, /if \(!isScrolledUp\.value\) nextTick\(followBottom\)\s*\n\s*\}\s*\n\}, \{ deep: true, immediate: true \}\)/)
   })
 
-  it('scrollToBottom 只剩显式的三处调用：切换 / 首次载入工作流、回到底部按钮，以及对外暴露给 FeedbackView 与输入区', () => {
+  it('scrollToBottom 只剩显式的几处调用：切换 / 首次载入工作流、回到底部按钮、点侧栏的落点（arrive）、位置还原找不到目标时的兜底，以及对外暴露给 FeedbackView 与输入区', () => {
     const calls = [...list.matchAll(/scrollToBottom\(/g)].length
-    // 定义 1 + 切换工作流 1 + handleJumpToLatest 1
-    assert.equal(calls, 3, '除定义外只有两处显式调用；新增调用点请先想清楚它是不是「用户要到底部」')
-    assert.match(list, /nextTick\(\(\) => \{\s*\n\s*scrollToBottom\(false\)\s*\n\s*setupTopObserver\(\)/)
+    // 定义 1 + 切换工作流 1 + handleJumpToLatest 1 + arrive 1（#402）+ restoreReading 的兜底 1（#402）
+    assert.equal(calls, 5, '除定义外只有四处显式调用；新增调用点请先想清楚它是不是「用户要到底部」')
+    // 切换工作流：先按阅读记忆选策略（#402），没有记忆 / 策略不是还原就贴底，再装顶部哨兵
+    assert.match(list, /if \(token === arrivalToken\) \{\s*\n\s*if \(plan === 'restore' && snap\) void restoreReading\(snap, token\)\s*\n\s*else scrollToBottom\(false\)\s*\n\s*\}\s*\n\s*setupTopObserver\(\)/)
     assert.match(list, /function handleJumpToLatest\(\) \{\s*\n\s*clearAway\(\)\s*\n\s*scrollToBottom\(true\)/)
-    assert.match(list, /defineExpose\(\{\s*\n\s*scrollToBottom,\s*\n\s*scrollByDelta,\s*\n\s*scrollToSession\s*\n\}\)/)
+    assert.match(list, /defineExpose\(\{\s*\n\s*scrollToBottom,\s*\n\s*scrollByDelta,\s*\n\s*scrollToSession,\s*\n\s*arrive\s*\n\}\)/)
   })
 
   it('scrollToBottom：先清让位状态再写一次；只写 scrollTop，不再 scrollIntoView；复核只在用户没有向上看时才写', () => {
@@ -184,7 +185,8 @@ describe('预览视图跳转让贴底（#186 C2a 回归：搜索命中已答复�
     assert.ok(toSession.indexOf('beginJump()') > 0 && toSession.indexOf('beginJump()') < toSession.indexOf('growWindowTo('), 'scrollToSession 要在撑开窗口之前 beginJump')
     // 摆出条目：撑开窗口、展开摞之前
     const reveal = fnBody(list, 'async function revealEntry(')
-    assert.ok(reveal.indexOf('beginJump()') > 0 && reveal.indexOf('beginJump()') < reveal.indexOf('growWindowTo('), 'revealEntry 要在撑开窗口之前 beginJump')
+    // （#402：位置还原自己摆目标时传 keepArrival，不作废自己；其余调用方照旧作废还没做完的到达定位）
+    assert.ok(reveal.indexOf('beginJump(opts.keepArrival)') > 0 && reveal.indexOf('beginJump(opts.keepArrival)') < reveal.indexOf('growWindowTo('), 'revealEntry 要在撑开窗口之前 beginJump')
     // 任何来源的点名（工具栏徽标 / Q 引用 / 搜索命中）：卡自己平滑滚过去并做落地校准（useConfirmFocus.reveal，#253；不经过列表的校准任务）。点名发生在窗口撑开（要等网络）之后，所以让位期从点名这一刻起算
     assert.match(list, /watch\(\(\) => confirmStore\.focusRef, ref => \{\s*\n\s*if \(!ref\) return\s*\n\s*beginJump\(\)/)
     // 搜索命中确认项：先摆出来、清空、下一帧再点名（点名那一下触发上面的监听）

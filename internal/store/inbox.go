@@ -2,8 +2,6 @@ package store
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -26,8 +24,12 @@ import (
 // 智能体发起交互（interactive_feedback）时，所有 queued 的消息按时间顺序合并成一次「秒回」，行为与过去一致。
 
 const (
-	// InboxExpireAfter 是未被取走的追加的保留期；超过后标为 expired，不再送达。
+	// InboxExpireAfter 是未被确认的追加的「默认」保留期；超过后标为 expired，不再送达。
+	// 实际生效的保留期可在设置里改（InboxConfig.RetentionHours，1 小时 ~ 90 天，0 = 永不过期；Q257 c），读 Store.InboxRetention。
+	// 另外 agent_link.go / hook_seen.go / 下面的活动表清理也拿它当「活动记录陈旧」的界线，那是另一回事，不随设置变。
 	InboxExpireAfter = 7 * 24 * time.Hour
+	// InboxExpireWarn 是「快过期」提示的提前量：还没被智能体读到、距过期不到这么久时，网页给出黄色提示。
+	InboxExpireWarn = 24 * time.Hour
 	// InboxMaxReminders 是每条消息最多让 hook 提醒几次。
 	InboxMaxReminders = 3
 	// InboxRecentWindow 是智能体用 inbox recent=true 找回「最近已确认的追加」时回看多久。
@@ -80,7 +82,7 @@ func (s *Store) QueueWorkflowFeedback(ctx context.Context, input QueueFeedbackIn
 	var q model.QueuedFeedback
 	now := time.Now()
 	err := s.WithTx(ctx, func(tx *gorm.DB) error {
-		if err := expireInboxTx(tx, input.WorkflowID, now); err != nil {
+		if err := expireInboxTx(tx, input.WorkflowID, now, s.InboxRetention()); err != nil {
 			return err
 		}
 		// 上限只约束用户的追加；确认项答复由系统投递、数量受确认项本身约束，不占用户的额度。
@@ -121,8 +123,8 @@ func (s *Store) QueueWorkflowFeedback(ctx context.Context, input QueueFeedbackIn
 	if err != nil {
 		return nil, err
 	}
-	// 用户回复了：异步对话的回复窗口清零（#123）；清零失败不影响追加本身。
-	_ = s.ClearReplyWindow(ctx, input.WorkflowID)
+	// 用户回复了：上一轮的「本次放行」与「收尾追问已用完」记录复位（#376）；复位失败不影响追加本身。
+	_ = s.ResetWrapupOnReply(ctx, input.WorkflowID)
 	q.State = q.DeriveState()
 	return &q, nil
 }
@@ -137,9 +139,24 @@ func agentKnows(q model.QueuedFeedback) bool {
 // hook 的撤回提醒都用同一个条件。delivered_at 不为空的老行（没有 retracted_at 的版本留下的）也算。
 const retractNoticePending = "status = 'revoked' AND (delivered_at IS NOT NULL OR retracted_at IS NOT NULL) AND retract_noticed_at IS NULL"
 
+// retractKindError 判断这一类追加能不能在网页上撤回：确认项答复、群聊里的提醒、分支会话之间的消息各有自己的投递路径，不能撤回；
+// 能撤回的返回 nil。
+func retractKindError(kind string) error {
+	switch inboxMessageKind(kind) {
+	case model.InboxKindAnswer:
+		return NewConflictError("确认项答复提交后不能撤回；如果答错了，请在交流页给智能体发一条追加说明来更正", 0)
+	case model.InboxKindChatMention:
+		return NewConflictError("群聊里的提醒不能在这里撤回", 0)
+	case model.InboxKindBranch:
+		return NewConflictError("分支会话之间的消息不能撤回", 0)
+	}
+	return nil
+}
+
 // RevokeQueuedFeedback 撤回一条追加。智能体完全不知道的（没读过、也没被提醒过）直接作废，什么都不用告诉它；
 // 已被读取、或被 hook / 提示行提醒过但还没读的，标为撤回并记下撤回时间，在下一次读取收件箱时告诉智能体忽略它
 // （被提醒过但没读的只告知编号，不再给正文）。已确认的不能撤回。
+// 幂等（#382）：对已经撤回的追加再撤回一次，原样返回撤回时的内容（AlreadyRevoked = true），不改任何东西。
 func (s *Store) RevokeQueuedFeedback(ctx context.Context, queuedID uint) (*RevokedFeedbackResult, error) {
 	var res RevokedFeedbackResult
 	err := s.WithTx(ctx, func(tx *gorm.DB) error {
@@ -150,17 +167,28 @@ func (s *Store) RevokeQueuedFeedback(ctx context.Context, queuedID uint) (*Revok
 			}
 			return err
 		}
+		kindErr := retractKindError(q.Kind)
+		// 幂等重放（#382）：这条追加早先已经被撤回——多半是网页上一次撤回的响应丢了（页面重连、请求超时），用户（或网页自己）重发。
+		// 把撤回时的内容原样再给一遍（库里本来就留着正文、快捷标签与图片），不改任何字段、不动撤回时间，也不再广播；
+		// 否则撤回的内容只存在于第一次的响应里，响应一丢就再也拿不回来。只对用户自己能撤回的那几类追加这样做，其余类别的「已撤回」行照旧报冲突。
+		if q.Status == "revoked" && kindErr == nil {
+			res = RevokedFeedbackResult{
+				WorkflowID:     q.WorkflowID,
+				QueuedID:       q.ID,
+				ResponseText:   q.ResponseText,
+				UserMessages:   []string(q.UserMessages),
+				Images:         []model.SessionImage(q.Images),
+				Delivered:      q.DeliveredAt != nil,
+				AgentNotified:  q.RetractedAt != nil || agentKnows(q),
+				AlreadyRevoked: true,
+			}
+			return nil
+		}
 		if q.Status != "pending" {
 			return NewConflictError(fmt.Sprintf("queued feedback %d cannot be revoked (status: %s)", queuedID, q.Status), 0)
 		}
-		if inboxMessageKind(q.Kind) == model.InboxKindAnswer {
-			return NewConflictError("确认项答复提交后不能撤回；如果答错了，请在交流页给智能体发一条追加说明来更正", 0)
-		}
-		if inboxMessageKind(q.Kind) == model.InboxKindChatMention {
-			return NewConflictError("群聊里的提醒不能在这里撤回", 0)
-		}
-		if inboxMessageKind(q.Kind) == model.InboxKindBranch {
-			return NewConflictError("分支会话之间的消息不能撤回", 0)
+		if kindErr != nil {
+			return kindErr
 		}
 
 		now := time.Now()
@@ -187,6 +215,59 @@ func (s *Store) RevokeQueuedFeedback(ctx context.Context, queuedID uint) (*Revok
 	return &res, nil
 }
 
+// RequeueExpiredFeedback 把一条「已过期、而且智能体始终没读到」的追加复制成一条新的追加（Q257 c）：
+// 正文、快捷标签、图片原样带上，创建时间是现在（保留期重新计）；原来那条保持「已过期」不动，留作记录。
+// 只有用户自己的追加（kind = append）能这样做：确认项答复、群聊提醒、分支消息各有自己的投递路径；
+// 智能体读到过的（哪怕没确认就过期了）不需要再排一次队，也拒绝，免得把已经处理过的话又塞给它一遍。
+// 新追加走与网页上提交完全相同的 QueueWorkflowFeedback：未确认条数上限、固定主机、回复窗口清零都照常生效。
+func (s *Store) RequeueExpiredFeedback(ctx context.Context, id uint) (*model.QueuedFeedback, error) {
+	var orig model.QueuedFeedback
+	if err := s.db.WithContext(ctx).Where("id = ?", id).First(&orig).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, NewNotFoundError(fmt.Sprintf("queued feedback %d not found", id))
+		}
+		return nil, err
+	}
+	if orig.Status != "expired" {
+		return nil, NewConflictError(fmt.Sprintf("只有已过期的追加才能重新排队（这条的状态是 %s）", orig.Status), 0)
+	}
+	if inboxMessageKind(orig.Kind) != "append" {
+		return nil, NewConflictError("只有您自己的追加能重新排队", 0)
+	}
+	if orig.DeliveredAt != nil {
+		return nil, NewConflictError("智能体已经读到过这条追加，不需要重新排队", 0)
+	}
+	if orig.RequeuedAt != nil {
+		return nil, NewConflictError("这条追加已经重新排队过了", 0)
+	}
+	// 先在这条过期记录上「占位」：带条件的一次更新，并发的两次点击只有一次能占到（重复点击、两个页面同时点都不会排出两条）。
+	now := time.Now()
+	claim := s.db.WithContext(ctx).Model(&model.QueuedFeedback{}).
+		Where("id = ? AND status = 'expired' AND requeued_at IS NULL", id).
+		UpdateColumn("requeued_at", now) // UpdateColumn 不动 updated_at：它同时是「进入已过期状态的时间」，聊天流里要照实显示
+	if claim.Error != nil {
+		return nil, claim.Error
+	}
+	if claim.RowsAffected == 0 {
+		return nil, NewConflictError("这条追加已经重新排队过了", 0)
+	}
+	q, err := s.QueueWorkflowFeedback(ctx, QueueFeedbackInput{
+		WorkflowID:       orig.WorkflowID,
+		HostName:         orig.HostName,
+		ProjectDirectory: orig.ProjectDirectory,
+		ResponseText:     orig.ResponseText,
+		UserMessages:     []string(orig.UserMessages),
+		Images:           []model.SessionImage(orig.Images),
+		Kind:             "append",
+	})
+	if err != nil {
+		// 没排成（比如未确认条数已满）：把占位还回去，用户处理完再点一次就行
+		_ = s.db.WithContext(ctx).Model(&model.QueuedFeedback{}).Where("id = ?", id).UpdateColumn("requeued_at", nil).Error
+		return nil, err
+	}
+	return q, nil
+}
+
 // ListPendingQueuedFeedbacks 列出还没有被智能体确认的追加（含已读取未确认的）。保留给旧调用方。
 func (s *Store) ListPendingQueuedFeedbacks(ctx context.Context, workflowID string) ([]model.QueuedFeedback, error) {
 	var list []model.QueuedFeedback
@@ -197,7 +278,7 @@ func (s *Store) ListPendingQueuedFeedbacks(ctx context.Context, workflowID strin
 	if err := query.Order("created_at ASC, id ASC").Find(&list).Error; err != nil {
 		return nil, err
 	}
-	fillInboxStates(list)
+	s.fillInboxStates(list)
 	return list, nil
 }
 
@@ -218,8 +299,8 @@ func (s *Store) ListInboxItems(ctx context.Context, workflowID string) ([]model.
 
 	var list []model.QueuedFeedback
 	err := s.db.WithContext(ctx).
-		Where("workflow_id = ? AND (kind IS NULL OR kind NOT IN ?) AND ((status = 'pending' AND created_at >= ?) OR (status = 'consumed' AND delivered_via IN ('hook','receipt','tool')) OR status = 'expired')",
-			workflowID, systemInboxKinds, inboxCutoff(now)).
+		Where("workflow_id = ? AND "+visibleKindSQL+" AND ((status = 'pending' AND created_at >= ?) OR (status = 'consumed' AND delivered_via IN ('hook','receipt','tool')) OR status = 'expired')",
+			workflowID, s.inboxCutoff(now)).
 		Order("created_at DESC, id DESC").
 		Limit(InboxListMax).
 		Find(&list).Error
@@ -229,7 +310,7 @@ func (s *Store) ListInboxItems(ctx context.Context, workflowID string) ([]model.
 	for i, j := 0, len(list)-1; i < j; i, j = i+1, j-1 {
 		list[i], list[j] = list[j], list[i]
 	}
-	fillInboxStates(list)
+	s.fillInboxStates(list)
 	// 已确认 / 已过期的条目不再内联图片数据：把 base64 去掉，省得每次刷新都往浏览器灌几 MB。
 	// 但图片本身要继续能看（用户回看历史追加时需要核对当时附的截图），所以换成按需取图的直链：
 	// 走 inbox-<编号> 的图片接口，带内容哈希，浏览器可以长期缓存，不会随列表刷新反复下载。
@@ -241,7 +322,8 @@ func (s *Store) ListInboxItems(ctx context.Context, workflowID string) ([]model.
 					img.Hash = imageContentHash(img.Data)
 				}
 				if img.URL == "" {
-					img.URL = model.BuildSessionImageRelativeURL(InboxSessionID(list[i].ID), j, img.Hash)
+					// 与图片接口核对链接用的是同一个值（见 SessionImage.ContentHash）；必须在下面清掉正文之前算。
+					img.URL = model.BuildSessionImageRelativeURL(InboxSessionID(list[i].ID), j, img.ContentHash())
 				}
 				img.Data = ""
 			}
@@ -271,7 +353,7 @@ func (s *Store) ListRetractionEvents(ctx context.Context, workflowID string) ([]
 	err := s.db.WithContext(ctx).Model(&model.QueuedFeedback{}).
 		Select("id", "delivered_at", "retracted_at", "updated_at").
 		Where("workflow_id = ? AND (kind IS NULL OR kind NOT IN ?) AND status = 'revoked' AND (delivered_at IS NOT NULL OR retracted_at IS NOT NULL) AND created_at >= ?",
-			workflowID, systemInboxKinds, inboxCutoff(time.Now())).
+			workflowID, systemInboxKinds, s.inboxCutoff(time.Now())).
 		Order("updated_at DESC, id DESC").
 		Limit(RetractionEventsMax).
 		Find(&rows).Error
@@ -293,12 +375,7 @@ func (s *Store) ListRetractionEvents(ctx context.Context, workflowID string) ([]
 // imageContentHash 取图片 base64 内容的短哈希，口径与会话图片一致（见 api.projectSessionImages）：
 // 先去掉 data URL 前缀再哈希，同一张图在两处得到同一个值。
 func imageContentHash(data string) string {
-	raw := strings.TrimSpace(data)
-	if comma := strings.Index(raw, ","); comma != -1 {
-		raw = raw[comma+1:]
-	}
-	sum := sha256.Sum256([]byte(raw))
-	return hex.EncodeToString(sum[:8])
+	return model.ImageContentHash(data)
 }
 
 // InboxSessionIDPrefix：收件箱里的图片对外用 inbox-<编号> 当作「会话编号」寻址，
@@ -412,7 +489,7 @@ func (s *Store) InboxSummary(ctx context.Context, workflowID string, now time.Ti
 	var unread []inboxBrief
 	if err := s.db.WithContext(ctx).Model(&model.QueuedFeedback{}).
 		Select("id, created_at, kind, response_text, user_messages, CASE WHEN json_valid(images) THEN json_array_length(images) ELSE 0 END AS image_count").
-		Where("workflow_id = ? AND status = 'pending' AND delivered_at IS NULL AND created_at >= ?", workflowID, inboxCutoff(now)).
+		Where("workflow_id = ? AND status = 'pending' AND delivered_at IS NULL AND created_at >= ?", workflowID, s.inboxCutoff(now)).
 		Order("created_at ASC, id ASC").
 		Scan(&unread).Error; err != nil {
 		return sum, err
@@ -446,7 +523,7 @@ func (s *Store) InboxSummary(ctx context.Context, workflowID string, now time.Ti
 
 	var delivered, retracted int64
 	if err := s.db.WithContext(ctx).Model(&model.QueuedFeedback{}).
-		Where("workflow_id = ? AND status = 'pending' AND delivered_at IS NOT NULL AND created_at >= ?", workflowID, inboxCutoff(now)).
+		Where("workflow_id = ? AND status = 'pending' AND delivered_at IS NOT NULL AND created_at >= ?", workflowID, s.inboxCutoff(now)).
 		Count(&delivered).Error; err != nil {
 		return sum, err
 	}
@@ -482,7 +559,7 @@ func (s *Store) InboxPeek(ctx context.Context, workflowID string, reminder bool,
 		if sum.Unread > 0 {
 			var rows []model.QueuedFeedback
 			if err := tx.Select("id", "notified_count", "last_notified_at").
-				Where("workflow_id = ? AND status = 'pending' AND delivered_at IS NULL AND created_at >= ?", workflowID, inboxCutoff(now)).
+				Where("workflow_id = ? AND status = 'pending' AND delivered_at IS NULL AND created_at >= ?", workflowID, s.inboxCutoff(now)).
 				Find(&rows).Error; err != nil {
 				return err
 			}
@@ -584,7 +661,7 @@ func (s *Store) InboxRead(ctx context.Context, workflowID string, opts InboxRead
 		return res, NewInvalidInputError("workflow_id is required")
 	}
 	err := s.WithTx(ctx, func(tx *gorm.DB) error {
-		if err := expireInboxTx(tx, workflowID, now); err != nil {
+		if err := expireInboxTx(tx, workflowID, now, s.InboxRetention()); err != nil {
 			return err
 		}
 		var pending []model.QueuedFeedback
@@ -634,10 +711,10 @@ func (s *Store) InboxRead(ctx context.Context, workflowID string, opts InboxRead
 	if err != nil {
 		return InboxReadResult{}, err
 	}
-	fillInboxStates(res.New)
-	fillInboxStates(res.Pending)
-	fillInboxStates(res.Retracted)
-	fillInboxStates(res.Recent)
+	s.fillInboxStates(res.New)
+	s.fillInboxStates(res.Pending)
+	s.fillInboxStates(res.Retracted)
+	s.fillInboxStates(res.Recent)
 	return res, nil
 }
 
@@ -686,12 +763,12 @@ type inboxMerge struct {
 // consumeInboxTx 在创建新会话的事务里取走收件箱：
 // 排队中的全部按时间顺序合并成一次「秒回」；已读取未确认的视为随这次交互一并确认（智能体既然回来汇报了，就当它处理过）。
 // sessionID 是正在创建的那一轮：被并进它的追加会记下 origin_ref = s:<会话编号>。
-func consumeInboxTx(tx *gorm.DB, workflowID, sessionID string, now time.Time) (inboxMerge, error) {
+func consumeInboxTx(tx *gorm.DB, workflowID, sessionID string, now time.Time, retention time.Duration) (inboxMerge, error) {
 	var merged inboxMerge
 	if workflowID == "" {
 		return merged, nil
 	}
-	if err := expireInboxTx(tx, workflowID, now); err != nil {
+	if err := expireInboxTx(tx, workflowID, now, retention); err != nil {
 		return merged, err
 	}
 	var rows []model.QueuedFeedback
@@ -741,10 +818,13 @@ func consumeInboxTx(tx *gorm.DB, workflowID, sessionID string, now time.Time) (i
 	return merged, nil
 }
 
-// expireInboxTx 把超过保留期仍未确认的追加标为 expired。workflowID 为空表示全部工作流。
-func expireInboxTx(tx *gorm.DB, workflowID string, now time.Time) error {
+// expireInboxTx 把超过保留期仍未确认的追加标为 expired。workflowID 为空表示全部工作流；保留期 <= 0（永不过期）时什么都不做。
+func expireInboxTx(tx *gorm.DB, workflowID string, now time.Time, retention time.Duration) error {
+	if retention <= 0 {
+		return nil
+	}
 	q := tx.Model(&model.QueuedFeedback{}).
-		Where("status = 'pending' AND created_at < ?", now.Add(-InboxExpireAfter))
+		Where("status = 'pending' AND created_at < ?", now.Add(-retention))
 	if workflowID != "" {
 		q = q.Where("workflow_id = ?", workflowID)
 	}
@@ -765,7 +845,7 @@ func (s *Store) expireInbox(ctx context.Context, now time.Time) {
 	}
 	s.sweep.last = now
 	s.sweep.mu.Unlock()
-	_ = expireInboxTx(s.db.WithContext(ctx), "", now)
+	_ = expireInboxTx(s.db.WithContext(ctx), "", now, s.InboxRetention())
 }
 
 type inboxSweep struct {
@@ -773,8 +853,15 @@ type inboxSweep struct {
 	last time.Time
 }
 
-// inboxCutoff 是保留期的起点：更早创建且仍未确认的追加视为过期。
-func inboxCutoff(now time.Time) time.Time { return now.Add(-InboxExpireAfter) }
+// inboxCutoff 是保留期的起点：更早创建且仍未确认的追加视为过期。保留期设成「永不过期」时返回 Unix 零点，「创建时间 >= 起点」恒成立。
+// 保留期读内存里的原子值（InboxRetention），所以事务里调用也安全。
+func (s *Store) inboxCutoff(now time.Time) time.Time {
+	r := s.InboxRetention()
+	if r <= 0 {
+		return time.Unix(0, 0)
+	}
+	return now.Add(-r)
+}
 
 func resolveDeliveredVia(q model.QueuedFeedback, now time.Time) string {
 	via, at := InboxViaTool, time.Time{}
@@ -787,10 +874,22 @@ func resolveDeliveredVia(q model.QueuedFeedback, now time.Time) string {
 	return via
 }
 
-func fillInboxStates(list []model.QueuedFeedback) {
+// fillInboxStates 填上派生字段：状态，以及还在 pending 的行将在何时过期（保留期不是「永不过期」时）。
+func (s *Store) fillInboxStates(list []model.QueuedFeedback) {
+	retention := s.InboxRetention()
 	for i := range list {
 		list[i].State = list[i].DeriveState()
+		list[i].ExpiresAt = inboxExpiresAt(list[i], retention)
 	}
+}
+
+// inboxExpiresAt 是一条追加将被标为过期的时间：只有 pending（排队中，或已读未确认）的行、且保留期有限时才有。
+func inboxExpiresAt(q model.QueuedFeedback, retention time.Duration) *time.Time {
+	if retention <= 0 || (q.Status != "pending" && q.Status != "") {
+		return nil
+	}
+	t := q.CreatedAt.Add(retention)
+	return &t
 }
 
 // inboxMessageKind 把历史行里为空的 kind 视为 append（收件箱最初只有这一种）。

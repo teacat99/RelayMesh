@@ -704,9 +704,14 @@ func TestAgentRunLedgerIsAtomicUnderConcurrency(t *testing.T) {
 	}
 }
 
-func TestAgentRunDefaultLimitsAreTheDesignedOnes(t *testing.T) {
+// 没在界面里设置过时的内置默认值（#385 把设计稿 8.4 的 3 / 10 / 30 / 5 分钟上调为 5 / 20 / 100 / 2 分钟）。
+func TestAgentRunDefaultLimitsAreTheDocumentedOnes(t *testing.T) {
 	fx := newAgentFx(t)
-	if got := fx.env.hub.guardian.agentRunLimits(); got != (AgentRunLimits{MaxConcurrent: 3, MaxPerHour: 10, MaxPerDay: 30, PresetGap: 5 * time.Minute}) {
-		t.Fatalf("默认护栏应是设计稿 8.4 的值: %+v", got)
+	want := AgentRunLimits{MaxConcurrent: 5, MaxPerHour: 20, MaxPerDay: 100, PresetGap: 2 * time.Minute}
+	if got := fx.env.hub.guardian.agentRunLimits(context.Background()); got != want {
+		t.Fatalf("没设置过时应是内置默认 5 / 20 / 100 / 2 分钟: %+v", got)
+	}
+	if DefaultAgentRunLimits != want {
+		t.Fatalf("DefaultAgentRunLimits 与文档不一致: %+v", DefaultAgentRunLimits)
 	}
 }

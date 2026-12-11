@@ -64,13 +64,15 @@ func TestWebUpgradeOnRefusesWhereTheAgentCouldNotUpgradeItself(t *testing.T) {
 			t.Fatal("拒绝时不应写开关")
 		}
 	})
-	for _, goos := range []string{"darwin", "freebsd"} {
+	// macOS 的闸门关着（没有真机验证）：说明点名 macOS，并指向手动路径；FreeBSD 之类没有任何升级器实现。
+	for goos, want := range map[string]string{"darwin": "macOS 上暂不支持自动升级和 Web 一键升级", "freebsd": "暂不支持从 Web 一键升级"} {
 		t.Run("暂不支持的系统 "+goos, func(t *testing.T) {
+			setPosixGates(t, "off", "off")
 			h := newFakeHost(t, goos, 0)
 			dataDir := t.TempDir()
 			_, err := doWebUpgrade(h.sys, "on", dataDir, false)
-			if err == nil || !strings.Contains(err.Error(), "暂不支持从 Web 一键升级") {
-				t.Fatalf("应明确说明暂不支持，并指向手动路径: %v", err)
+			if err == nil || !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), "手动") {
+				t.Fatalf("应明确说明暂不支持（%q），并指向手动路径: %v", want, err)
 			}
 			if agent.WebUpgradeAllowed(dataDir) {
 				t.Fatal("拒绝时不应写开关")
