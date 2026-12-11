@@ -48,6 +48,9 @@ func TestSameOwnerAndPrivate(t *testing.T) {
 	mk := func(name string, mode os.FileMode) os.FileInfo {
 		t.Helper()
 		p := filepath.Join(dir, name)
+		// 同一个文件名会被各轮反复重建：上一轮可能把它改成了只读（0o400），非 root 用户对只读文件写不进去
+		// （root 不受权限位约束，所以只在非 root 的运行环境里才暴露）。先删掉再建。
+		_ = os.Remove(p)
 		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
 			t.Fatal(err)
 		}

@@ -57,11 +57,11 @@ type statsStdout struct {
 
 	mu        sync.Mutex
 	phase     statsPhase
-	atStart   bool   // 下游当前正处在行首（上一次写入以换行结尾，或者还什么都没写过）
-	head      []byte // 当前行的开头
-	lineLen   int    // 当前行已收到的字节数
-	lines     int    // 已经完整收到的行数
-	pending   []byte // 因为正处在行中（或第一行还没收完）而没能写出的最新一行
+	atStart   bool        // 下游当前正处在行首（上一次写入以换行结尾，或者还什么都没写过）
+	head      []byte      // 当前行的开头
+	lineLen   int         // 当前行已收到的字节数
+	lines     int         // 已经完整收到的行数
+	pending   statsRender // 因为正处在行中（或第一行还没收完）而没能写出的最新一行（写出时才渲染）
 	pendingAt time.Time
 	wroteAt   time.Time // 最近一行真正写进输出的资源行的采样时刻（收尾行据此判断最近一次采样写过没有）
 	sessionID string    // init 行里的对话编号（已校验格式；不知道 / 格式不对就是空串）
@@ -183,7 +183,7 @@ func validSessionID(id string) bool {
 
 func (s *statsStdout) setOffLocked() {
 	s.phase = statsOff
-	s.pending, s.pendingAt = s.pending[:0], time.Time{}
+	s.pending, s.pendingAt = nil, time.Time{}
 	s.head = nil
 	s.markReadyLocked()
 }
@@ -206,21 +206,42 @@ func (s *statsStdout) writeLineLocked(line []byte, at time.Time) {
 	}
 }
 
-// flushLocked 在行边界上把挂起的一行写出去。
+// flushLocked 在行边界上把挂起的一行写出去（写出这一刻才渲染：对话编号取此刻已知的）。
 func (s *statsStdout) flushLocked() {
-	if s.phase == statsActive && s.atStart && len(s.pending) > 0 {
-		line, at := s.pending, s.pendingAt
+	if s.phase == statsActive && s.atStart && s.pending != nil {
+		render, at := s.pending, s.pendingAt
 		s.pending, s.pendingAt = nil, time.Time{}
-		s.writeLineLocked(line, at)
+		if line := render(s.sessionID, s.storeMB); len(line) > 0 {
+			s.writeLineLocked(line, at)
+		}
 	}
 }
+
+// statsRender 在一行 rm_stats 真正写出的那一刻渲染它：行里的对话编号与对话存储大小取那一刻已知的值。
+// 采样可能早于 init 行（慢机器 / CLI 启动慢）：那一拍要先挂起、等 init 之后才写出——若采样时就渲染好，
+// 它写出来时 session_id 是空串；写出时再渲染，才带得上 init 里的编号。
+type statsRender func(sessionID string, storeMB int64) []byte
 
 // inject 由采样循环调用：把一行 rm_stats 写进输出。返回 false 表示不会再有注入了（result 已出现 / 不是 stream-json / 运行已收尾），循环可以退出。
 // 正处在行中（或第一行还没收完）时先挂起，只留最新的一行，等 Write 走到行边界再写。
 func (s *statsStdout) inject(line []byte) bool { return s.injectAt(line, time.Time{}) }
 
 // injectAt 同 inject；at 是这一行的采样时刻，行真正写进输出时记为「最近写出的一行」（挂起而最终没写出去的不记）。
+// line 是渲染好的整行（编号已经定了）；采样循环用 injectSampleAt，让编号在写出时再定。
 func (s *statsStdout) injectAt(line []byte, at time.Time) bool {
+	fixed := append([]byte(nil), line...) // 挂起期间调用方可能复用它的缓冲
+	return s.injectRenderAt(func(string, int64) []byte { return fixed }, at)
+}
+
+// injectSampleAt 把一次采样交给注入器：行在真正写出的那一刻才用当时已知的对话编号与存储大小渲染（见 statsRender）。
+func (s *statsStdout) injectSampleAt(smp procstats.Sample) bool {
+	return s.injectRenderAt(func(sessionID string, storeMB int64) []byte {
+		smp.StoreMB = storeMB
+		return procstats.Line(smp, sessionID)
+	}, smp.At)
+}
+
+func (s *statsStdout) injectRenderAt(render statsRender, at time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	switch s.phase {
@@ -229,11 +250,11 @@ func (s *statsStdout) injectAt(line []byte, at time.Time) bool {
 	case statsActive:
 		if s.atStart {
 			s.pending, s.pendingAt = nil, time.Time{}
-			s.writeLineLocked(line, at)
+			s.writeLineLocked(render(s.sessionID, s.storeMB), at)
 			return true
 		}
 	}
-	s.pending = append(s.pending[:0], line...)
+	s.pending = render
 	s.pendingAt = at
 	return true
 }
@@ -361,11 +382,8 @@ func (m *ExecManager) startRunStats(rs *runStats, pgid int, every time.Duration,
 		PGID: pgid, Every: every, Heartbeat: procstats.HeartbeatOf(m.o.StatsHeartbeat),
 		Sampler: m.o.StatsSampler, Done: rs.done,
 		OnSample: rs.noteSample,
-		Emit: func(s procstats.Sample) bool {
-			id, mb := rs.out.info()
-			s.StoreMB = mb
-			return rs.out.injectAt(procstats.Line(s, id), s.At)
-		},
+		// 行在真正写出的那一刻才渲染（编号与存储大小取那时已知的值）：采样早于 init 行时，行先挂起，写出时才带得上编号。
+		Emit: rs.out.injectSampleAt,
 	}
 	go loop.Run()
 }

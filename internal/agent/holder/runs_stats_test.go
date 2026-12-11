@@ -118,6 +118,60 @@ func TestStatsStdoutInjectsOnlyAfterInitAndOnLineBoundaries(t *testing.T) {
 	}
 }
 
+// 采样早于 init 行（慢机器 / CLI 启动慢）：那一拍先挂起，init 一到再写出。行在写出的那一刻才渲染，
+// 所以带着 init 里的对话编号，而不是采样时还不知道的空串（公开库 CI 的慢机器上，这让「每一行都带编号」的集成用例偶发失败）。
+func TestStatsStdoutPendingSampleCarriesSessionIDOnceInitArrives(t *testing.T) {
+	s, down := newTestStatsStdout()
+	smp := procstats.Sample{At: time.UnixMilli(1_700_000_000_000), RSSKB: 64 << 10, PeakKB: 64 << 10, Procs: 2, CPUPct: 12.5}
+	if !s.injectSampleAt(smp) {
+		t.Fatal("第一行之前的采样应被接受（挂起）")
+	}
+	if down.String() != "" {
+		t.Fatalf("init 之前不该写任何东西：%q", down.String())
+	}
+	s.setStoreMB(7) // 写出时取「此刻已知」的存储大小
+	mustWrite(t, s, initLine+"\n")
+	lines := strings.Split(strings.TrimSuffix(down.String(), "\n"), "\n")
+	if len(lines) != 2 || lines[0] != initLine {
+		t.Fatalf("init 之后应紧跟着写出挂起的那一行：%q", down.String())
+	}
+	var row map[string]any
+	if err := json.Unmarshal([]byte(lines[1]), &row); err != nil {
+		t.Fatalf("rm_stats 行不是合法 JSON：%q（%v）", lines[1], err)
+	}
+	if row["session_id"] != testSessionID {
+		t.Errorf("挂起的采样写出时应带上 init 里的对话编号：%v", row)
+	}
+	if row["store_mb"] != float64(7) {
+		t.Errorf("挂起的采样写出时应带上此刻已知的存储大小：%v", row)
+	}
+	if row["t"] != float64(smp.At.UnixMilli()) || row["procs"] != float64(2) || row["rss_mb"] != float64(64) {
+		t.Errorf("行里应是采样本身的数据（采样时刻、进程数、内存）：%v", row)
+	}
+	if got := s.lastWrote(); !got.Equal(smp.At) {
+		t.Errorf("写出挂起的采样后，「最近写出的资源行」应记为采样时刻 %v，得到 %v（收尾行靠它判断最近一次采样写过没有）", smp.At, got)
+	}
+	// 已经在行首、init 也过了：下一拍立即写出，同样记下采样时刻、带着编号。
+	smp2 := smp
+	smp2.At, smp2.Procs = smp.At.Add(time.Second), 3
+	s.injectSampleAt(smp2)
+	lines = strings.Split(strings.TrimSuffix(down.String(), "\n"), "\n")
+	if len(lines) != 3 || !strings.Contains(lines[2], `"procs":3`) || !strings.Contains(lines[2], `"session_id":"`+testSessionID+`"`) {
+		t.Fatalf("行首上的采样应立即写出并带着编号：%q", down.String())
+	}
+	if got := s.lastWrote(); !got.Equal(smp2.At) {
+		t.Errorf("立即写出的采样也要记下采样时刻 %v，得到 %v", smp2.At, got)
+	}
+	// init 的编号不合格时（行里 session_id 为空串）仍然照常写：不因为没有编号而丢行。
+	s2, down2 := newTestStatsStdout()
+	s2.injectSampleAt(smp)
+	bad, _ := json.Marshal(map[string]string{"type": "system", "subtype": "init", "session_id": "../bad"})
+	mustWrite(t, s2, string(bad)+"\n")
+	if got := strings.Count(down2.String(), "\n"); got != 2 || !strings.Contains(down2.String(), `"session_id":""`) {
+		t.Errorf("编号不合格也要写出这一行（编号为空串）：%q", down2.String())
+	}
+}
+
 func TestStatsStdoutStopsAfterResultLine(t *testing.T) {
 	s, down := newTestStatsStdout()
 	mustWrite(t, s, initLine+"\n")
