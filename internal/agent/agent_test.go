@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -475,5 +476,130 @@ func TestRunStopsPromptlyAndShutsDownSessions(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("Run 未在 ctx 取消后及时返回")
+	}
+}
+
+// ---------- 重连退避：握手成功不等于网络是好的（#433） ----------
+
+// 退避清零的判据：握手成功的连接活过 StableAfter，或断开是 Agent 自己决定的（开关变了）；其余一律不清零。
+func TestResetsBackoff(t *testing.T) {
+	target, _ := ParseServer("http://10.0.0.5:18775")
+	a := newAgentFor(t, target, func(o *Options) { o.StableAfter = time.Minute })
+	cases := []struct {
+		name string
+		res  connResult
+		want bool
+	}{
+		{"没握手成功的失败不清零", connResult{err: errors.New("dial")}, false},
+		{"没握手成功，lived 再长也不清零", connResult{lived: time.Hour}, false},
+		{"握手成功但几秒就断：不清零", connResult{welcomed: true, lived: 3 * time.Second}, false},
+		{"差一点没活够：不清零", connResult{welcomed: true, lived: time.Minute - time.Nanosecond}, false},
+		{"恰好活够：清零", connResult{welcomed: true, lived: time.Minute}, true},
+		{"活了很久：清零", connResult{welcomed: true, lived: time.Hour}, true},
+		{"Agent 自己决定的重连（开关变了）：清零，哪怕刚连上", connResult{welcomed: true, reconnect: true}, true},
+	}
+	for _, c := range cases {
+		if got := a.resetsBackoff(c.res); got != c.want {
+			t.Errorf("%s: resetsBackoff = %v，应为 %v", c.name, got, c.want)
+		}
+	}
+	if def := newAgentFor(t, target, nil).opts.StableAfter; def != time.Minute {
+		t.Errorf("StableAfter 的默认值应是 1 分钟，得到 %v", def)
+	}
+}
+
+// acceptHandshake 在假 Hub 上走完握手（发挑战、收 hello、回 welcome），状态由调用方给；失败返回 false。
+// 读写出错一律静默返回：Agent 随时可能因为测试结束而掐断连接，那不是假 Hub 该报的错（所以也不用 sendJSON，它会 t.Errorf）。
+func acceptHandshake(t *testing.T, ctx context.Context, ws *websocket.Conn, status string) bool {
+	t.Helper()
+	send := func(v any) bool {
+		b, err := json.Marshal(v)
+		return err == nil && ws.Write(ctx, websocket.MessageText, b) == nil
+	}
+	ch, _ := challenge(t, termproto.ProtocolVersion)
+	if !send(ch) {
+		return false
+	}
+	_, data, err := ws.Read(ctx)
+	if err != nil {
+		return false
+	}
+	var h termproto.Hello
+	if err := json.Unmarshal(data, &h); err != nil {
+		t.Errorf("hello 不是合法 JSON: %v", err)
+		return false
+	}
+	pub, err := termproto.DecodeKey(h.Pub, 32)
+	if err != nil {
+		t.Errorf("hello.pub 无法解码: %v", err)
+		return false
+	}
+	return send(termproto.Welcome{T: termproto.TWelcome, Status: status, MachineCode: termproto.MachineCode(pub)})
+}
+
+// 弱网下「握手成功、几十毫秒就断」的循环：退避必须接着往上长（20、40、80、80…），不能每次都回到 MinBackoff；
+// 中间有一条活过 StableAfter 的连接，之后才回到起点。重放 #433 之前的行为（握手成功就清零）这个用例会看到 20、20、20…。
+func TestRunBacksOffWhenConnectionsDropRightAfterHandshake(t *testing.T) {
+	const (
+		minBackoff  = 20 * time.Millisecond
+		maxBackoff  = 80 * time.Millisecond
+		stableAfter = 400 * time.Millisecond
+		longHold    = 900 * time.Millisecond
+	)
+	var conns atomic.Int64
+	target := stubHub(t, func(ctx context.Context, ws *websocket.Conn, _ *http.Request) {
+		n := conns.Add(1)
+		if !acceptHandshake(t, ctx, ws, termproto.WelcomePending) {
+			return
+		}
+		if n == 4 { // 第 4 条连接撑过了 StableAfter，才算「网络是好的」
+			select {
+			case <-time.After(longHold):
+			case <-ctx.Done():
+			}
+		}
+		// 其余的握手一结束就返回（连接被掐断）：握手成功、几乎立刻断开。
+	})
+	retries := make(chan time.Duration, 32)
+	a := newAgentFor(t, target, func(o *Options) {
+		o.MinBackoff, o.MaxBackoff, o.StableAfter = minBackoff, maxBackoff, stableAfter
+		o.OnEvent = func(ev Event) {
+			if ev.State == StateRetrying {
+				select {
+				case retries <- ev.Retry:
+				default:
+				}
+			}
+		}
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- a.Run(ctx) }()
+
+	// 前 3 条连接都是「握手成功就断」：20、40、80；第 4 条活够了 StableAfter，退避清零，所以第 4 次等待回到 20；
+	// 之后又是快断的循环：从 20 重新往上长（第 5、6 次等待是 40、80，第 7 次顶到封顶的 80）。
+	want := []time.Duration{minBackoff, 2 * minBackoff, 4 * minBackoff, minBackoff, 2 * minBackoff, 4 * minBackoff, maxBackoff}
+	var got []time.Duration
+	deadline := time.After(20 * time.Second)
+	for len(got) < len(want) {
+		select {
+		case d := <-retries:
+			got = append(got, d)
+		case <-deadline:
+			cancel()
+			<-done
+			t.Fatalf("20 秒内只等到 %d 次重试等待，应有 %d 次：%v", len(got), len(want), got)
+		}
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run 未在 ctx 取消后及时返回")
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("第 %d 次重试等待 = %v，应为 %v；完整序列 %v，期望 %v", i+1, got[i], want[i], got, want)
+		}
 	}
 }

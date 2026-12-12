@@ -305,6 +305,14 @@ func (r HeadlessRun) validateEngine() error {
 	default:
 		return fmt.Errorf("%w：引擎只能是 %s（Cursor CLI，默认）或 %s（Cursor SDK）", ErrInvalidLauncher, HeadlessEngineCLI, HeadlessEngineSDK)
 	}
+	// SDK 引擎的可执行文件是垫片的路径（Hub 还要用它探测垫片版本），不带环境变量前缀（#432）：要给垫片设变量，写进主机的 ~/.profile。
+	if r.IsSDK() && HeadlessBinHasEnvPrefix(r.Bin) {
+		return fmt.Errorf("%w：Cursor SDK 引擎的可执行文件只能是垫片的路径，不能带环境变量前缀；要给垫片设环境变量，请写进主机登录 shell 的启动文件（~/.profile）", ErrInvalidLauncher)
+	}
+	// 额外参数（#435）是给 CLI 的参数；SDK 引擎的命令行由 Hub 固定拼出（模式、MCP 范围等有自己的开关），明确拒绝，不默默丢掉。
+	if r.IsSDK() && r.ExtraArgs != "" {
+		return fmt.Errorf("%w：额外参数只用于 Cursor CLI 引擎；Cursor SDK 引擎的命令行由 Hub 固定拼出，请用 SDK 设置里的开关", ErrInvalidLauncher)
+	}
 	if r.SDK == nil {
 		return nil
 	}

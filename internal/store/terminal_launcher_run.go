@@ -27,7 +27,9 @@ const (
 	// v2 内置默认比旧版长，预设里「以默认为底稿」填进去必须还能存（#232 D3，原先是 600）。
 	MaxHeadlessPromptRunes = 1500
 	MaxHeadlessModelRunes  = 64
-	MaxHeadlessBinRunes    = 128
+	// MaxHeadlessBinRunes 是「可执行文件」一栏的最大长度（按字符数）。#432 起这一栏可以带环境变量前缀（headless_env.go），
+	// 整栏（前缀 + 命令）一起算，所以从 128 放宽到 256。
+	MaxHeadlessBinRunes = 256
 	// DefaultHeadlessBin 是没填可执行文件时用的命令名。
 	DefaultHeadlessBin = "agent"
 )
@@ -131,6 +133,12 @@ type HeadlessRun struct {
 	// 只有 Linux 主机、且 Agent 已升级到带这个功能的版本才有数据；运行要被监视（填了工作流编号）才有曲线。没有新表、没有新列：存进预设的运行配置里，
 	// 旧版本读到不认识的字段会忽略它（回滚无害）。SDK 引擎的采样归垫片，规整时会清掉这个开关。
 	ResourceStats bool `json:"resource_stats,omitempty"`
+	// ExtraArgs 是 CLI 引擎的「额外参数」（#435）：追加在命令里的 CLI 自己的参数，例如 Grok CLI 的 --no-wait-for-background。
+	// 一行文字：用空格隔开，含空格的值用引号包起来；拼命令时每个参数单独放进单引号，所以只是字面量、不是命令（语法与边界见 headless_args.go）。
+	// 位置固定在 --force 之后、--workspace 之前；Hub 自己管的参数（对话来源、模型、权限姿态、目录、输出格式）不能写在这里。
+	// 只有 Linux / macOS 主机的 CLI 引擎支持：Windows 主机与 SDK 引擎在保存或运行时明确拒绝，不会默默忽略。
+	// 没有新表、没有新列：存进预设的运行配置里，旧版本读到不认识的字段会忽略它（回滚无害，只是那条预设会少带这些参数）。
+	ExtraArgs string `json:"extra_args,omitempty"`
 }
 
 // HeadlessOriginEnableAgent 是 HeadlessRun.Origin 的取值：这条预设是会话页「启用 Agent」自动建的。
@@ -239,7 +247,14 @@ func (r HeadlessRun) HasOwnMaxRun() bool { return r.MaxRunMinutes > 0 }
 // 最长运行时间超过平台上限的收进上限（负数留给 validate 拒绝）。
 func (r HeadlessRun) normalize() HeadlessRun {
 	r.Bin = strings.TrimSpace(r.Bin)
+	// 带环境变量前缀的写法规整成「变量=值」之间只隔一个空格；写错的原样留下，交给 validate 报出具体哪里不对。
+	// 没有前缀的写法不经过这里的任何改动（Windows 路径里的空格照旧）。
+	if env, exe, err := SplitHeadlessBin(r.Bin); err == nil && len(env) > 0 {
+		r.Bin = JoinHeadlessBin(env, exe)
+	}
 	r.Model = strings.TrimSpace(r.Model)
+	// 额外参数只去掉首尾空白：引号与参数之间的空格是用户写的语法，原样留着，由 ParseHeadlessExtraArgs 在保存与拼命令时各解析一次。
+	r.ExtraArgs = strings.TrimSpace(r.ExtraArgs)
 	r.Posture = strings.ToLower(strings.TrimSpace(r.Posture))
 	r.WorkflowID = strings.TrimSpace(r.WorkflowID)
 	r.ConversationID = strings.TrimSpace(r.ConversationID)
@@ -271,7 +286,10 @@ func (r HeadlessRun) validate() error {
 		case utf8.RuneCountInString(r.Bin) > MaxHeadlessBinRunes:
 			return fmt.Errorf("%w：可执行文件最长 %d 个字", ErrInvalidLauncher, MaxHeadlessBinRunes)
 		case !ValidHeadlessBin(r.Bin):
-			return fmt.Errorf("%w：可执行文件只能是命令名或路径（Linux / macOS：字母、数字和 _ . / ~ + -；Windows：agent 这样的命令名，或 C:\\…\\agent.cmd 这样的盘符 / UNC 路径，路径里不能有 \" %% ^ & | < > ! * ?），不能是 cd、env、sudo、bash 这类前缀命令，也不能是 cmd、powershell 这类 shell", ErrInvalidLauncher)
+			if _, _, err := SplitHeadlessBin(r.Bin); err != nil {
+				return fmt.Errorf("%w：可执行文件里的环境变量不合法：%v", ErrInvalidLauncher, err)
+			}
+			return fmt.Errorf("%w：可执行文件只能是命令名或路径（Linux / macOS：字母、数字和 _ . / ~ + -；Windows：agent 这样的命令名，或 C:\\…\\agent.cmd 这样的盘符 / UNC 路径，路径里不能有 \" %% ^ & | < > ! * ?），不能是 cd、env、sudo、bash 这类前缀命令，也不能是 cmd、powershell 这类 shell；要带环境变量，写在命令前面，例如 GROK_TITLE_REFRESH=0 agent（仅 Linux / macOS）", ErrInvalidLauncher)
 		}
 	}
 	if r.Model != "" {
@@ -280,6 +298,11 @@ func (r HeadlessRun) validate() error {
 			return fmt.Errorf("%w：模型名最长 %d 个字", ErrInvalidLauncher, MaxHeadlessModelRunes)
 		case !headlessModelRe.MatchString(r.Model):
 			return fmt.Errorf("%w：模型名只能含字母、数字和 . _ : / + -，并以字母或数字开头", ErrInvalidLauncher)
+		}
+	}
+	if r.ExtraArgs != "" {
+		if _, err := ParseHeadlessExtraArgs(r.ExtraArgs); err != nil {
+			return fmt.Errorf("%w：额外参数：%v", ErrInvalidLauncher, err)
 		}
 	}
 	switch r.Posture {

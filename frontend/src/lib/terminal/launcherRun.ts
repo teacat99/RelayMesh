@@ -5,6 +5,9 @@ import { effectiveAfterNew, effectiveSource, hostReadiness } from './launcher'
 /** 平台单次运行的上限（7 天，秒）：预设没设「最长运行时间」时就是它（与服务端 termproto.MaxRunTimeoutSec 一致）。 */
 export const DEFAULT_RUN_LIMIT_SEC = 7 * 24 * 3600
 
+/** 清单里一句话说明（runSummary）最多写多少个字的额外参数；更长的截短。 */
+export const EXTRA_ARGS_SUMMARY_MAX = 40
+
 // 「非交互续聊」预设（#126）的运行呈现：不碰界面的那一部分。
 // 点「运行」由 Hub 经主机的执行通道运行一次 `agent -p --resume …`，没有终端；结果显示在预设清单里：
 // 状态、用时、退出码、最后一条回复，以及「空转退出」（运行成功但智能体没向 RelayMesh 发过任何消息）的提醒。
@@ -232,6 +235,12 @@ export function runSummary(l: Pick<TerminalLauncher, 'run'>): string {
   // SDK 垫片不看 --force / 白名单（SDK 自己没有这套权限姿态），写出来会误导；改写 SDK 专属开关里被改过的那几项（#384）。
   if (sdk) parts.push(...sdkOptionParts(r.sdk))
   else parts.push(r.posture === 'force' ? '放开全部命令（--force）' : '只放行白名单内的操作')
+  // 带了额外参数的写出来（#435）：清单里一眼看出哪些预设给命令加了 CLI 自己的参数；没有就不占位置，过长的截短（完整内容在编辑表单与命令预览里）。
+  const extra = (r.extra_args ?? '').trim()
+  if (extra) {
+    const chars = Array.from(extra)
+    parts.push(`额外参数 ${chars.length > EXTRA_ARGS_SUMMARY_MAX ? chars.slice(0, EXTRA_ARGS_SUMMARY_MAX).join('') + '…' : extra}`)
+  }
   // 设了最长运行时间才写（没设就是 7 天，不是你的选择，不占位置）。
   const limit = runLimitText((r.max_run_minutes ?? 0) * 60)
   if (limit) parts.push(`最长运行 ${limit}`)

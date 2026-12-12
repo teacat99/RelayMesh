@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -513,6 +514,8 @@ type fakeAgent struct {
 	// wire 统计这条 Agent→Hub 连接在 socket 上实际传输的字节数；ext 是握手响应里协商出的扩展（compress_test.go 用）。
 	wire *wireCount
 	ext  string
+	// pings 是这条连接上收到的 Hub 心跳（WebSocket ping）个数：验证 Hub 对不同平台的主机按各自的间隔发心跳（#433）。
+	pings *atomic.Int64
 
 	mu         sync.Mutex
 	sessions   map[string]*fakeSession
@@ -586,9 +589,12 @@ func (e *testEnv) browserURL() string {
 func (e *testEnv) dialAgent(priv ed25519.PrivateKey, meta termproto.Meta, header http.Header) (*fakeAgent, *http.Response, error) {
 	e.t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
+	pings := new(atomic.Int64)
 	dopts := &websocket.DialOptions{
 		Subprotocols: []string{termproto.SubprotocolAgent},
 		HTTPHeader:   header,
+		// 数一下收到的心跳；返回 true = 照常回 pong，不改变连接的行为。
+		OnPingReceived: func(context.Context, []byte) bool { pings.Add(1); return true },
 	}
 	var wire *wireCount
 	if !e.useTLS { // TLS 场景由其它用例单独处理证书；这里只在明文连接上统计字节
@@ -607,7 +613,7 @@ func (e *testEnv) dialAgent(priv ed25519.PrivateKey, meta termproto.Meta, header
 	pub := priv.Public().(ed25519.PublicKey)
 	a := &fakeAgent{
 		t: e.t, env: e, priv: priv, pub: pub, code: termproto.MachineCode(pub),
-		wire: wire, ext: resp.Header.Get("Sec-WebSocket-Extensions"),
+		wire: wire, ext: resp.Header.Get("Sec-WebSocket-Extensions"), pings: pings,
 		ws: ws, ctx: ctx, cancel: cancel,
 		sessions: map[string]*fakeSession{},
 		chans:    map[uint32]*fakeChan{},

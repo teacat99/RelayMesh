@@ -82,6 +82,9 @@ type PrefsLimits struct {
 	// LauncherRunMaxMinutes 是预设「最长运行时间」（#141）的上限，也是没填时的默认值（分钟）：平台单次运行上限 7 天；下限固定 1 分钟。
 	// 旧版 Hub 没有这一项——界面据此决定要不要显示这个输入框。
 	LauncherRunMaxMinutes int `json:"launcher_run_max_minutes"`
+	// LauncherRunExtraArgsMax 是预设「额外参数」（#435）整行的最大长度（按字符数）。旧版 Hub 没有这一项——界面据此决定要不要显示这个输入框：
+	// 旧版 Hub 保存预设时会悄悄丢掉它不认识的 extra_args 字段，所以不认识就不给填，免得人以为存下了。
+	LauncherRunExtraArgsMax int `json:"launcher_run_extra_args_max"`
 	// 「智能体发起的运行」四项频率限额的取值范围（#385；间隔以秒计）。没有「不限」这一档，所以下限都大于 0。
 	// 旧版 Hub 没有这几项——界面据此判断这台 Hub 认不认识这一小节。
 	AgentRunConcurrentMin int `json:"agent_run_concurrent_min"`
@@ -160,6 +163,7 @@ func (h *Hub) prefsView(ctx context.Context) *PrefsView {
 			LauncherRunPromptDefault:    sessionprompt.OneLine(sessionprompt.Builtin(sessionprompt.KindResume, true)),
 			LauncherRunNewPromptDefault: sessionprompt.OneLine(sessionprompt.Builtin(sessionprompt.KindNew, true)),
 			LauncherRunMaxMinutes:       store.MaxHeadlessRunMinutes,
+			LauncherRunExtraArgsMax:     store.MaxHeadlessExtraArgsRunes,
 			AgentRunConcurrentMin:       store.MinAgentRunConcurrent, AgentRunConcurrentMax: store.MaxAgentRunConcurrent,
 			AgentRunPerHourMin: store.MinAgentRunPerHour, AgentRunPerHourMax: store.MaxAgentRunPerHour,
 			AgentRunPerDayMin: store.MinAgentRunPerDay, AgentRunPerDayMax: store.MaxAgentRunPerDay,

@@ -487,6 +487,12 @@ func TestConvFromRunCommand(t *testing.T) {
 		"":                                                                     "",
 		redactSecrets("agent -p --resume " + uuid + " --workspace /w 'x'"):     uuid, // 脱敏不会动对话编号
 		"agent -p --resume [REDACTED] --workspace /w":                          "",
+		// #432：命令最前面可以有 `变量='值'` 前缀，值里允许有 - 与 =；它里面的 --resume 既不会被当成对话编号，也不会抢在真正的 --resume 前面。
+		"GROK_TITLE_REFRESH='0' agent -p --resume chat-9 --trust":   "chat-9",
+		"X='--resume=spoof' agent -p --resume chat-9 --trust":       "chat-9",
+		"X='--resume=spoof' agent -p --approve-mcps --trust":        "",
+		"A='1' X='--resume=spoof' /opt/agent -p --continue --trust": "",
+		"--resume chat-9": "chat-9", // 命令开头就是 --resume（旧的写法）仍然认
 	} {
 		if got := convFromRunCommand(in); got != want {
 			t.Errorf("convFromRunCommand(%q) = %q, want %q", in, got, want)

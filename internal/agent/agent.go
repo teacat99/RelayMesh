@@ -128,6 +128,9 @@ type Options struct {
 	MaxBackoff    time.Duration
 	SlowRetry     time.Duration
 	DisabledRetry time.Duration
+	// StableAfter 是「一条握手成功的连接活过多久才算稳定」（零值取 1 分钟）：只有稳定过的连接断开，退避才清零、回到 MinBackoff；
+	// 握手成功却很快就断（弱信号、要认证的 Wi-Fi、中间设备掐连接）会接着按指数退避，不会以 MinBackoff 的节奏一遍遍重新握手（#433）。
+	StableAfter time.Duration
 	// Jitter 给等待时间加抖动；默认 ±20%。
 	Jitter func(time.Duration) time.Duration
 }
@@ -195,6 +198,9 @@ func New(opts Options) (*Agent, error) {
 		// 管理员重新启用后，主机要等 Agent 下一次重试才会上线：间隔太长会让「启用」看起来没有生效。
 		// 被停用期间的每次重试只是一次握手（不入审计、不占会话），一分钟一次的成本可以忽略。
 		opts.DisabledRetry = time.Minute
+	}
+	if opts.StableAfter <= 0 {
+		opts.StableAfter = time.Minute
 	}
 	if opts.Jitter == nil {
 		opts.Jitter = func(d time.Duration) time.Duration {
@@ -392,7 +398,7 @@ func (a *Agent) run(ctx context.Context) error {
 		if ctx.Err() != nil {
 			break
 		}
-		if res.welcomed {
+		if a.resetsBackoff(res) {
 			attempt = 0
 		}
 		delay := a.retryDelay(res, &attempt)
@@ -438,7 +444,9 @@ type connResult struct {
 	code     websocket.StatusCode // 对端关闭码；没有则为 0
 	err      error
 	welcomed bool // 握手已完成（收到 welcome）
-	reason   string
+	// lived 是握手完成之后这条连接活了多久；只有 welcomed 时有意义（没握手成功的连接没有「活过」一说）。
+	lived  time.Duration
+	reason string
 	// reconnect 表示这次断开是 Agent 自己决定的（不是故障），应马上重连而不是按故障退避。
 	reconnect bool
 }
@@ -512,6 +520,7 @@ func (a *Agent) connectOnce(ctx context.Context) connResult {
 		return *res
 	}
 
+	welcomedAt := time.Now() // 「活了多久」从握手完成算起（见 connResult.lived）
 	enabled := w.Status == termproto.WelcomeEnabled
 	l := newRelay(lctx, ws, a.src, enabled, a.logf)
 	l.setRecords(a.recordSource())
@@ -604,9 +613,9 @@ func (a *Agent) connectOnce(ctx context.Context) connResult {
 		lcancel()
 		closeQuietly(ws, websocket.StatusNormalClosure, "")
 		if a.regate.Swap(false) {
-			return connResult{welcomed: true, reconnect: true, reason: "本机的开关（允许从 Web 升级 / 自动升级 / GUI 唤醒）变了，重新连接以告知服务端"}
+			return connResult{welcomed: true, reconnect: true, lived: time.Since(welcomedAt), reason: "本机的开关（允许从 Web 升级 / 自动升级 / GUI 唤醒）变了，重新连接以告知服务端"}
 		}
-		return connResult{code: normalizeCode(code), err: serveErr, welcomed: true}
+		return connResult{code: normalizeCode(code), err: serveErr, welcomed: true, lived: time.Since(welcomedAt)}
 	case <-ctx.Done():
 		// 优雅退出：告知对端，随后关闭（带关闭握手，最长等待 5 秒）。
 		_ = l.sendJSON(termproto.Bye{T: termproto.TBye, Reason: "agent shutting down"})
@@ -732,6 +741,15 @@ func classifyDialError(resp *http.Response, err error) connResult {
 		res.reason = "服务端没有终端入口（版本过低，或地址不是 RelayMesh 服务端）"
 	}
 	return res
+}
+
+// resetsBackoff 判断这次连接结束之后，重连的指数退避要不要清零。
+//
+// 清零只发生在「网络确实是好的」时：握手成功的连接活过了 StableAfter，或者断开是 Agent 自己决定的（开关变了要重新握手，不是故障）。
+// 握手成功却很快就断的连接不清零：弱信号、要认证的 Wi-Fi、中间设备掐连接都是这个样子，
+// 清零会让它们永远以 MinBackoff（约 1 秒）的节奏重试，每一轮都是一次完整的 DNS + TCP + TLS + WebSocket 握手（#433）。
+func (a *Agent) resetsBackoff(res connResult) bool {
+	return res.welcomed && (res.reconnect || res.lived >= a.opts.StableAfter)
 }
 
 // retryDelay 按失败类型决定下次重试前的等待时间。

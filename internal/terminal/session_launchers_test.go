@@ -214,11 +214,17 @@ func TestSessionLaunchersIssuesMatchWhatRunWouldRefuse(t *testing.T) {
 // 预览里的命令就是点「运行」之后真正下发给主机的那一行。
 func TestSessionLaunchersPreviewIsWhatRunSubmits(t *testing.T) {
 	f := sessionFixture(t)
-	f.saveLauncherAt(t, "p1", "续聊", f.a.code, "/work/app", map[string]any{"workflow_id": sessWF, "model": "m1", "posture": "force"})
+	// 预设带额外参数（#435）：预览与真正下发的命令也必须一字不差，参数落在 --force 之后、--workspace 之前。
+	f.saveLauncherAt(t, "p1", "续聊", f.a.code, "/work/app", map[string]any{
+		"workflow_id": sessWF, "model": "m1", "posture": "force", "extra_args": "--no-wait-for-background --rules 'be brief'",
+	})
 	f.completeWith(launcherResultOut)
 	v := f.sessionLaunchers(t, sessWF)
 	if len(v.Presets) != 1 || !v.Presets[0].CanRun {
 		t.Fatalf("应有一个可运行的对应预设: %+v", v)
+	}
+	if !strings.Contains(v.Presets[0].Command, " --force --no-wait-for-background --rules 'be brief' --workspace '/work/app' ") {
+		t.Fatalf("额外参数应在 --force 之后、--workspace 之前: %s", v.Presets[0].Command)
 	}
 	plan, err := f.runLauncher("p1")
 	if err != nil {

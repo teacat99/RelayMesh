@@ -54,6 +54,10 @@ func TestLaunchersDefaultToEmptyAndStatusCarriesLimits(t *testing.T) {
 	if lim["launcher_run_max_minutes"] != float64(store.MaxHeadlessRunMinutes) {
 		t.Fatalf("应带预设最长运行时间的上限: %v", lim["launcher_run_max_minutes"])
 	}
+	// 「额外参数」的整行上限（#435）：界面据此显示输入框；旧版 Hub 没有它，也就不给填（旧版保存时会悄悄丢掉这个字段）。
+	if lim["launcher_run_extra_args_max"] != float64(store.MaxHeadlessExtraArgsRunes) {
+		t.Fatalf("应带预设额外参数的整行上限: %v", lim["launcher_run_extra_args_max"])
+	}
 }
 
 func TestLauncherSaveNeedsUnlockAndNeverAuditsThePrompt(t *testing.T) {

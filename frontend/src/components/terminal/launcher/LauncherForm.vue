@@ -4,7 +4,20 @@ import { useDebounceFn } from '@vueuse/core'
 import { Cpu, History, Loader2, Pin, Play, Sparkles, SquareTerminal } from 'lucide-vue-next'
 import Button from '../../ui/button/Button.vue'
 import WakePreview from '../../feedback/WakePreview.vue'
-import type { HostView, LauncherAfterNew, LauncherEngine, LauncherSource, SdkKeySource, SdkMcp, SdkMode, TerminalLauncher } from '../../../api/terminal'
+import { terminalApi, toApiError } from '../../../api/terminal'
+import type {
+  HostView,
+  LauncherAfterNew,
+  LauncherCommandPreview,
+  LauncherEngine,
+  LauncherPreviewRequest,
+  LauncherRun,
+  LauncherSource,
+  SdkKeySource,
+  SdkMcp,
+  SdkMode,
+  TerminalLauncher,
+} from '../../../api/terminal'
 import { wakePromptsApi, type WakeSessionInfo } from '../../../api/wakePrompts'
 import { hostTitle, runLimitText, shortCode } from '../../../lib/terminal/format'
 import { wakeLayerHint, wakeLayerLabel, wakeSessionNote } from '../../../lib/wakePrompts'
@@ -29,6 +42,8 @@ import {
   SDK_PARAMS_MAX,
   SDK_RSS_DEFAULT_MB,
   SDK_RSS_MIN_MB,
+  WIN_BIN_ENV_PREFIX_MSG,
+  WIN_EXTRA_ARGS_MSG,
   charCount,
   collapseSpaces,
   dirAdvice,
@@ -36,6 +51,7 @@ import {
   draftEngine,
   draftSource,
   hasErrors,
+  headlessBinHasEnvPrefix,
   hostPlatformOf,
   hostReadiness,
   isMacHost,
@@ -46,6 +62,7 @@ import {
   sdkMcpHint as sdkMcpHintFor,
   setDraftEngine,
   toLauncher,
+  toRun,
   validateDraft,
   type DraftField,
   type LauncherDraft,
@@ -87,7 +104,7 @@ watch(
 )
 
 const touched = reactive<Record<DraftField, boolean>>({
-  name: false, host: false, dir: false, bin: false, model: false, workflow: false, conversation: false, prompt: false, maxRun: false,
+  name: false, host: false, dir: false, bin: false, extraArgs: false, model: false, workflow: false, conversation: false, prompt: false, maxRun: false,
   autoResumeOk: false, sdkName: false, sdkParams: false, sdkRss: false,
 })
 const submitted = ref(false)
@@ -253,8 +270,75 @@ const sdkMcpHint = computed(() => sdkMcpHintFor(form.run?.sdk?.mcp, sdkSettingsO
 const sdkParamsCount = computed(() => parseSdkParams(form.run?.sdk?.params).length)
 const sdkNameCount = computed(() => charCount((form.run?.sdk?.name ?? '').trim()))
 
-const errors = computed(() => validateDraft(form, { limits: props.limits, others: props.others }))
+// ---------- 命令预览（#435） ----------
+// 服务端按表单里填的主机、目录与运行选项拼出「点运行时会执行的那一行命令」：与真正的运行共用同一套校验与拼装，
+// 所以额外参数落在命令的哪个位置、被怎么加了引号、写错了什么，这里看到的就是运行时的样子（预览不会和实际命令各拼一份）。
+// 只读：不产生运行记录、不碰主机，登录即可。只发影响命令的那几项（提示词、续跑、时限这些改动不会触发重新计算）。
+const cmdPreview = ref<LauncherCommandPreview | null>(null)
+const cmdPreviewKey = ref('') // 这份预览是按哪份请求算出来的：和当前草稿的请求对不上就是过期的
+const cmdPreviewLoading = ref(false)
+const cmdPreviewFailed = ref('')
+const cmdPreviewUnsupported = ref(false) // 旧版 Hub 没有这个接口（404）：整块不显示
+let cmdPreviewSeq = 0
+
+const previewRequest = computed<LauncherPreviewRequest>(() => {
+  const t = toRun(form.run)
+  const run: LauncherRun = { posture: t.posture, source: t.source }
+  if (t.engine) run.engine = t.engine
+  if (t.bin) run.bin = t.bin
+  if (t.model) run.model = t.model
+  if (t.conversation_id) run.conversation_id = t.conversation_id
+  if (t.extra_args) run.extra_args = t.extra_args
+  return { host: form.host.trim(), dir: form.dir.trim(), run }
+})
+const previewKey = computed(() => JSON.stringify(previewRequest.value))
+
+async function loadCmdPreview() {
+  const mine = ++cmdPreviewSeq
+  const req = previewRequest.value
+  const key = previewKey.value
+  cmdPreviewLoading.value = true
+  try {
+    const res = await terminalApi.launcherPreview(req)
+    if (mine !== cmdPreviewSeq) return // 又改了选项：这次的结果已经过期
+    cmdPreview.value = res.preview
+    cmdPreviewKey.value = key
+    cmdPreviewFailed.value = ''
+  } catch (e) {
+    if (mine !== cmdPreviewSeq) return
+    const err = toApiError(e)
+    if (err.status === 404) cmdPreviewUnsupported.value = true
+    else cmdPreviewFailed.value = err.message
+  } finally {
+    if (mine === cmdPreviewSeq) cmdPreviewLoading.value = false
+  }
+}
+const loadCmdPreviewSoon = useDebounceFn(() => void loadCmdPreview(), 350)
+watch(previewKey, () => {
+  if (!cmdPreviewUnsupported.value) void loadCmdPreviewSoon()
+})
+onMounted(() => void loadCmdPreview())
+onBeforeUnmount(() => {
+  cmdPreviewSeq++
+})
+// 预览只有对得上当前草稿才算数：刚改完、预览还没回来的那一小段时间，旧结果里的 args_error 不能挂在新内容下面（命令本身先留着，免得每敲一个字闪一下，只是淡一点）。
+const freshPreview = computed(() => (cmdPreview.value && cmdPreviewKey.value === previewKey.value ? cmdPreview.value : null))
+
+const errors = computed(() => {
+  const e = validateDraft(form, { limits: props.limits, others: props.others })
+  // 可执行文件前面的环境变量前缀（#432）只有 Linux / macOS 主机认：选了 Windows 主机就在保存前提示（保存时服务端不看主机系统，运行时才会拒绝）。
+  if (!e.bin && hostIsWindows.value && headlessBinHasEnvPrefix(form.run.bin.trim())) e.bin = WIN_BIN_ENV_PREFIX_MSG
+  // 额外参数（#435）：Windows 主机同样在保存前提示；写法上的问题（拆不开、写了 Hub 自己拼进命令的参数……）由服务端的预览说明，
+  // 预览对得上当前草稿才算数——没对上（刚改完、预览没回来、接口不可用）时，保存由服务端再校验一次，原因就地显示在表单下方。
+  if (!e.extraArgs && form.run.extraArgs?.trim()) {
+    if (hostIsWindows.value) e.extraArgs = WIN_EXTRA_ARGS_MSG
+    else if (freshPreview.value?.args_error) e.extraArgs = freshPreview.value.args_error
+  }
+  return e
+})
 const shown = (f: DraftField) => (touched[f] || submitted.value ? errors.value[f] : undefined)
+// 额外参数的错误随时可见（不等离开输入框）：它们要么是预览在人打字停下来之后给的实时反馈，要么是换了引擎 / 主机之后冒出来的冲突；没写内容就没有错误。
+const extraArgsError = computed(() => errors.value.extraArgs)
 
 const hostOptions = computed(() => launcherHosts(props.hosts))
 // 预设里的主机现在不在可选列表里（离线不算，被删除 / 停用 / 是 SSH 主机才算）：保留一个只读的选项，免得下拉框显示成空白、保存时悄悄换了主机。
@@ -274,6 +358,7 @@ const runWorkflowInput = ref<HTMLInputElement | null>(null)
 const runConversationInput = ref<HTMLInputElement | null>(null)
 const runModelInput = ref<HTMLInputElement | null>(null)
 const runBinInput = ref<HTMLInputElement | null>(null)
+const runExtraArgsInput = ref<HTMLInputElement | null>(null)
 const runPromptInput = ref<HTMLTextAreaElement | null>(null)
 const runMaxRunInput = ref<HTMLInputElement | null>(null)
 const runAutoResumeOkInput = ref<HTMLInputElement | null>(null)
@@ -288,6 +373,7 @@ const fieldRefs: Record<DraftField, () => HTMLElement | null> = {
   conversation: () => runConversationInput.value,
   model: () => runModelInput.value,
   bin: () => runBinInput.value,
+  extraArgs: () => runExtraArgsInput.value,
   prompt: () => runPromptInput.value,
   maxRun: () => runMaxRunInput.value,
   autoResumeOk: () => runAutoResumeOkInput.value,
@@ -306,7 +392,7 @@ function submit(thenStart: boolean) {
   submitted.value = true
   const e = errors.value
   if (hasErrors(e)) {
-    const order: DraftField[] = ['name', 'host', 'dir', 'workflow', 'conversation', 'model', 'sdkParams', 'sdkName', 'sdkRss', 'maxRun', 'autoResumeOk', 'bin', 'prompt']
+    const order: DraftField[] = ['name', 'host', 'dir', 'workflow', 'conversation', 'model', 'sdkParams', 'sdkName', 'sdkRss', 'maxRun', 'autoResumeOk', 'bin', 'extraArgs', 'prompt']
     const first = order.find(f => e[f])
     if (first) fieldRefs[first]()?.focus()
     return
@@ -319,6 +405,7 @@ const fieldClass =
 const border = (f: DraftField) => (shown(f) ? 'border-destructive' : 'border-border/80')
 
 const nameCount = computed(() => charCount(form.name))
+const extraArgsCount = computed(() => charCount((form.run.extraArgs ?? '').trim()))
 </script>
 
 <template>
@@ -946,7 +1033,7 @@ const nameCount = computed(() => charCount(form.name))
           :placeholder="isSdk ? SDK_DEFAULT_BIN : 'agent'"
           :disabled="saving"
           :aria-invalid="!!shown('bin')"
-          :class="[fieldClass, border('bin'), 'h-8 w-60 font-mono']"
+          :class="[fieldClass, border('bin'), 'h-8 w-full max-w-md font-mono']"
           data-testid="run-bin"
           @blur="touched.bin = true"
         />
@@ -954,18 +1041,92 @@ const nameCount = computed(() => charCount(form.name))
         <span v-else-if="isSdk" class="block text-[11px] leading-relaxed text-muted-foreground" data-testid="run-bin-help-sdk">
           垫片的路径；留空是 <code class="font-mono">{{ SDK_DEFAULT_BIN }}</code>（垫片的约定位置，<code class="font-mono">~</code> 由主机的登录 shell 展开）。垫片不在那里时填完整路径。
           运行时由登录 shell（bash）执行，只读 <code class="font-mono">.bash_profile</code> / <code class="font-mono">.profile</code>，不读 <code class="font-mono">.zshrc</code>。
+          这个引擎的可执行文件不能带环境变量前缀；要给垫片设环境变量，请写进主机的 <code class="font-mono">~/.profile</code>
+          （主机上有 <code class="font-mono">~/.bash_profile</code> 时写在那里）。
         </span>
         <span v-else-if="hostIsWindows" class="block text-[11px] leading-relaxed text-muted-foreground" data-testid="run-bin-help-win">
           命令名或路径；留空是 <code class="font-mono">agent</code>，旧版叫 <code class="font-mono">cursor-agent</code>，按那台主机上装的写。
           运行时由 PowerShell 执行，按 <code class="font-mono">PATH</code> 找命令；找不到时这里写完整路径，例如 <code class="font-mono">C:\tools\agent.cmd</code>
           （不能是 cmd、powershell 这类 shell，路径里不能有 <code class="font-mono">" % ^ &amp; | &lt; &gt; ! * ?</code>）。
+          Windows 主机不支持在命令前面加环境变量；要给命令设环境变量，请在那台主机的系统环境变量里设置。
         </span>
-        <span v-else class="block text-[11px] leading-relaxed text-muted-foreground">
+        <span v-else class="block text-[11px] leading-relaxed text-muted-foreground" data-testid="run-bin-help">
           命令名或路径；留空是 <code class="font-mono">agent</code>，旧版叫 <code class="font-mono">cursor-agent</code>，按那台主机上装的写。
           运行时由登录 shell（bash）执行，只读 <code class="font-mono">.bash_profile</code> / <code class="font-mono">.profile</code>，不读 <code class="font-mono">.zshrc</code>：
           {{ hostIsMac ? 'macOS 上' : '' }}找不到命令时，这里写完整路径，例如 <code class="font-mono">~/.local/bin/agent</code>。
+          <span class="mt-1 block" data-testid="run-bin-env-note">
+            要给命令带环境变量，写在命令前面：<code class="font-mono">变量=值 命令</code>，多个用空格隔开，例如
+            <code class="font-mono">GROK_TITLE_REFRESH=0 grok</code>。如果发现 Grok CLI 被额外扣次数，就在这里加上 <code class="font-mono">GROK_TITLE_REFRESH=0</code>。
+            值里只能有字母、数字和 <code class="font-mono">_ . , : / @ % + = -</code>，会出现在运行记录和命令预览里，不要放密钥。
+            也可以改主机登录 shell 的启动文件：在主机的 <code class="font-mono">~/.profile</code> 里加一行
+            <code class="font-mono">export GROK_TITLE_REFRESH=0</code>（主机上有 <code class="font-mono">~/.bash_profile</code> 时写在那里，登录 shell 只读它），
+            这个用户在这台主机上经 Hub 运行的所有命令都生效，下一次运行立即生效。
+          </span>
         </span>
       </label>
+
+      <!-- 额外参数（#435）：追加在命令里的 CLI 自己的参数，Hub 不解释它们。旧版 Hub 会悄悄丢掉它不认识的字段，所以认得（下发了上限）才显示；
+           SDK 引擎的命令行由 Hub 固定拼出，用不了——平时藏起来，但已经写了内容时留着并报错（不悄悄丢掉用户写的东西） -->
+      <div v-if="limits.runExtraArgs > 0 && (!isSdk || form.run.extraArgs?.trim())" class="space-y-1" data-testid="run-extra-args-field">
+        <div class="flex items-center justify-between text-[11px] font-medium text-foreground">
+          <label for="run-extra-args">额外参数（可选）</label>
+          <span class="font-mono font-normal" :class="extraArgsCount > limits.runExtraArgs ? 'text-destructive' : 'text-muted-foreground'">{{ extraArgsCount }}/{{ limits.runExtraArgs }}</span>
+        </div>
+        <input
+          id="run-extra-args"
+          ref="runExtraArgsInput"
+          v-model="form.run.extraArgs"
+          type="text"
+          autocomplete="off"
+          spellcheck="false"
+          placeholder="例如：--no-wait-for-background"
+          :disabled="saving"
+          :aria-invalid="!!extraArgsError"
+          :class="[fieldClass, extraArgsError ? 'border-destructive' : 'border-border/80', 'h-8 w-full font-mono']"
+          data-testid="run-extra-args"
+          @blur="touched.extraArgs = true"
+        />
+        <span v-if="extraArgsError" class="block text-[11px] leading-relaxed text-destructive" role="alert" data-testid="run-error-extraargs">{{ extraArgsError }}</span>
+        <span class="block text-[11px] leading-relaxed text-muted-foreground" data-testid="run-extra-args-help">
+          追加在命令里的 CLI 自己的参数，例如 <code class="font-mono">--no-wait-for-background</code>；用空格隔开，值里有空格就用单引号或双引号包起来（只有引号分组，没有转义和变量展开）。
+          Hub 不解释这些参数，只保证它们原样、一个一个地交给命令，所以 CLI 升级后新增的参数也能直接用。
+          Hub 自己拼进命令的参数不能写在这里：对话来源、模型、权限姿态、目录请用上面的选项
+          （<code class="font-mono">-p</code>、<code class="font-mono">--resume</code>、<code class="font-mono">--continue</code>、<code class="font-mono">--model</code>、<code class="font-mono">--force</code>、<code class="font-mono">--workspace</code>、<code class="font-mono">--output-format</code> 等会被拒绝）。
+          只对 Cursor CLI 引擎、Linux / macOS 主机有效（Cursor SDK 引擎与 Windows 主机不支持）；会出现在运行记录和命令预览里，不要放密钥。
+        </span>
+      </div>
+
+      <!-- 命令预览（#435）：服务端按上面的选项拼出点「运行」时会执行的那一行命令，与真正的运行共用同一套校验与拼装；只读，不会运行任何东西。
+           旧版 Hub 没有这个接口（404）时整块不显示 -->
+      <div v-if="!cmdPreviewUnsupported" class="space-y-1" :class="freshPreview ? '' : 'opacity-60'" :data-fresh="freshPreview ? 'true' : 'false'" data-testid="run-command-preview">
+        <div class="flex items-center justify-between text-[11px] font-medium text-foreground">
+          <span>命令预览<span v-if="cmdPreview?.windows" class="ml-1 font-normal text-muted-foreground">（Windows 主机：PowerShell 写法）</span></span>
+          <Loader2 v-if="cmdPreviewLoading" class="size-3 animate-spin text-muted-foreground" aria-hidden="true" data-testid="run-command-preview-loading" />
+        </div>
+        <!-- 预览框的高度先预留出来（够放 4 行命令）：预览是改完选项 350 ms 之后才回来的，回来时「还拼不出」换成一整段命令，
+             要是框的高度跟着变，下面的「保存」就会在这一刻往下跳——刚填完就去点它的人（和 e2e）正好点在跳走之前的位置上，什么也没点到 -->
+        <div class="max-h-40 min-h-[5.5rem] overflow-auto rounded-sm border border-border/60 bg-background/60 p-2" data-testid="run-command-preview-box">
+          <pre
+            v-if="cmdPreview?.command"
+            class="whitespace-pre-wrap break-all font-mono text-[10px] leading-relaxed text-foreground/90"
+            data-testid="run-command-preview-command"
+          >{{ cmdPreview.command }}</pre>
+          <p v-else-if="cmdPreview?.problems?.length" class="text-[11px] leading-relaxed text-muted-foreground" data-testid="run-command-preview-problems">
+            还拼不出完整的命令：{{ cmdPreview.problems.join('；') }}
+          </p>
+        </div>
+        <p v-if="cmdPreview?.note" class="text-[11px] leading-relaxed text-muted-foreground" data-testid="run-command-preview-note">{{ cmdPreview.note }}</p>
+        <p v-if="cmdPreview?.args?.length" class="flex flex-wrap items-center gap-1 text-[11px] text-muted-foreground" data-testid="run-command-preview-args">
+          额外参数拆成 {{ cmdPreview.args.length }} 个：
+          <code v-for="(a, i) in cmdPreview.args" :key="i" class="max-w-full break-all rounded-xs border border-border/60 bg-muted/20 px-1 font-mono text-foreground/90" data-testid="run-command-preview-arg">{{ a }}</code>
+        </p>
+        <p v-if="cmdPreviewFailed" class="text-[11px] leading-relaxed text-amber-700 dark:text-amber-400" role="status" data-testid="run-command-preview-failed">
+          命令预览暂时拿不到：{{ cmdPreviewFailed }}（不影响保存，保存时服务端会再校验一次）
+        </p>
+        <span class="block text-[11px] leading-relaxed text-muted-foreground">
+          提示词用 <code class="font-mono">&lt;提示词&gt;</code> 占位；「指定会话」没固定对话编号时，编号运行时才从工作流里取，用 <code class="font-mono">&lt;对话编号&gt;</code> 占位。
+        </span>
+      </div>
     </section>
 
     <p v-if="serverError" class="rounded-sm border border-destructive/40 bg-destructive/5 px-2.5 py-1.5 text-xs leading-relaxed text-destructive" role="alert" data-testid="launcher-error-server">

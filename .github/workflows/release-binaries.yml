@@ -89,7 +89,7 @@ jobs:
           # Release 说明取自 CHANGELOG.md 里与标签同版本号的那一节：从「## [X.Y.Z]」之后，
           # 到下一个「## [」或文末的链接引用块（「[X.Y.Z]: https://…」）之前。
           # 预发布标签（版本号带 -，如 v2.0.0-rc.1）没有自己的小节时取「## [Unreleased]」（预览版发布的就是尚未定版的那一批变化），
-          # 并在最前面加两行预发布提示（scripts/test-release-notes.sh 逐字节比对：提示之后的正文 == scripts/release-notes.sh 的输出）。
+          # 并在最前面加两行预发布提示。
           # 取不到（没有这一节、手动触发）就留空，下一步退回自动生成的说明，不会挡住发布。
           VERSION="${GITHUB_REF_NAME#v}"
           PRERELEASE=false
@@ -119,7 +119,7 @@ jobs:
             mv release-notes.tmp release-notes.md
           fi
           # GitHub Release 的正文最多 125,000 个字符，超出会让下一步以 422 失败（同一步里的程序也传不上去）。
-          # 发布前 scripts/release-notes.sh --check 会把上限卡在 110,000 并让发布门禁变红；这里是最后一道保险：
+          # 发布前的检查会把上限卡在 110,000；这里是最后一道保险：
           # 真超了（> 120,000）就退回「预发布提示（如有）+ 指向 CHANGELOG.md 的链接」，不让发布挡死。
           if [ "$(LC_ALL=C.UTF-8 wc -m < release-notes.md | tr -d '[:space:]')" -gt 120000 ]; then
             echo "::warning::CHANGELOG.md 的 [${KEY}] 小节超过 120,000 个字符，放不进 Release 正文：改为只放指向 CHANGELOG.md 的链接。"
@@ -245,6 +245,9 @@ jobs:
           # 签名与复核只用上面 sdkmanager 装的那一版 build-tools：运行器预装了好几个更新的版本，脚本默认「取最新」，
           # 会用上本机从没试过的那一版（v2.3.0-rc.1 就因为它的 apksigner 换了输出写法而在这里失败）
           RM_ANDROID_BUILD_TOOLS: '34.0.0'
+          # 依赖源（Maven Central 等）对运行器的共享出口 IP 限流（HTTP 429）时，Gradle 会在配置阶段失败（v2.3.1 的这个作业就红过一次，重跑即过）：
+          # 构建脚本只在失败摘要像限流 / 网络抖动时重试，最多 2 次（分别等 2、4 分钟）；编译错误、测试失败、依赖不存在这类真问题不重试
+          RM_GRADLE_RETRIES: '2'
         run: |
           set -euo pipefail
           # 标签构建：App 与里面的 Agent 都报标签版本（与其他二进制的 main.version 同一写法）；手动触发时用脚本默认的 dev-日期-提交
