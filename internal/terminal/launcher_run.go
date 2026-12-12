@@ -270,7 +270,7 @@ func (g *guardService) inspectLauncherPrefer(ctx context.Context, p store.Termin
 		}).Text
 		hc := headlessCmd{
 			Bin: run.EffectiveBin(), ChatID: conv, New: in.newConv, Continue: in.cont, Dir: strings.TrimSpace(p.Dir), Posture: run.EffectivePosture(),
-			Prompt: prompt, Model: run.Model, Windows: in.windows, SDK: sdkOptionsOf(run),
+			Prompt: prompt, Model: run.Model, Windows: in.windows, SDK: sdkOptionsOf(run), ExtraArgs: run.ExtraArgs,
 		}
 		if keyHub != "" {
 			hc.KeyTicket, hc.KeyURL = sdkKeyPreviewTicket, keyHub
@@ -1022,7 +1022,7 @@ func (h *Hub) handleLauncherRun(c *gin.Context) {
 	}
 	h.audit.record(ctx, auditEvent{
 		Event: EvLauncherRun, Actor: subjectOf(c), IP: c.ClientIP(), MachineCode: preset.Host, RunID: plan.RunID,
-		Detail: launcherRunDetail(preset.ID, plan.Posture, plan.Engine, plan.KeyHub, ""),
+		Detail: launcherRunDetail(preset.ID, plan.Posture, plan.Engine, plan.KeyHub, extraArgsAudit(preset.Run)),
 	})
 	c.JSON(http.StatusOK, gin.H{"run": plan})
 }

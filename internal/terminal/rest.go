@@ -47,6 +47,7 @@ func (h *Hub) Mount(engine *gin.Engine) {
 		login.GET("/launchers/:id/curve", h.handleLauncherCurve)
 		login.POST("/launchers/runs/:run_id/auto/cancel", h.handleAutoResumeCancel)
 		login.GET("/launchers/for-session", h.handleSessionLaunchers)
+		login.POST("/launchers/preview", h.handleLauncherPreview)
 		login.POST("/session-run/preview", h.handleSessionRunPreview)
 		login.GET("/session-run/status", h.handleSessionRunStatus)
 		login.POST("/session-enable/preview", h.handleSessionEnablePreview)

@@ -22,7 +22,7 @@ import (
 // 预设运行（launcher_run.go）、会话页运行（session_run.go）、项目管理 Agent 运行预设（agent_run.go）、自动续跑（auto_resume.go）都走这里。
 // 它原先与「会话守护的非交互唤醒」（#113）放在一起；守护连同交互式「开终端」预设在 #245 第二期下线，这里只留下共用的部分。
 // 边界不变：复用模型执行的全部闸门（全局开关、主机的「模型访问」、暂停、主机的 auto / approve / readonly 模式），
-// 命令里每个动态部分（对话编号、目录、模型、提示词）都经过校验与单引号包裹。
+// 命令里每个动态部分（对话编号、目录、模型、额外参数、提示词）都经过校验与单引号包裹（额外参数里够朴素的原样写出，见 quoteExtraArg）。
 
 const (
 	// headlessCallerName 是旧记录里的「调用方」名字：会话守护的非交互唤醒（#113）提交的运行用它，守护在 #245 下线后不会再有新的。
@@ -49,6 +49,20 @@ func shellQuote(s string) string {
 // headlessModelRe 是 --model 的值允许的字符；与预设校验（store.HeadlessRun）同一个范围，这里是运行前的第二道关。
 var headlessModelRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,63}$`)
 
+// headlessPlainArgRe 是「写进命令时不用加引号」的额外参数：只含字母、数字和 . _ / : @ + , -（= 不能在开头），
+// 它们在 sh / bash / zsh 里都没有任何特殊含义（没有展开、没有分词、没有重定向），所以 --no-wait-for-background 这样的开关在命令里原样可读。
+// 故意从紧：% ~ # ! ^ { } [ ] * ? 都不在里面（zsh 与交互式 bash 里各有各的含义），一律走单引号。
+var headlessPlainArgRe = regexp.MustCompile(`^[A-Za-z0-9_./:@+,-][A-Za-z0-9_./:=@+,-]*$`)
+
+// quoteExtraArg 把一个额外参数（已由 store.ParseHeadlessExtraArgs 拆好的字面量）变成命令里的一个词：
+// 够朴素就原样写出（命令更好读），其余一律是 shellQuote 的单引号字面量，所以参数里无论写了什么都不会被 shell 解释。
+func quoteExtraArg(a string) string {
+	if headlessPlainArgRe.MatchString(a) {
+		return a
+	}
+	return shellQuote(a)
+}
+
 // headlessCmd 是拼非交互运行命令的全部输入。
 type headlessCmd struct {
 	Bin string
@@ -62,6 +76,9 @@ type headlessCmd struct {
 	Posture  string
 	Prompt   string
 	Model    string // 可空：不带 --model
+	// ExtraArgs 是预设的「额外参数」（#435）：一行文字，拆成参数后每个单独写进命令，位置在 --force 之后、--workspace 之前（见 store.ParseHeadlessExtraArgs）。
+	// 只有 Linux / macOS 主机的 CLI 引擎支持；Windows 主机与 SDK 引擎明确拒绝。空（默认）时命令的每一个字节都与加这个字段之前相同（golden 测试把关）。
+	ExtraArgs string
 	// Windows 为真时按 Windows 主机拼 PowerShell 写法的命令（#178，见 headless_powershell.go）；零值（Linux / macOS）的拼法一个字节都没变。
 	Windows bool
 	// SDK 不为空表示这是 Cursor SDK 引擎的运行（#384）：在命令里 `--output-format stream-json` 之后、提示词之前追加 SDK 专属参数（见 sdkArgs）。
@@ -85,9 +102,19 @@ func (c headlessCmd) build() (string, error) {
 		}
 		return c.buildWindows()
 	}
+	// 可执行文件前面可以带环境变量前缀（#432）：每个值放进单引号，接在命令前面，是 shell 的普通前缀赋值，只对这一条命令生效。
+	// 没有前缀时 env 为空、exe 就是 c.Bin，下面拼出的命令与加这个功能之前逐字节相同（golden 测试把关）。
+	env, exe, envErr := store.SplitHeadlessBin(c.Bin)
+	if envErr != nil {
+		return "", errors.New("可执行文件里的环境变量不合法：" + envErr.Error())
+	}
+	// 额外参数（#435）：保存预设时校验过一次，这里是运行前的第二道关（预设可能是旧版本、手改数据库或别的入口写进来的）。
+	extra, extraErr := store.ParseHeadlessExtraArgs(c.ExtraArgs)
 	switch {
-	case !headlessBinRe.MatchString(c.Bin) || store.IsHeadlessPrefixCmd(c.Bin):
+	case !headlessBinRe.MatchString(exe) || store.IsHeadlessPrefixCmd(exe):
 		return "", errors.New("可执行文件名不合法")
+	case len(env) > 0 && c.SDK != nil:
+		return "", errors.New("Cursor SDK 引擎的可执行文件不能带环境变量前缀")
 	case c.New && c.Continue:
 		return "", errors.New("新开对话与接着最近的对话只能选一个")
 	case (c.New || c.Continue) && c.ChatID != "":
@@ -101,10 +128,18 @@ func (c headlessCmd) build() (string, error) {
 		return "", errors.New("工作目录必须是主机上的绝对路径")
 	case c.Model != "" && !headlessModelRe.MatchString(c.Model):
 		return "", errors.New("模型名不合法")
+	case extraErr != nil:
+		return "", errors.New("额外参数：" + extraErr.Error())
+	case len(extra) > 0 && c.SDK != nil:
+		return "", errors.New("额外参数只用于 Cursor CLI 引擎；Cursor SDK 引擎的命令行由 Hub 固定拼出")
 	case strings.TrimSpace(c.Prompt) == "" || strings.ContainsAny(c.Prompt, "\x00\r\n"):
 		return "", errors.New("唤醒词为空或含换行")
 	}
-	parts := []string{c.Bin, "-p"}
+	parts := make([]string, 0, len(env)+len(extra)+16)
+	for _, e := range env {
+		parts = append(parts, e.Name+"="+shellQuote(e.Value))
+	}
+	parts = append(parts, exe, "-p")
 	switch {
 	case c.Continue:
 		parts = append(parts, "--continue")
@@ -117,6 +152,11 @@ func (c headlessCmd) build() (string, error) {
 	}
 	if c.Posture == store.HeadlessPostureForce {
 		parts = append(parts, "--force")
+	}
+	// 额外参数（#435）接在 Hub 自己的参数之后、--workspace 之前：Hub 自己的 `--output-format stream-json` 仍是命令里出现的第一处，
+	// isSDKCommand、resumeArgRe、continueArgRe 这些读命令文本的识别不受影响（额外参数里不许写它们的字样，store 的校验把关）。
+	for _, a := range extra {
+		parts = append(parts, quoteExtraArg(a))
 	}
 	parts = append(parts, "--workspace", shellQuote(c.Dir), "--output-format", "stream-json")
 	if c.SDK != nil {

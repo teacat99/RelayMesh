@@ -15,7 +15,7 @@
 
 正文内 fenced JSON 描述待审批决策。保存文档时，每张有效的决策卡会同步成一个**确认项**（`Qn`），你在文档页的卡片上直接作答，智能体经收件箱收到答复；`project_docs get` 返回的 `decisions[]` 带 `status` / `confirm_ref` / `answer`，`export` 会在文档末尾追加「决策结果」表。同步规则、L2 不进批量等细节见 [docs/confirm-items.md](confirm-items.md)。
 
-## 在哪里看：项目区与老文档页（#131）
+## 在哪里看：项目区与老文档页
 
 会话页头的「项目」入口（取代原来的「文档」，角标仍是这个工作流的文档篇数）：
 

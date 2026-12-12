@@ -116,6 +116,8 @@ export interface TerminalPrefsLimits {
   launcher_run_new_prompt_default?: string
   /** 预设「最长运行时间」的上限，也是没填时的默认值（分钟）：平台单次运行上限 7 天；旧版 Hub 没有。 */
   launcher_run_max_minutes?: number
+  /** 预设「额外参数」（#435）整行的最大长度（按字符数）；旧版 Hub 没有——界面据此决定要不要显示这个输入框（旧版保存时会悄悄丢掉这个字段，所以不给填）。 */
+  launcher_run_extra_args_max?: number
   /** 「智能体发起的运行」四项频率限额的取值范围（#385）；没有「不限」这一档。旧版 Hub 没有这几项。 */
   agent_run_concurrent_min?: number
   agent_run_concurrent_max?: number
@@ -209,6 +211,42 @@ export interface LauncherRun {
    * 运行要被监视（填了工作流编号）才有曲线。SDK 引擎由垫片采样、没有这个开关（服务端保存时会清掉）。旧版 Hub 不认识它（会忽略）。
    */
   resource_stats?: boolean
+  /**
+   * 额外参数（#435，只对 Cursor CLI 引擎、Linux / macOS 主机有意义）：追加在命令里的 CLI 自己的参数，例如 Grok CLI 的 `--no-wait-for-background`。
+   * 一行文字：用空格隔开的参数，含空格的值用单引号或双引号包起来（没有转义、变量展开与命令替换）；最多 16 个参数、单个 200 个字、整行 1000 个字；
+   * 第一个参数要以 `-` 开头。Hub 自己拼进命令的参数（-p、--resume、--continue、--model、--force、--trust、--approve-mcps、--workspace、--output-format 等）
+   * 有各自的选项，写在这里会被拒绝。Hub 不解释这些参数，只保证它们原样、一个一个地交给命令。
+   * 不带 = 没有额外参数（没有的预设提交内容与存档与以前一个字节不差）。SDK 引擎与 Windows 主机明确拒绝。
+   * 旧版 Hub 保存时会悄悄丢掉它（不认识的字段）：界面看 limits.launcher_run_extra_args_max 判断 Hub 认不认识。
+   */
+  extra_args?: string
+}
+
+/** 命令预览（#435）的入参：预设表单里与命令有关的部分——主机决定 PowerShell 还是 POSIX 写法，目录与运行选项决定命令内容。草稿可以不完整。 */
+export interface LauncherPreviewRequest {
+  host: string
+  dir: string
+  run: LauncherRun
+}
+
+/**
+ * 命令预览（#435）：服务端按表单草稿拼出的「点运行时会执行的那一行命令」。只读，不产生运行记录、不签票据、不查对话、不碰主机，登录即可。
+ * 它与真正的运行共用同一套校验与拼装（所以预览不会和实际命令各拼一份）；与真实命令只有两处不同：提示词用 `<提示词>` 占位，
+ * 「指定会话」又没固定对话编号时（真正的编号运行时才从工作流里取）对话编号用 `<对话编号>` 占位。
+ */
+export interface LauncherCommandPreview {
+  /** 整条命令（POSIX 或 PowerShell 写法）；拼不出来时为空串，原因在 problems。 */
+  command: string
+  /** 额外参数拆开之后的参数列表（没写、写错时是空数组）：让人核对「我写的到底被拆成了几个参数」。 */
+  args: string[]
+  /** 额外参数本身的问题（写法、Hub 自己管的参数、引擎、Windows 主机……）：写在额外参数输入框下面；有它的时候 command 是不带额外参数拼出的命令。 */
+  args_error?: string
+  /** 别的拼不出命令的原因（可执行文件、目录、模型……），每项一句话；表单自己会逐项校验，这里只在拼不出来时说明为什么没有预览。 */
+  problems: string[]
+  /** 目标主机是 Windows：命令是 PowerShell 写法。 */
+  windows?: boolean
+  /** 补充说明（例如 SDK 引擎的命令由 Hub 固定拼出，不在这里预览）。 */
+  note?: string
 }
 
 /** 预设的运行引擎（#384）：Cursor CLI（默认）/ Cursor SDK。 */
@@ -2025,6 +2063,12 @@ export const terminalApi = {
    */
   launcherCurve: (id: string, view: CurveViewId) =>
     call(api.get<LauncherCurve>(`/terminal/launchers/${enc(id)}/curve`, { params: { view } })),
+  /**
+   * 预设表单的命令预览（#435；登录即可，只读）：按表单里填的主机、目录与运行选项，由服务端拼出点「运行」时会执行的那一行命令
+   * （与真正的运行共用同一套校验与拼装）。草稿不完整也不报错：拼不出来时 problems 说明原因。旧版 Hub 没有这个接口（404）。
+   */
+  launcherPreview: (body: LauncherPreviewRequest) =>
+    call(api.post<{ preview: LauncherCommandPreview }>('/terminal/launchers/preview', body)),
   /**
    * 取消一次排期中的自动续跑（#151）；runId 是出事的那次运行。取消只会让系统少做一件事：登录即可，不需要解锁。
    * 已经开跑、已经作废或你取消过的回 409 not_pending。

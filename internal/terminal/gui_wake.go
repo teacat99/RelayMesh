@@ -790,7 +790,7 @@ func (s *guiWakeService) runFallback(ctx context.Context, wf string, in *guiWake
 	fb.OK, fb.RunID = true, plan.RunID
 	s.h.audit.record(ctx, auditEvent{
 		Event: EvLauncherRun, Actor: who.Name, IP: who.IP, MachineCode: preset.Host, RunID: plan.RunID, ActorKind: ActorHuman,
-		Detail: launcherRunDetail(preset.ID, plan.Posture, plan.Engine, plan.KeyHub, "via=gui_fallback"),
+		Detail: launcherRunDetail(preset.ID, plan.Posture, plan.Engine, plan.KeyHub, strings.TrimSpace("via=gui_fallback "+extraArgsAudit(preset.Run))),
 	})
 	return fb
 }

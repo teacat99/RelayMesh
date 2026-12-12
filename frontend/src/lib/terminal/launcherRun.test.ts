@@ -4,6 +4,7 @@ import { describe, it } from 'node:test'
 import type { HostView, LauncherRunPlan, LauncherRunView, TerminalLauncher } from '../../api/terminal'
 import {
   DEFAULT_RUN_LIMIT_SEC,
+  EXTRA_ARGS_SUMMARY_MAX,
   RUN_POLL_ACTIVE_MS,
   RUN_POLL_IDLE_MS,
   STOPPING_MAX_MS,
@@ -170,6 +171,24 @@ describe('非交互续聊：清单与提示', () => {
     assert.equal(runSummary(l({ workflow_id: 'wf-1', posture: 'force', max_run_minutes: 120 })), '工作流 wf-1 里最近的对话 · 放开全部命令（--force） · 最长运行 2 小时')
     assert.equal(runSummary(l({ workflow_id: 'wf-1', max_run_minutes: 1440 })), '工作流 wf-1 里最近的对话 · 只放行白名单内的操作 · 最长运行 1 天')
     assert.doesNotMatch(runSummary(l({ workflow_id: 'wf-1', max_run_minutes: 0 })), /最长运行/)
+  })
+
+  it('额外参数（#435）：带了才写在权限姿态之后，没有就一个字都不多；过长的截短；空白不算', () => {
+    assert.equal(runSummary(l({ workflow_id: 'wf-1', extra_args: '--no-wait-for-background' })), '工作流 wf-1 里最近的对话 · 只放行白名单内的操作 · 额外参数 --no-wait-for-background')
+    assert.equal(
+      runSummary(l({ workflow_id: 'wf-1', posture: 'force', extra_args: '--a --b', max_run_minutes: 30, auto_resume: true })),
+      '工作流 wf-1 里最近的对话 · 放开全部命令（--force） · 额外参数 --a --b · 最长运行 30 分钟 · 异常退出自动续跑',
+    )
+    for (const none of [undefined, '', '   ']) {
+      assert.equal(runSummary(l({ workflow_id: 'wf-1', extra_args: none })), '工作流 wf-1 里最近的对话 · 只放行白名单内的操作', JSON.stringify(none))
+    }
+    const long = `--x ${'y'.repeat(100)}`
+    const shown = runSummary(l({ workflow_id: 'wf-1', extra_args: long }))
+    assert.ok(shown.endsWith(`额外参数 ${long.slice(0, EXTRA_ARGS_SUMMARY_MAX)}…`), shown)
+    assert.doesNotMatch(shown, new RegExp('y'.repeat(60)))
+    // 刚好到上限不截
+    const exact = `--x ${'y'.repeat(EXTRA_ARGS_SUMMARY_MAX - 4)}`
+    assert.ok(runSummary(l({ workflow_id: 'wf-1', extra_args: exact })).endsWith(`额外参数 ${exact}`))
   })
 
   it('第一次运行时新开对话的预设：写明「第一次新开，之后接着」；固定了对话编号时以固定的为准', () => {

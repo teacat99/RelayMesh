@@ -279,7 +279,7 @@ docker compose up -d
 - **项目管理 Agent 运行预设（`preset_run`，默认关闭）**：令牌可再勾选「运行预设」（授予要重新输入密码解锁；需要强令牌；能力 URL 凭据不能带），并且调用方必须是你在项目页「任务管理」里勾选的**管理 Agent**——两道闸都过，它才能经 MCP 工具 `preset_run`（`list` / `status` / `run`）运行**本项目里已有的**「非交互续聊」预设，去唤醒任务板上的子会话。它只能「按下运行」：主机、目录、对话、模型、权限姿态与提示词都在预设里由你定好，它改不了也看不到；没有勾选权限位的令牌连这个工具都看不见，也不能运行自己工作流或别的项目的预设。走的是网页上点「运行」的同一条路径（总闸、暂停、主机模型访问、需批准、令牌限额、防重复一个不少），另有频率护栏（默认同时最多 5 条、每小时 20 次、同一预设间隔 2 分钟、全部管理 Agent 合计每天 100 次；这四个数可在「设置 → ExecMesh → 终端偏好」里调，改动要重新输入密码、写审计、对下一次调用立刻生效，没有「不限」这一档）；每次运行与每次拒绝都进审计与聊天系统行，不含提示词与命令。详见 [docs/terminal-operations.md](docs/terminal-operations.md) 第 8.12 节。
 - **分支会话（v2.1.0 新增）**：把一个会话里岔出去的一块做成独立的会话（自己的页面、工作流编号与智能体），同时和**主会话**保持联系：分支向主会话汇报、请示，主会话在你开放的范围内读它的汇报、给它发话（互发的是「同伴消息」，不是用户指令，与你的要求冲突时永远以你为准）。「向主会话开放多少」按读历史、发话、定夺请示、改参数、启动、任务几项分别设置，三个预设：仅可见 / 协作 / 托管。协作时分支的请示先送主会话定夺（主会话超时没答、你关掉开关或分支结束，就转交给你；你随时可以直接答复）；托管时主会话还能改分支的常驻规则与参数、用 `preset_run` 唤醒停下来的分支、把自己的任务派给分支。放宽开放范围要重新输入 Web 密码，收紧不要；智能体用 MCP 工具 `branch` 与 `session_params`，已有的两个会话可以用 `relaymesh branch-link` 连成主会话与分支。详见 [docs/branch-sessions.md](docs/branch-sessions.md)。
 - **会话常驻规则与唤醒词模板（v2.1.0 新增）**：每个会话可以单独写一段常驻规则（最多 1200 字），智能体每一次回执头都带上它（`resident:` 行），上下文被压缩后也带；智能体只能读、不能改，也不能借它放宽授权档位。Hub 叫醒智能体、或让新智能体接入会话时发的那段话（非交互续聊、新开对话、网页启动提示词）统一成一套可改、可预览的模板与 `%变量`，按「预设里自己写的正文 → 会话模板 → 全局覆盖 → 内置默认」分层选用。详见 [docs/session-prompts.md](docs/session-prompts.md)。
-- **严格收尾门与协作提醒（v2.1.0 新增）**：开着异步对话的会话，只要本会话名下还有未完成的任务，回执就说「还不能收尾」、编辑器的 stop hook 也会在智能体想结束时追问（最多两轮，用完在网页「收尾」芯片旁留一条记录）；没有挡着的事就是「可以收尾」，发最终汇报即结束、不用再等计时（#376 取消了回复窗口）；放下任务的正规出口有两个：等你评审 / 拍板的置「评审」（先发确认卡；评审是活跃任务，不挡收尾，但回执与概览一直点名它），决定先不做的置「暂缓」；你可以「本次放行」或按会话关掉。共享任务板上的协作也有了提醒：回执头里的 `board:` 行、侧栏「N 项待接取」徽标、群聊里的协作系统消息、「指派久无人接」的一次性提醒。详见 [docs/async-mode.md](docs/async-mode.md) 与 [docs/shared-task-board.md](docs/shared-task-board.md)。
+- **严格收尾门与协作提醒（v2.1.0 新增）**：开着异步对话的会话，只要本会话名下还有未完成的任务，回执就说「还不能收尾」、编辑器的 stop hook 也会在智能体想结束时追问（最多两轮，用完在网页「收尾」芯片旁留一条记录）；没有挡着的事就是「可以收尾」，发最终汇报即结束、不用再等计时（取消了原来的回复窗口）；放下任务的正规出口有两个：等你评审 / 拍板的置「评审」（先发确认卡；评审是活跃任务，不挡收尾，但回执与概览一直点名它），决定先不做的置「暂缓」；你可以「本次放行」或按会话关掉。共享任务板上的协作也有了提醒：回执头里的 `board:` 行、侧栏「N 项待接取」徽标、群聊里的协作系统消息、「指派久无人接」的一次性提醒。详见 [docs/async-mode.md](docs/async-mode.md) 与 [docs/shared-task-board.md](docs/shared-task-board.md)。
 
 ### 🗂️ 9. 项目、文档与任务 (New in v2.0.0)
 - **项目与授权**：把若干工作流归成一个项目，项目页有会话 / 群聊 / 任务三个概览页签（一屏看清项目里有什么、点一行就跳过去），另带着知识库、模块、授权与审计；访问控制有 `off` / `audit` / `enforce` 三档（新建项目默认 `audit`），授权角色分读 / 评论 / 编辑 / 管理，由你在项目页发放（对某个模块或文档有管理权的智能体，可以把读 / 评论 / 编辑权限转授给别的智能体，管理权不能转授）；你在项目页勾选的「管理 Agent」获得整块任务板的编辑权。详见 [docs/projects-and-access.md](docs/projects-and-access.md)；
@@ -540,7 +540,7 @@ Windows 使用 PowerShell 版安装脚本（Windows PowerShell 5.1 与 PowerShel
 ```
 
 - **服务端自带安装源**：两个安装脚本内嵌在服务端二进制里；各平台的 Agent 放在服务端的 `agent-dist/` 目录（**Docker 镜像已内置**，五个平台合计约 37 MB，单个约 7～8 MB）。下载入口是 `/i/<票据>/<文件名>`：票据是 128 位随机值，**随发现窗口同生共死**——开窗时生成，关窗或到期即失效，窗口关闭期间一律返回 404（不透露路径是否存在）；另有按来源 IP 的限速与并发下载上限，且只提供固定文件名清单内的文件。`checksums.txt` 由服务端按实际文件现算，安装脚本据此校验 SHA256，不匹配即中止。
-- **没有 `agent-dist/` 时**（单二进制 / `go run` / 源码运行）：页面自动改为 GitHub Release 来源的命令，并**固定到这台服务端自己的版本**。Release 二进制，以及用 `go run …@vX.Y.Z` / `go install …@vX.Y.Z` 起的服务端都知道自己是哪个版本（`relaymesh version` 显示 `vX.Y.Z`），命令取该标签上的安装脚本，并用 `RELAYMESH_VERSION` 指定同一个版本，例如 `curl -fsSL https://raw.githubusercontent.com/teacat99/RelayMesh/v2.0.0/install.sh | sudo env RELAYMESH_VERSION=v2.0.0 sh -s -- agent install --server https://relay.example.com`（Windows 是先设 `$env:RELAYMESH_VERSION` 再取该标签上的 `install.ps1`）；目标主机需要能访问 GitHub。开发版（本地 `go build` / 在源码目录 `go run`，版本显示 `dev`）对应不到具体的 Release，命令只能取 `main` 上的脚本与最新正式版，页面会提示「命令会失败」并建议改用 Docker 或带 `agent-dist/` 的部署。想让单二进制部署也自带安装源，把各平台的 `relaymesh-agent-<os>-<arch>[.exe]` 放进可执行文件旁的 `agent-dist/`，或用 `RELAYMESH_AGENT_DIST_DIR` 指定目录；本地预览用 `bash scripts/build-agent-dist.sh` 生成 `bin/agent-dist/`（预览用的 `docker-compose.yml` 已挂载）。
+- **没有 `agent-dist/` 时**（单二进制 / `go run` / 源码运行）：页面自动改为 GitHub Release 来源的命令，并**固定到这台服务端自己的版本**。Release 二进制，以及用 `go run …@vX.Y.Z` / `go install …@vX.Y.Z` 起的服务端都知道自己是哪个版本（`relaymesh version` 显示 `vX.Y.Z`），命令取该标签上的安装脚本，并用 `RELAYMESH_VERSION` 指定同一个版本，例如 `curl -fsSL https://raw.githubusercontent.com/teacat99/RelayMesh/v2.0.0/install.sh | sudo env RELAYMESH_VERSION=v2.0.0 sh -s -- agent install --server https://relay.example.com`（Windows 是先设 `$env:RELAYMESH_VERSION` 再取该标签上的 `install.ps1`）；目标主机需要能访问 GitHub。开发版（本地 `go build` / 在源码目录 `go run`，版本显示 `dev`）对应不到具体的 Release，命令只能取 `main` 上的脚本与最新正式版，页面会提示「命令会失败」并建议改用 Docker 或带 `agent-dist/` 的部署。想让单二进制部署也自带安装源，把各平台的 `relaymesh-agent-<os>-<arch>[.exe]` 放进可执行文件旁的 `agent-dist/`，或用 `RELAYMESH_AGENT_DIST_DIR` 指定目录。
 - **证书**：页面按「你正在怎样访问这个页面」自动选择，并折叠成一行结论（可点「修改」）：经受信任证书（域名 / 反向代理）访问时无需额外参数；服务端启用了内置自签名 HTTPS 时按证书指纹校验——命令带 `--pin sha256:<指纹>`，下载脚本时 Linux / macOS 用 `curl -k --pinnedpubkey '<公钥指纹>'`（`-k` 只跳过证书链，公钥指纹仍强制校验，curl 不支持该选项时直接失败而不会降级），Windows 用 PowerShell 的证书指纹回调完成同样的校验；有内置 HTTPS 时不会自动选择明文。明文内网才用 `--insecure`（仅限完全可控的网络）。
 - **完整性**：服务端来源时由 `checksums.txt` 校验；GitHub 来源时脚本会从 GitHub Release 下载 `relaymesh-agent-<os>-<arch>`，并用同一 Release 的 `checksums.txt` 校验 SHA256，同样不匹配即中止。
 - **日常管理**：`relaymesh-agent id`（打印机器码）、`relaymesh-agent status`（机器码与服务状态）、`relaymesh-agent uninstall [--purge]`（卸载服务，`--purge` 同时删除身份与 Agent 在数据目录里创建的内容——终端录像、命令输出、各项设置，删除后无法恢复）。Windows 上同样可以用安装脚本转交，例如 `… agent status`、`… agent uninstall --user`。
@@ -846,7 +846,7 @@ server {
 
 > **关键配置说明**：`proxy_buffering off` 是 SSE 实时事件流的必需项，否则 Nginx 缓冲会导致前端无法收到实时更新。`proxy_read_timeout 3600s` 防止 MCP 长轮询连接被 Nginx 默认 60s 超时切断。
 
-> **远程终端的 WebSocket**：Web 终端使用 `/api/v1/terminal/ws`（浏览器）与 `/api/v1/terminal/agent/ws`（Agent）两个 WebSocket 端点，上面配置里的 `proxy_http_version 1.1`、`Upgrade` / `Connection` 头必须保留（1Panel / OpenResty 同理）；两端都每 15 秒发送一次心跳，不会被空闲超时切断。浏览器握手要求 `Origin` 与请求 `Host` 同源，所以反向代理必须透传 `Host $host`（上面的配置已包含）；若无法透传，请用 `RELAYMESH_ALLOWED_ORIGINS=https://relaymesh.yourdomain.com` 显式追加允许的来源。
+> **远程终端的 WebSocket**：Web 终端使用 `/api/v1/terminal/ws`（浏览器）与 `/api/v1/terminal/agent/ws`（Agent）两个 WebSocket 端点，上面配置里的 `proxy_http_version 1.1`、`Upgrade` / `Connection` 头必须保留（1Panel / OpenResty 同理）；两端都会定时发送心跳，不会被空闲超时切断（浏览器与桌面主机每 15 秒；Android 手机为了少叫醒手机，Hub 对它每 30 秒一次，所以反向代理的空闲超时要大于 30 秒，常见的默认值 60 秒没问题）。浏览器握手要求 `Origin` 与请求 `Host` 同源，所以反向代理必须透传 `Host $host`（上面的配置已包含）；若无法透传，请用 `RELAYMESH_ALLOWED_ORIGINS=https://relaymesh.yourdomain.com` 显式追加允许的来源。
 
 ---
 
@@ -944,23 +944,33 @@ server {
 ## 📦 Docker 镜像发布与 CI/CD 自动化 (Docker Publishing)
 
 ### 方式一：GitHub Actions 自动构建与发布（推荐）
-项目已内置 `.github/workflows/docker-publish.yml`，当推送 Tag（如 `v2.0.0`）或合并至 `main` 分支时，将自动通过 GitHub Actions 执行多架构（`linux/amd64`, `linux/arm64`）构建，并推送到：
+项目已内置 `.github/workflows/docker-publish.yml`，当推送版本标签（如 `v2.0.0`）或在 Actions 页手动触发时，将自动通过 GitHub Actions 执行多架构（`linux/amd64`, `linux/arm64`）构建，并推送到：
 - **Docker Hub**：`teacat99/relaymesh:latest`
 - **GitHub Container Registry (GHCR)**：`ghcr.io/<owner>/relaymesh:latest`
+
+`latest` 只随**正式版标签**（不带 `-` 的 `vX.Y.Z`）更新；预览版标签（如 `v2.0.0-rc.1`）只打完整版本标签。日常推送 `main` 不会触发镜像构建，所以不会有 `main` 上的构建把 `latest` 顶成开发版本；在分支上手动触发时只打 `dev-<提交前 7 位>`，同样不动 `latest`。
 
 > 仅需在 GitHub 仓库的 **Settings -> Secrets and variables -> Actions** 中配置 `DOCKERHUB_USERNAME` 与 `DOCKERHUB_TOKEN`。
 
 ---
 
-### 方式二：本地一键发布脚本 (Multi-arch Buildx)
-使用项目内置脚本执行多架构构建与推送：
+### 方式二：本地构建并推送多架构镜像 (Multi-arch Buildx)
+用 `docker buildx` 基于仓库里的 `Dockerfile.multistage` 直接构建并推送（把 `<你的仓库>` 换成自己的镜像仓库名）：
 
 ```bash
 # 1. 登录 Docker Hub
 docker login
 
-# 2. 一键构建并推送多架构镜像（默认 amd64 + arm64）
-./scripts/publish-docker.sh v2.0.0
+# 2. 创建多架构构建器（只需一次）
+docker buildx create --name relaymesh-builder --driver docker-container --bootstrap --use
+
+# 3. 构建并推送多架构镜像（amd64 + arm64）
+docker buildx build \
+  --platform linux/amd64,linux/arm64 \
+  -f Dockerfile.multistage \
+  --build-arg VERSION=v2.0.0 \
+  -t <你的仓库>/relaymesh:v2.0.0 \
+  --push .
 ```
 
 ---
