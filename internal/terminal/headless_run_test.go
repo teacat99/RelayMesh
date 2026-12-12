@@ -70,6 +70,77 @@ func TestBuildHeadlessCommand(t *testing.T) {
 	}
 }
 
+// 可执行文件前面带环境变量前缀（#432）：值一律进单引号、接在命令前面；没有前缀时命令与以前逐字节相同
+// （上面与 TestHeadlessCmdCLIBytesUnchanged、headless_powershell_test.go 的 legacyPosixBuild 对照把关）。
+func TestBuildHeadlessCommandEnvPrefix(t *testing.T) {
+	const tail = " -p --resume chat-1 --approve-mcps --trust --workspace '/w' --output-format stream-json 'hi'"
+	for _, tc := range []struct {
+		name string
+		bin  string
+		want string
+	}{
+		{"一个变量", "GROK_TITLE_REFRESH=0 agent", "GROK_TITLE_REFRESH='0' agent" + tail},
+		{"多个变量加路径", "HTTPS_PROXY=http://127.0.0.1:7890 GROK_TITLE_REFRESH=0 ~/.local/bin/agent",
+			"HTTPS_PROXY='http://127.0.0.1:7890' GROK_TITLE_REFRESH='0' ~/.local/bin/agent" + tail},
+		{"小写变量名与空值", "http_proxy= agent", "http_proxy='' agent" + tail},
+		{"值里有等号和百分号", "A_1=a=b%20 agent", "A_1='a=b%20' agent" + tail},
+		{"词之间是制表符与多个空格", "FOO=1 \t BAR=2   agent", "FOO='1' BAR='2' agent" + tail},
+		{"没有前缀仍是原样", "agent", "agent" + tail},
+	} {
+		got, err := headlessCmd{Bin: tc.bin, ChatID: "chat-1", Dir: "/w", Prompt: "hi"}.build()
+		if err != nil || got != tc.want {
+			t.Errorf("%s：\n got %q (%v)\nwant %q", tc.name, got, err, tc.want)
+		}
+	}
+
+	// 新会话、最近会话、带模型与 force：前缀只出现在最前面，其余部分与没有前缀时一样。
+	plain, _ := headlessCmd{Bin: "agent", Continue: true, Dir: "/w", Prompt: "hi", Model: "m-1", Posture: store.HeadlessPostureForce}.build()
+	pref, err := headlessCmd{Bin: "FOO=1 agent", Continue: true, Dir: "/w", Prompt: "hi", Model: "m-1", Posture: store.HeadlessPostureForce}.build()
+	if err != nil || pref != "FOO='1' "+plain {
+		t.Errorf("前缀只应该加在命令最前面：\n got %q (%v)\nwant %q", pref, err, "FOO='1' "+plain)
+	}
+
+	// 写错的一律拒绝，且不会留下半截命令。
+	for name, bin := range map[string]string{
+		"变量只写了名字后面没有命令":    "FOO=1",
+		"值里有空格被拆成命令":       "FOO=a b agent",
+		"值里有命令替换":          "FOO=$(touch_x) agent",
+		"值里有反引号":           "FOO=`x` agent",
+		"值里有分号":            "FOO=a;b agent",
+		"值里有单引号":           "FOO='a' agent",
+		"值里有波浪号":           "FOO=~ agent",
+		"变量名带连字符":          "FOO-BAR=1 agent",
+		"变量名以数字开头":         "1FOO=1 agent",
+		"改动加载器":            "LD_PRELOAD=/tmp/x.so agent",
+		"改动加载器（小写）":        "ld_library_path=/tmp agent",
+		"macOS 加载器":        "DYLD_INSERT_LIBRARIES=/tmp/x agent",
+		"改动命令查找":           "PATH=/tmp agent",
+		"shell 启动文件":       "BASH_ENV=/tmp/x agent",
+		"Hub 自己的通道":        "RELAYMESH_TOKEN=x agent",
+		"Hub 自己的通道（小写）":    "relaymesh_server=x agent",
+		"重复的变量":            "FOO=1 FOO=2 agent",
+		"变量太多":             "A=1 B=1 C=1 D=1 E=1 F=1 G=1 H=1 I=1 agent",
+		"前缀后面是前缀命令 env":    "FOO=1 env",
+		"前缀后面是 sudo":       "FOO=1 sudo",
+		"前缀后面是 bash":       "FOO=1 bash",
+		"命令后面还有参数":         "FOO=1 agent --x",
+		"命令后面还有第二条命令":      "FOO=1 agent; rm -rf /",
+		"前缀后面是 Windows 路径": `FOO=1 C:\tools\agent.cmd`,
+	} {
+		if got, err := (headlessCmd{Bin: bin, ChatID: "chat-1", Dir: "/w", Prompt: "hi"}).build(); err == nil || got != "" {
+			t.Errorf("%s：%q 应该拒绝，得到 %q (%v)", name, bin, got, err)
+		}
+	}
+
+	// Cursor SDK 引擎的可执行文件是垫片路径，不带前缀；Windows 主机是 PowerShell 写法，明确拒绝而不是默默丢掉前缀。
+	if _, err := (headlessCmd{Bin: "FOO=1 agent", ChatID: "chat-1", Dir: "/w", Prompt: "hi", SDK: &store.HeadlessSDK{}}).build(); err == nil || !strings.Contains(err.Error(), "SDK") {
+		t.Errorf("SDK 引擎带前缀应拒绝并说明原因：%v", err)
+	}
+	if _, err := (headlessCmd{Bin: "FOO=1 agent", ChatID: "chat-1", Dir: `C:\work`, Prompt: "hi", Windows: true}).build(); err == nil || !strings.Contains(err.Error(), "Windows 主机不支持") {
+		t.Errorf("Windows 主机带前缀应拒绝并说明原因：%v", err)
+	}
+}
+
 func TestRunEndTextCoversEveryTerminalState(t *testing.T) {
 	zero := 0
 	two := 2

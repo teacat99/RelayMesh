@@ -312,8 +312,25 @@ func (a *agentConn) serve(onClose func()) {
 	}
 }
 
+// androidPingFactor 是手机主机（握手声明 env=android）的 Hub 侧心跳间隔相对 Hub 全局间隔的倍数（#433）。
+// 手机常驻时没有唤醒锁，进程内的定时器都不会自己把设备叫醒，稳态的网络唤醒源基本就是这条心跳：
+// 15 秒 = 每天约 5,760 次，翻倍后约 2,880 次。取 2 倍（30 秒）而不是更大，是因为设备睡着时让 NAT 映射保持活着的
+// 流量也基本只有这条心跳，30 秒对任何 ≥ 1 分钟的空闲超时都留有一倍余量；PongTimeout 不变，仍是 45 秒。
+const androidPingFactor = 2
+
+// pingEvery 是 Hub 在这条连接上发心跳的间隔：Hub 全局间隔（Options.PingInterval，默认 15 秒），手机翻倍（30 秒）。
+// 发心跳的循环与「连接是不是已经哑了」的判断（looksDead）必须用同一个值，否则健康的手机连接会在静默 20 秒后被误判为已哑。
+// meta 在 newAgentConn 里一次定下、之后不再改，读 Env 不需要加锁。
+func (a *agentConn) pingEvery() time.Duration {
+	d := a.hub.opts.PingInterval
+	if a.meta.Env == termproto.EnvAndroid {
+		d *= androidPingFactor
+	}
+	return d
+}
+
 func (a *agentConn) pingLoop() {
-	ticker := time.NewTicker(a.hub.opts.PingInterval)
+	ticker := time.NewTicker(a.pingEvery())
 	defer ticker.Stop()
 	for {
 		select {
@@ -849,7 +866,7 @@ func (a *agentConn) openSession(ctx context.Context, spec openSpec) (termproto.S
 		return r.info, nil
 	case <-timer.C:
 		link := a.linkState()
-		te := &openTimeoutError{Waited: wait, Link: link, Dead: link.looksDead(a.hub.opts.PingInterval)}
+		te := &openTimeoutError{Waited: wait, Link: link, Dead: link.looksDead(a.pingEvery())}
 		verdict := "连接还在应答心跳，是对端处理得慢"
 		if te.Dead {
 			verdict = "连接已经哑了（网络静默失效的典型表现）"

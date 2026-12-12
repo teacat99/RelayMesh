@@ -27,7 +27,9 @@ const (
 	// v2 内置默认比旧版长，预设里「以默认为底稿」填进去必须还能存（#232 D3，原先是 600）。
 	MaxHeadlessPromptRunes = 1500
 	MaxHeadlessModelRunes  = 64
-	MaxHeadlessBinRunes    = 128
+	// MaxHeadlessBinRunes 是「可执行文件」一栏的最大长度（按字符数）。#432 起这一栏可以带环境变量前缀（headless_env.go），
+	// 整栏（前缀 + 命令）一起算，所以从 128 放宽到 256。
+	MaxHeadlessBinRunes = 256
 	// DefaultHeadlessBin 是没填可执行文件时用的命令名。
 	DefaultHeadlessBin = "agent"
 )
@@ -239,6 +241,11 @@ func (r HeadlessRun) HasOwnMaxRun() bool { return r.MaxRunMinutes > 0 }
 // 最长运行时间超过平台上限的收进上限（负数留给 validate 拒绝）。
 func (r HeadlessRun) normalize() HeadlessRun {
 	r.Bin = strings.TrimSpace(r.Bin)
+	// 带环境变量前缀的写法规整成「变量=值」之间只隔一个空格；写错的原样留下，交给 validate 报出具体哪里不对。
+	// 没有前缀的写法不经过这里的任何改动（Windows 路径里的空格照旧）。
+	if env, exe, err := SplitHeadlessBin(r.Bin); err == nil && len(env) > 0 {
+		r.Bin = JoinHeadlessBin(env, exe)
+	}
 	r.Model = strings.TrimSpace(r.Model)
 	r.Posture = strings.ToLower(strings.TrimSpace(r.Posture))
 	r.WorkflowID = strings.TrimSpace(r.WorkflowID)
@@ -271,7 +278,10 @@ func (r HeadlessRun) validate() error {
 		case utf8.RuneCountInString(r.Bin) > MaxHeadlessBinRunes:
 			return fmt.Errorf("%w：可执行文件最长 %d 个字", ErrInvalidLauncher, MaxHeadlessBinRunes)
 		case !ValidHeadlessBin(r.Bin):
-			return fmt.Errorf("%w：可执行文件只能是命令名或路径（Linux / macOS：字母、数字和 _ . / ~ + -；Windows：agent 这样的命令名，或 C:\\…\\agent.cmd 这样的盘符 / UNC 路径，路径里不能有 \" %% ^ & | < > ! * ?），不能是 cd、env、sudo、bash 这类前缀命令，也不能是 cmd、powershell 这类 shell", ErrInvalidLauncher)
+			if _, _, err := SplitHeadlessBin(r.Bin); err != nil {
+				return fmt.Errorf("%w：可执行文件里的环境变量不合法：%v", ErrInvalidLauncher, err)
+			}
+			return fmt.Errorf("%w：可执行文件只能是命令名或路径（Linux / macOS：字母、数字和 _ . / ~ + -；Windows：agent 这样的命令名，或 C:\\…\\agent.cmd 这样的盘符 / UNC 路径，路径里不能有 \" %% ^ & | < > ! * ?），不能是 cd、env、sudo、bash 这类前缀命令，也不能是 cmd、powershell 这类 shell；要带环境变量，写在命令前面，例如 GROK_TITLE_REFRESH=0 agent（仅 Linux / macOS）", ErrInvalidLauncher)
 		}
 	}
 	if r.Model != "" {

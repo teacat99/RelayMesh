@@ -3,6 +3,8 @@ package terminal
 import (
 	"testing"
 	"time"
+
+	"github.com/teacat99/RelayMesh/v2/internal/termproto"
 )
 
 // 「最后在线」（#357）：库里的 last_seen_at 是「Hub 最后一次确认这台主机的 Agent 还连着」，不是「最后一次握手」。
@@ -91,6 +93,49 @@ func TestPingLoopRefreshesLastSeen(t *testing.T) {
 	})
 	if got := hostSeenAt(t, e, a.code); got.Sub(base) < seenRefreshEvery {
 		t.Fatalf("最后在线应推进了一个间隔以上：%v → %v", base, got)
+	}
+}
+
+// 手机主机（env=android）的 Hub 侧心跳间隔是全局间隔的两倍，其余平台不变（#433）：手机常驻时 Hub 的心跳是稳态里唯一的
+// 网络唤醒源。发心跳的循环与「连接是不是已经哑了」的判断共用 pingEvery，所以这里守住取值本身。
+func TestPingEveryPerHost(t *testing.T) {
+	h := &Hub{opts: Options{PingInterval: 15 * time.Second}}
+	for _, c := range []struct {
+		name string
+		env  string
+		want time.Duration
+	}{
+		{"桌面 / 服务器（没有声明运行环境）", "", 15 * time.Second},
+		{"手机（env=android）", termproto.EnvAndroid, 30 * time.Second},
+		{"将来的其它运行环境按全局间隔", "somewhere-else", 15 * time.Second},
+	} {
+		a := &agentConn{hub: h, meta: termproto.Meta{Env: c.env}}
+		if got := a.pingEvery(); got != c.want {
+			t.Errorf("%s：心跳间隔应为 %v，得到 %v", c.name, c.want, got)
+		}
+	}
+}
+
+// 真连接上数心跳：同一个 Hub 里，手机主机收到的心跳明显少于桌面主机（约一半），桌面主机的节奏不受影响。
+// 两个连接共用同一个调度器与同一个时间窗口，比例对机器忙闲不敏感；只比窗口内的增量，不比总数（两台启用的先后不同）。
+func TestAndroidHostIsPingedLessOftenThanDesktop(t *testing.T) {
+	e := newTestEnv(t, withPingInterval(30*time.Millisecond))
+	desktop := e.enrollAgent(testMeta("ping-desktop"), "")
+	phoneMeta := testMeta("ping-phone")
+	phoneMeta.Env = termproto.EnvAndroid
+	phone := e.enrollAgent(phoneMeta, "")
+
+	d0, p0 := desktop.pings.Load(), phone.pings.Load()
+	const want = 24
+	eventually(t, 10*time.Second, "桌面主机收到足够多的心跳", func() bool { return desktop.pings.Load()-d0 >= want })
+	d, p := desktop.pings.Load()-d0, phone.pings.Load()-p0
+
+	if p < 3 {
+		t.Fatalf("手机主机在这段时间里应该也收到心跳（桌面 %d 次），得到 %d 次", d, p)
+	}
+	// 期望比例 1:2；若手机也按桌面的间隔发，比例会是 1:1。留足余量，只拦「没有区别」。
+	if p*4 > d*3 {
+		t.Fatalf("手机主机的心跳应明显少于桌面主机：桌面 %d 次，手机 %d 次", d, p)
 	}
 }
 

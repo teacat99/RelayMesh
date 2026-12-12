@@ -103,9 +103,16 @@ func ValidWindowsBin(bin string) bool {
 
 // ValidHeadlessBin 判断可执行文件的写法是否合法，不分主机系统（预设保存时用）：POSIX 的命令名或路径（一直以来的规则），
 // 或 Windows 的命令名、盘符 / UNC 路径。不管哪种，都不能是 cd、env、sudo、bash 这类前缀命令，也不能是 cmd / powershell 这类 shell。
+//
+// #432 起前面可以带环境变量前缀（`GROK_TITLE_REFRESH=0 agent`，见 headless_env.go）：前缀本身按那边的规则校验，
+// 剩下的部分按上面的 POSIX 规则；前缀只有 Linux / macOS 的写法，Windows 的命令名与路径不能带前缀。
 func ValidHeadlessBin(bin string) bool {
-	if headlessBinRe.MatchString(bin) {
-		return !IsHeadlessPrefixCmd(bin) && !isWindowsOnlyShellBin(bin)
+	env, exe, err := SplitHeadlessBin(bin)
+	if err != nil {
+		return false
 	}
-	return ValidWindowsBin(bin)
+	if headlessBinRe.MatchString(exe) {
+		return !IsHeadlessPrefixCmd(exe) && !isWindowsOnlyShellBin(exe)
+	}
+	return len(env) == 0 && ValidWindowsBin(bin)
 }

@@ -722,7 +722,9 @@ func stopStatusOf(state string) string {
 
 // ---------- Hub 重启后接回运行 ----------
 
-var resumeArgRe = regexp.MustCompile(`--resume[ =]'?([A-Za-z0-9_-]{1,64})'?`)
+// 要求 `--resume` 前面是空白（或开头）：Hub 拼的命令里它总是独立的一个词；#432 起命令最前面可以有 `变量='值'` 前缀，
+// 值里允许有 - 与 =，不加这条的话 `X='--resume=abc'` 会抢在真正的 --resume 前面被认成对话编号。
+var resumeArgRe = regexp.MustCompile(`(?:^|\s)--resume[ =]'?([A-Za-z0-9_-]{1,64})'?`)
 
 // continueArgRe 认命令里的 `--continue` 参数（最近会话，#191）：整词匹配，提示词里（单引号包着、前面不是空白）的同样字样不会误中——
 // 提示词是单个单引号包裹的词，里面的 --continue 前面是别的字符或空格；这里要求它是命令里独立的一个词，所以只在提示词恰好以 " --continue " 出现时才会误判，

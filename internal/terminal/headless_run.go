@@ -85,9 +85,17 @@ func (c headlessCmd) build() (string, error) {
 		}
 		return c.buildWindows()
 	}
+	// 可执行文件前面可以带环境变量前缀（#432）：每个值放进单引号，接在命令前面，是 shell 的普通前缀赋值，只对这一条命令生效。
+	// 没有前缀时 env 为空、exe 就是 c.Bin，下面拼出的命令与加这个功能之前逐字节相同（golden 测试把关）。
+	env, exe, envErr := store.SplitHeadlessBin(c.Bin)
+	if envErr != nil {
+		return "", errors.New("可执行文件里的环境变量不合法：" + envErr.Error())
+	}
 	switch {
-	case !headlessBinRe.MatchString(c.Bin) || store.IsHeadlessPrefixCmd(c.Bin):
+	case !headlessBinRe.MatchString(exe) || store.IsHeadlessPrefixCmd(exe):
 		return "", errors.New("可执行文件名不合法")
+	case len(env) > 0 && c.SDK != nil:
+		return "", errors.New("Cursor SDK 引擎的可执行文件不能带环境变量前缀")
 	case c.New && c.Continue:
 		return "", errors.New("新开对话与接着最近的对话只能选一个")
 	case (c.New || c.Continue) && c.ChatID != "":
@@ -104,7 +112,11 @@ func (c headlessCmd) build() (string, error) {
 	case strings.TrimSpace(c.Prompt) == "" || strings.ContainsAny(c.Prompt, "\x00\r\n"):
 		return "", errors.New("唤醒词为空或含换行")
 	}
-	parts := []string{c.Bin, "-p"}
+	parts := make([]string, 0, len(env)+16)
+	for _, e := range env {
+		parts = append(parts, e.Name+"="+shellQuote(e.Value))
+	}
+	parts = append(parts, exe, "-p")
 	switch {
 	case c.Continue:
 		parts = append(parts, "--continue")

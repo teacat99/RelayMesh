@@ -174,6 +174,9 @@ func cleanHeadlessDir(dir string) string {
 func (c headlessCmd) buildWindows() (string, error) {
 	derr := headlessDirOK(c.Dir, true)
 	switch {
+	case store.HeadlessBinHasEnvPrefix(c.Bin):
+		// 环境变量前缀（#432）是 Linux / macOS 的 shell 写法；PowerShell 的写法不同，这一期不支持，明确拒绝而不是默默丢掉前缀。
+		return "", errors.New("Windows 主机不支持在可执行文件前面加环境变量：请去掉前缀，改在这台主机的系统环境变量里设置")
 	case !store.ValidWindowsBin(c.Bin):
 		return "", errors.New("可执行文件名不合法：Windows 主机上请写命令名（agent）或盘符路径（C:\\Users\\你\\AppData\\Local\\cursor-agent\\agent.cmd），路径里不能有 \" % ^ & | < > ! * ?，也不能是 cmd、powershell 这类 shell")
 	case c.New && c.Continue:

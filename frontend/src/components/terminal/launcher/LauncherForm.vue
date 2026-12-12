@@ -29,6 +29,7 @@ import {
   SDK_PARAMS_MAX,
   SDK_RSS_DEFAULT_MB,
   SDK_RSS_MIN_MB,
+  WIN_BIN_ENV_PREFIX_MSG,
   charCount,
   collapseSpaces,
   dirAdvice,
@@ -36,6 +37,7 @@ import {
   draftEngine,
   draftSource,
   hasErrors,
+  headlessBinHasEnvPrefix,
   hostPlatformOf,
   hostReadiness,
   isMacHost,
@@ -253,7 +255,12 @@ const sdkMcpHint = computed(() => sdkMcpHintFor(form.run?.sdk?.mcp, sdkSettingsO
 const sdkParamsCount = computed(() => parseSdkParams(form.run?.sdk?.params).length)
 const sdkNameCount = computed(() => charCount((form.run?.sdk?.name ?? '').trim()))
 
-const errors = computed(() => validateDraft(form, { limits: props.limits, others: props.others }))
+const errors = computed(() => {
+  const e = validateDraft(form, { limits: props.limits, others: props.others })
+  // 可执行文件前面的环境变量前缀（#432）只有 Linux / macOS 主机认：选了 Windows 主机就在保存前提示（保存时服务端不看主机系统，运行时才会拒绝）。
+  if (!e.bin && hostIsWindows.value && headlessBinHasEnvPrefix(form.run.bin.trim())) e.bin = WIN_BIN_ENV_PREFIX_MSG
+  return e
+})
 const shown = (f: DraftField) => (touched[f] || submitted.value ? errors.value[f] : undefined)
 
 const hostOptions = computed(() => launcherHosts(props.hosts))
@@ -946,7 +953,7 @@ const nameCount = computed(() => charCount(form.name))
           :placeholder="isSdk ? SDK_DEFAULT_BIN : 'agent'"
           :disabled="saving"
           :aria-invalid="!!shown('bin')"
-          :class="[fieldClass, border('bin'), 'h-8 w-60 font-mono']"
+          :class="[fieldClass, border('bin'), 'h-8 w-full max-w-md font-mono']"
           data-testid="run-bin"
           @blur="touched.bin = true"
         />
@@ -954,16 +961,27 @@ const nameCount = computed(() => charCount(form.name))
         <span v-else-if="isSdk" class="block text-[11px] leading-relaxed text-muted-foreground" data-testid="run-bin-help-sdk">
           垫片的路径；留空是 <code class="font-mono">{{ SDK_DEFAULT_BIN }}</code>（垫片的约定位置，<code class="font-mono">~</code> 由主机的登录 shell 展开）。垫片不在那里时填完整路径。
           运行时由登录 shell（bash）执行，只读 <code class="font-mono">.bash_profile</code> / <code class="font-mono">.profile</code>，不读 <code class="font-mono">.zshrc</code>。
+          这个引擎的可执行文件不能带环境变量前缀；要给垫片设环境变量，请写进主机的 <code class="font-mono">~/.profile</code>
+          （主机上有 <code class="font-mono">~/.bash_profile</code> 时写在那里）。
         </span>
         <span v-else-if="hostIsWindows" class="block text-[11px] leading-relaxed text-muted-foreground" data-testid="run-bin-help-win">
           命令名或路径；留空是 <code class="font-mono">agent</code>，旧版叫 <code class="font-mono">cursor-agent</code>，按那台主机上装的写。
           运行时由 PowerShell 执行，按 <code class="font-mono">PATH</code> 找命令；找不到时这里写完整路径，例如 <code class="font-mono">C:\tools\agent.cmd</code>
           （不能是 cmd、powershell 这类 shell，路径里不能有 <code class="font-mono">" % ^ &amp; | &lt; &gt; ! * ?</code>）。
+          Windows 主机不支持在命令前面加环境变量；要给命令设环境变量，请在那台主机的系统环境变量里设置。
         </span>
-        <span v-else class="block text-[11px] leading-relaxed text-muted-foreground">
+        <span v-else class="block text-[11px] leading-relaxed text-muted-foreground" data-testid="run-bin-help">
           命令名或路径；留空是 <code class="font-mono">agent</code>，旧版叫 <code class="font-mono">cursor-agent</code>，按那台主机上装的写。
           运行时由登录 shell（bash）执行，只读 <code class="font-mono">.bash_profile</code> / <code class="font-mono">.profile</code>，不读 <code class="font-mono">.zshrc</code>：
           {{ hostIsMac ? 'macOS 上' : '' }}找不到命令时，这里写完整路径，例如 <code class="font-mono">~/.local/bin/agent</code>。
+          <span class="mt-1 block" data-testid="run-bin-env-note">
+            要给命令带环境变量，写在命令前面：<code class="font-mono">变量=值 命令</code>，多个用空格隔开，例如
+            <code class="font-mono">GROK_TITLE_REFRESH=0 grok</code>。如果发现 Grok CLI 被额外扣次数，就在这里加上 <code class="font-mono">GROK_TITLE_REFRESH=0</code>。
+            值里只能有字母、数字和 <code class="font-mono">_ . , : / @ % + = -</code>，会出现在运行记录和命令预览里，不要放密钥。
+            也可以改主机登录 shell 的启动文件：在主机的 <code class="font-mono">~/.profile</code> 里加一行
+            <code class="font-mono">export GROK_TITLE_REFRESH=0</code>（主机上有 <code class="font-mono">~/.bash_profile</code> 时写在那里，登录 shell 只读它），
+            这个用户在这台主机上经 Hub 运行的所有命令都生效，下一次运行立即生效。
+          </span>
         </span>
       </label>
     </section>

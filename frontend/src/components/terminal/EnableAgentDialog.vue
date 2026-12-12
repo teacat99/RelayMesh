@@ -414,6 +414,9 @@ async function submit() {
                 @blur="touched.bin = true"
               />
               <span v-if="shown('bin')" class="block text-[11px] text-destructive" role="alert" data-testid="enable-agent-error-bin">{{ shown('bin') }}</span>
+              <span v-else class="block text-[11px] leading-relaxed text-muted-foreground" data-testid="enable-agent-bin-help">
+                要带环境变量，写在命令前面，例如 <code class="font-mono">GROK_TITLE_REFRESH=0 grok</code>（仅 Linux / macOS 主机；Grok CLI 被额外扣次数时加上它）。
+              </span>
             </label>
             <div class="space-y-1">
               <div class="flex items-center justify-between text-[11px] font-medium text-foreground">

@@ -32,7 +32,7 @@ export interface LauncherLimits {
 /** 旧版 Hub 不返回 limits 时用这一组；与服务端的默认上限一致（预设数量的安全阀 500，store.MaxTerminalLaunchers）。 */
 export const LAUNCHER_DEFAULT_LIMITS: LauncherLimits = {
   max: 500, name: 40, dir: 512,
-  runSupported: false, runPrompt: 1500, runModel: 64, runBin: 128, runPromptDefault: '', runNewPromptDefault: '', runMaxMinutes: 0,
+  runSupported: false, runPrompt: 1500, runModel: 64, runBin: 256, runPromptDefault: '', runNewPromptDefault: '', runMaxMinutes: 0,
 }
 
 /** 工作流编号的最大长度：与服务端 store.MaxGuardWorkflowRunes 一致。 */
@@ -85,11 +85,115 @@ export function validWindowsBin(bin: string): boolean {
   return WIN_BARE_BIN_RE.test(bin) && !PREFIX_CMDS.has(bin)
 }
 
-/** 可执行文件的写法是否合法，不分主机系统（预设保存时用）：POSIX 的命令名或路径（一直以来的规则），或 Windows 的命令名、盘符 / UNC 路径。 */
-export function validHeadlessBin(bin: string): boolean {
-  if (BIN_RE.test(bin)) return !PREFIX_CMDS.has(bin) && !WIN_ONLY_SHELL_NAMES.has(binBase(bin))
-  return validWindowsBin(bin)
+// ---------- 可执行文件前缀里的环境变量（#432）：`GROK_TITLE_REFRESH=0 agent`；规则与服务端 store/headless_env.go 一致 ----------
+//
+// 仍是「可执行文件」这一栏，不是新字段：前缀只对 Linux / macOS 主机的 Cursor CLI 引擎有意义，Windows 主机与 Cursor SDK 引擎明确拒绝。
+// 变量名与值都是很窄的字符集（没有空白、引号、$、反引号、分号），服务端拼命令时把每个值放进单引号，所以这里也不做任何 shell 解析。
+
+/** 一栏最多几个「变量=值」、变量名与变量值最长多少字（按字符数）：与服务端 store.MaxHeadlessEnvVars / MaxHeadlessEnvNameRunes / MaxHeadlessEnvValueRunes 一致。 */
+export const HEADLESS_ENV_MAX_VARS = 8
+export const HEADLESS_ENV_NAME_MAX = 64
+export const HEADLESS_ENV_VALUE_MAX = 128
+/** 变量名：字母、数字、下划线，不以数字开头（大小写都行）。 */
+const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
+/** 变量值：不含空白、引号、$、反引号、分号、~ 等；可以为空（`FOO=` 表示设成空串）。 */
+const ENV_VALUE_RE = /^[A-Za-z0-9_.,:/@%+=-]*$/
+/** 不能在预设里改的变量名（大写后比较；与服务端 headlessEnvDeniedExact / headlessEnvDeniedPrefix 一致）。 */
+const ENV_DENIED_EXACT = new Set(['PATH', 'ENV', 'IFS', 'SHELLOPTS', 'BASHOPTS', 'PS4', 'PROMPT_COMMAND', 'NODE_OPTIONS'])
+const ENV_DENIED_PREFIX = ['LD_', 'DYLD_', 'BASH_']
+
+export interface HeadlessEnvVar {
+  name: string
+  value: string
 }
+
+/** 拆开「可执行文件」一栏的结果：error 为空串表示没问题；没有前缀时 env 为空、exe 就是整个字符串。 */
+export interface HeadlessBinParts {
+  env: HeadlessEnvVar[]
+  exe: string
+  error: string
+}
+
+const trimLeftWs = (s: string) => s.replace(/^[ \t]+/, '')
+
+/** 取出 s 开头的一个词（以空格或制表符为界），返回这个词和它后面的部分（已去掉词后的空白）。 */
+function binWord(s: string): [string, string] {
+  const i = s.search(/[ \t]/)
+  if (i < 0) return [s, '']
+  return [s.slice(0, i), trimLeftWs(s.slice(i))]
+}
+
+/** 变量名不能写进预设时的一句原因（可直接接在「变量 X」后面），能写返回空串。 */
+function envDenied(name: string): string {
+  const up = name.toUpperCase()
+  if (up.startsWith('RELAYMESH_')) return '是 Hub 自己的通道与令牌用的变量，预设里不能改'
+  if (ENV_DENIED_EXACT.has(up)) return '会改变命令查找或 shell / 运行时的行为，预设里不能改'
+  if (ENV_DENIED_PREFIX.some((p) => up.startsWith(p))) return '会改变程序的加载方式或 shell 的行为，预设里不能改'
+  return ''
+}
+
+/** 可执行文件是不是以「变量=值」开头（只看第一个词的写法，不校验内容）。 */
+export function headlessBinHasEnvPrefix(bin: string): boolean {
+  const [word] = binWord(trimLeftWs(bin))
+  const eq = word.indexOf('=')
+  return eq >= 0 && ENV_NAME_RE.test(word.slice(0, eq))
+}
+
+/**
+ * 把「可执行文件」一栏拆成环境变量前缀与可执行文件本身：`[变量=值 …] <命令或路径>`，词之间用空格或制表符隔开。
+ * 第一个词不是「变量=值」的写法时原样返回（env 为空，exe 是整个字符串，包括 Windows 路径里的空格）。
+ * 前缀里的变量名、值、个数与名单出错时 error 是一句面向用户的话（与服务端 SplitHeadlessBin 的文案一致）；
+ * exe 只是「前缀之后剩下的部分」，它本身合不合法由调用方按原来的规则校验。
+ */
+export function splitHeadlessBin(bin: string): HeadlessBinParts {
+  const fail = (error: string): HeadlessBinParts => ({ env: [], exe: '', error })
+  const env: HeadlessEnvVar[] = []
+  const seen = new Set<string>()
+  let rest = trimLeftWs(bin)
+  for (;;) {
+    const [word, after] = binWord(rest)
+    const eq = word.indexOf('=')
+    const name = eq < 0 ? '' : word.slice(0, eq)
+    if (eq < 0 || !ENV_NAME_RE.test(name)) break
+    const value = word.slice(eq + 1)
+    if (env.length >= HEADLESS_ENV_MAX_VARS) return fail(`环境变量最多 ${HEADLESS_ENV_MAX_VARS} 个`)
+    if (charCount(name) > HEADLESS_ENV_NAME_MAX) return fail(`变量名 ${name.slice(0, 8)}… 最长 ${HEADLESS_ENV_NAME_MAX} 个字`)
+    const denied = envDenied(name)
+    if (denied) return fail(`变量 ${name} ${denied}`)
+    if (seen.has(name)) return fail(`变量 ${name} 写了不止一次`)
+    if (charCount(value) > HEADLESS_ENV_VALUE_MAX) return fail(`变量 ${name} 的值最长 ${HEADLESS_ENV_VALUE_MAX} 个字`)
+    if (!ENV_VALUE_RE.test(value)) return fail(`变量 ${name} 的值只能含字母、数字和 _ . , : / @ % + = -（不能有空格、引号、$、反引号、分号、~ 等）`)
+    seen.add(name)
+    env.push({ name, value })
+    rest = after
+  }
+  if (env.length === 0) return { env: [], exe: bin, error: '' }
+  const exe = rest.replace(/[ \t]+$/, '')
+  if (!exe) return fail(`环境变量后面要写命令或路径，例如 ${env[0].name}=${env[0].value} agent`)
+  return { env, exe, error: '' }
+}
+
+/** 可执行文件的写法是否合法，不分主机系统（预设保存时用）：POSIX 的命令名或路径（一直以来的规则），或 Windows 的命令名、盘符 / UNC 路径；前面可以带 Linux / macOS 的环境变量前缀（#432）。 */
+export function validHeadlessBin(bin: string): boolean {
+  const { env, exe, error } = splitHeadlessBin(bin)
+  if (error) return false
+  if (BIN_RE.test(exe)) return !PREFIX_CMDS.has(exe) && !WIN_ONLY_SHELL_NAMES.has(binBase(exe))
+  return env.length === 0 && validWindowsBin(bin)
+}
+
+/** 可执行文件写法的问题：没问题返回空串，有就返回一句话（与服务端 HeadlessRun.validate 的文案一致）。 */
+export function headlessBinProblem(bin: string): string {
+  if (validHeadlessBin(bin)) return ''
+  const { error } = splitHeadlessBin(bin)
+  if (error) return `可执行文件里的环境变量不合法：${error}`
+  return '可执行文件只能是命令名或路径（Linux / macOS：字母、数字和 _ . / ~ + -；Windows：agent 这样的命令名，或 C:\\…\\agent.cmd 这样的盘符 / UNC 路径，路径里不能有 " % ^ & | < > ! * ?），不能是 cd、env、sudo、bash 这类前缀命令，也不能是 cmd、powershell 这类 shell；要带环境变量，写在命令前面，例如 GROK_TITLE_REFRESH=0 agent（仅 Linux / macOS）'
+}
+
+/** Windows 主机不支持环境变量前缀（PowerShell 的写法不同）；与服务端 buildWindows 的文案一致。选了 Windows 主机时表单在保存前就提示它，不留到运行时才报错。 */
+export const WIN_BIN_ENV_PREFIX_MSG = 'Windows 主机不支持在可执行文件前面加环境变量：请去掉前缀，改在这台主机的系统环境变量里设置'
+
+/** Cursor SDK 引擎的可执行文件是垫片的路径（Hub 还要用它探测垫片版本），不能带环境变量前缀；与服务端 validateEngine 的文案一致。 */
+export const SDK_BIN_ENV_PREFIX_MSG = 'Cursor SDK 引擎的可执行文件只能是垫片的路径，不能带环境变量前缀；要给垫片设环境变量，请写进主机登录 shell 的启动文件（~/.profile）'
 
 const positive = (v: number | undefined, fallback: number) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : fallback)
 
@@ -537,7 +641,11 @@ function validateRun(r: RunDraft, limits: LauncherLimits, err: DraftErrors) {
 
   if (t.bin) {
     if (charCount(t.bin) > limits.runBin) err.bin = `可执行文件最长 ${limits.runBin} 个字`
-    else if (!validHeadlessBin(t.bin)) err.bin = '可执行文件只能是命令名或路径（Linux / macOS：字母、数字和 _ . / ~ + -；Windows：agent 这样的命令名，或 C:\\…\\agent.cmd 这样的盘符 / UNC 路径，路径里不能有 " % ^ & | < > ! * ?），不能是 cd、env、sudo、bash 这类前缀命令，也不能是 cmd、powershell 这类 shell'
+    else {
+      const problem = headlessBinProblem(t.bin)
+      if (problem) err.bin = problem
+      else if (draftEngine(r) === 'sdk' && headlessBinHasEnvPrefix(t.bin)) err.bin = SDK_BIN_ENV_PREFIX_MSG
+    }
   }
   if (t.model) {
     if (charCount(t.model) > limits.runModel) err.model = `模型名最长 ${limits.runModel} 个字`

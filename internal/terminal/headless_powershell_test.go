@@ -161,6 +161,8 @@ func TestBuildWindowsRejects(t *testing.T) {
 		{"可执行文件是 POSIX 路径", winCmd(func(c *headlessCmd) { c.Bin = "/usr/bin/agent" }), "可执行文件名不合法"},
 		{"可执行文件是 ~ 路径", winCmd(func(c *headlessCmd) { c.Bin = "~/.local/bin/agent" }), "可执行文件名不合法"},
 		{"可执行文件是前缀命令", winCmd(func(c *headlessCmd) { c.Bin = "set" }), "可执行文件名不合法"},
+		// #432：Linux / macOS 的「变量=值 命令」写法在 Windows 主机上要明确拒绝并说清原因，不能被笼统的「名字不合法」吞掉，更不能默默丢掉前缀。
+		{"可执行文件带环境变量前缀", winCmd(func(c *headlessCmd) { c.Bin = "GROK_TITLE_REFRESH=0 agent" }), "Windows 主机不支持在可执行文件前面加环境变量"},
 		{"目录是 POSIX 路径", winCmd(func(c *headlessCmd) { c.Dir = "/work/app" }), "Windows 主机上的绝对路径"},
 		{"目录是相对路径", winCmd(func(c *headlessCmd) { c.Dir = `work\app` }), "Windows 主机上的绝对路径"},
 		{"目录是盘符相对路径", winCmd(func(c *headlessCmd) { c.Dir = `C:work` }), "Windows 主机上的绝对路径"},

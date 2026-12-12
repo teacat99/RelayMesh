@@ -54,6 +54,7 @@ import {
   sdkKeySourceHint,
   sdkMcpHint,
   setDraftEngine,
+  splitHeadlessBin,
   toLauncher,
   toRun,
   toSdk,
@@ -62,6 +63,9 @@ import {
   validWindowsBin,
   validateRunOptions,
   windowsPathProblem,
+  headlessBinHasEnvPrefix,
+  headlessBinProblem,
+  SDK_BIN_ENV_PREFIX_MSG,
   type RunDraft,
   type SdkDraft,
 } from './launcher'
@@ -269,7 +273,10 @@ describe('非交互续聊预设的草稿与校验（#126）', () => {
     for (const bin of ['agent --force', 'a;b', '$(x)', 'a b', "a'b", 'sudo', 'bash', 'env', 'exec', 'cd', '.']) {
       assert.ok(check(draft({}, { bin })).bin, `${bin} 应被拒绝`)
     }
-    assert.match(check(draft({}, { bin: 'a'.repeat(129) })).bin ?? '', /最长 128/)
+    // #432 起这一栏可以带环境变量前缀，上限从 128 提到 256（服务端经 launcher_run_bin_max 下发，这里是默认值）。
+    assert.equal(check(draft({}, { bin: 'a'.repeat(129) })).bin, undefined, '129 个字仍在 256 的上限内')
+    assert.equal(check(draft({}, { bin: 'a'.repeat(256) })).bin, undefined, '恰好 256 个字合法')
+    assert.match(check(draft({}, { bin: 'a'.repeat(257) })).bin ?? '', /最长 256/)
   })
 
   it('可执行文件（#178）：Windows 的命令名与盘符 / UNC 路径合法；cmd、powershell 这类 shell 与带 cmd 语法字符的路径不行', () => {
@@ -769,6 +776,126 @@ describe('Windows 路径与可执行文件的写法（#178，与服务端同一�
     for (const b of ['~/.local/bin/agent', '/usr/bin/agent', './agent', '../agent', 'a/b', 'a\\b', '', 'cmd', 'time', 'cd', 'set']) {
       assert.equal(validWindowsBin(b), false, `${JSON.stringify(b)} 应不合法`)
     }
+  })
+})
+
+// 可执行文件前面的环境变量前缀（#432）：规则与服务端 internal/store/headless_env.go（TestSplitHeadlessBin 等）逐项对齐。
+describe('可执行文件的环境变量前缀（#432）', () => {
+  const ev = (...kv: string[]) => Array.from({ length: kv.length / 2 }, (_, i) => ({ name: kv[i * 2], value: kv[i * 2 + 1] }))
+
+  it('splitHeadlessBin：没有前缀的写法原样返回，有前缀的拆成变量与命令', () => {
+    const plain: string[] = [
+      '', 'agent', '~/.local/bin/agent', 'C:\\Program Files\\Cursor Agent\\agent.exe', 'agent --x', 'FOO-BAR=1 agent', '1FOO=1 agent', '=x agent',
+    ]
+    for (const b of plain) assert.deepEqual(splitHeadlessBin(b), { env: [], exe: b, error: '' }, `${JSON.stringify(b)} 没有前缀，应原样返回`)
+    const withEnv: Array<[string, ReturnType<typeof ev>, string]> = [
+      ['GROK_TITLE_REFRESH=0 agent', ev('GROK_TITLE_REFRESH', '0'), 'agent'],
+      ['A=1 b_2=x/y:z /usr/bin/agent', ev('A', '1', 'b_2', 'x/y:z'), '/usr/bin/agent'],
+      ['FOO= agent', ev('FOO', ''), 'agent'],
+      ['FOO=a=b agent', ev('FOO', 'a=b'), 'agent'],
+      ['FOO=a.b,c:d/e@f%g+h=i-j_k agent', ev('FOO', 'a.b,c:d/e@f%g+h=i-j_k'), 'agent'],
+      ['  FOO=1 \t BAR=2   agent  ', ev('FOO', '1', 'BAR', '2'), 'agent'],
+      ['HTTPS_PROXY=http://127.0.0.1:7890 agent', ev('HTTPS_PROXY', 'http://127.0.0.1:7890'), 'agent'],
+      ['FOO=1 agent --x', ev('FOO', '1'), 'agent --x'], // 前缀后面的写法不合法也照拆，由 validHeadlessBin 按原规则判
+    ]
+    for (const [b, env, exe] of withEnv) assert.deepEqual(splitHeadlessBin(b), { env, exe, error: '' }, JSON.stringify(b))
+  })
+
+  it('splitHeadlessBin：写错的前缀给一句点名变量的话', () => {
+    const long = (n: number) => 'x'.repeat(n)
+    const bad: Array<[string, string]> = [
+      ['FOO=1', '后面要写命令或路径'], ['FOO=1  \t', '后面要写命令或路径'],
+      ['FOO="a b" agent', 'FOO'], ["FOO='a' agent", 'FOO'], ['FOO=$HOME agent', 'FOO'], ['FOO=`id` agent', 'FOO'], ['FOO=a;b agent', 'FOO'],
+      ['FOO=~/x agent', 'FOO'], ['FOO=a\\b agent', 'FOO'], ['FOO=a\nb agent', 'FOO'], ['FOO=中文 agent', 'FOO'],
+      ['FOO=1 FOO=2 agent', '写了不止一次'],
+      ['RELAYMESH_TOKEN=x agent', 'Hub 自己的通道'], ['relaymesh_x=1 agent', 'Hub 自己的通道'],
+      ['PATH=/tmp agent', 'PATH'], ['path=/tmp agent', 'path'], ['ENV=/tmp/x agent', 'ENV'], ['IFS=x agent', 'IFS'], ['SHELLOPTS=xtrace agent', 'SHELLOPTS'],
+      ['BASHOPTS=x agent', 'BASHOPTS'], ['PS4=x agent', 'PS4'], ['PROMPT_COMMAND=x agent', 'PROMPT_COMMAND'], ['NODE_OPTIONS=--require=/tmp/x agent', 'NODE_OPTIONS'],
+      ['LD_PRELOAD=/tmp/x.so agent', 'LD_PRELOAD'], ['LD_LIBRARY_PATH=/tmp agent', 'LD_LIBRARY_PATH'], ['DYLD_INSERT_LIBRARIES=/tmp/x agent', 'DYLD_INSERT_LIBRARIES'],
+      ['BASH_ENV=/tmp/x agent', 'BASH_ENV'],
+      [`${long(65)}=1 agent`, '最长 64'], [`FOO=${long(129)} agent`, '最长 128'], ['A=1 B=1 C=1 D=1 E=1 F=1 G=1 H=1 I=1 agent', '最多 8 个'],
+    ]
+    for (const [b, want] of bad) {
+      const r = splitHeadlessBin(b)
+      assert.ok(r.error.includes(want), `${JSON.stringify(b)} 应报含「${want}」，得到「${r.error}」`)
+      assert.deepEqual([r.env, r.exe], [[], ''], `${JSON.stringify(b)} 出错时不返回半截结果`)
+    }
+    // 边界上的合法写法：名字 64 个字、值 128 个字、正好 8 个变量。
+    assert.equal(splitHeadlessBin(`${long(64)}=1 agent`).error, '')
+    assert.equal(splitHeadlessBin(`FOO=${long(128)} agent`).error, '')
+    assert.equal(splitHeadlessBin('A=1 B=1 C=1 D=1 E=1 F=1 G=1 H=1 agent').env.length, 8)
+  })
+
+  it('headlessBinHasEnvPrefix：只看第一个词的写法，不判对错', () => {
+    const table: Record<string, boolean> = {
+      'A=1 agent': true, '  A=1 agent': true, 'FOO= agent': true, 'a_b=x': true, 'LD_PRELOAD=x agent': true,
+      agent: false, '': false, '=x': false, 'A-B=1 agent': false, '1A=1': false, 'C:\\Program Files\\x\\agent.cmd': false, 'agent A=1': false,
+    }
+    for (const [b, want] of Object.entries(table)) assert.equal(headlessBinHasEnvPrefix(b), want, JSON.stringify(b))
+  })
+
+  it('validHeadlessBin：前缀后面仍按原规则判，Windows 的写法不能带前缀', () => {
+    const valid = [
+      'GROK_TITLE_REFRESH=0 agent', 'GROK_TITLE_REFRESH=0 grok', 'GROK_TITLE_REFRESH=0 gork', 'FOO=1 ~/.local/bin/agent', 'A=1 B=2 /opt/agent',
+      'http_proxy=http://127.0.0.1:7890 agent', 'FOO= agent', 'FOO=1 /bin/bash',
+    ]
+    for (const b of valid) assert.equal(validHeadlessBin(b), true, `${b} 应合法`)
+    const invalid = [
+      'FOO=1', 'FOO=1 ', 'FOO=1 agent --x', 'FOO=1 agent;rm', 'FOO=1 a b',
+      'FOO=1 env', 'FOO=1 sudo', 'FOO=1 bash', 'FOO=1 sh', 'FOO=1 cd', 'FOO=1 cmd', 'FOO=1 powershell', 'FOO=1 pwsh', 'FOO=1 wsl',
+      'FOO=1 C:\\tools\\agent.cmd', 'FOO=1 D:\\agent',
+      'FOO=a$b agent', 'LD_PRELOAD=/x agent', 'PATH=/x agent', 'RELAYMESH_X=1 agent', 'A=1 A=2 agent',
+      'FOO-BAR=1 agent', '1FOO=1 agent',
+    ]
+    for (const b of invalid) assert.equal(validHeadlessBin(b), false, `${JSON.stringify(b)} 应不合法`)
+  })
+
+  it('headlessBinProblem：没问题是空串；变量写错点名变量；其他写错给通用提示并带上前缀的写法', () => {
+    assert.equal(headlessBinProblem('GROK_TITLE_REFRESH=0 agent'), '')
+    assert.equal(headlessBinProblem('agent'), '')
+    assert.match(headlessBinProblem('FOO=a;b agent'), /环境变量不合法：变量 FOO 的值只能含/)
+    assert.match(headlessBinProblem('LD_PRELOAD=/x agent'), /环境变量不合法：变量 LD_PRELOAD /)
+    assert.match(headlessBinProblem('FOO=1'), /环境变量不合法：环境变量后面要写命令或路径/)
+    assert.match(headlessBinProblem('agent --x'), /GROK_TITLE_REFRESH=0 agent（仅 Linux \/ macOS）/)
+    assert.match(headlessBinProblem('FOO=1 sudo'), /前缀命令/)
+  })
+
+  it('校验预设：整栏（前缀 + 命令）一起算长度，上限跟服务端给的；SDK 引擎不能带前缀', () => {
+    const lim = { ...LAUNCHER_DEFAULT_LIMITS, runSupported: true }
+    assert.equal(LAUNCHER_DEFAULT_LIMITS.runBin, 256, '默认上限与服务端 MaxHeadlessBinRunes 一致')
+    const mk = (bin: string, engine: 'cli' | 'sdk' = 'cli') => {
+      const d = headlessDraft(HOST, engine)
+      d.name = '续聊'
+      d.dir = '/srv/app'
+      d.run = { ...d.run, workflow: 'wf-1', bin }
+      return d
+    }
+    const check = (bin: string, engine: 'cli' | 'sdk' = 'cli', l = lim) => validateDraft(mk(bin, engine), { limits: l, others: [] })
+    // CLI 引擎：能带前缀。
+    assert.equal(check('GROK_TITLE_REFRESH=0 grok').bin, undefined)
+    assert.equal(check('  GROK_TITLE_REFRESH=0   grok ').bin, undefined)
+    assert.match(check('FOO=a;b agent').bin ?? '', /环境变量不合法/)
+    // 长度：整栏一起算。
+    const ok = `FOO=${'x'.repeat(100)} BAR=${'y'.repeat(100)} /opt/agent`
+    assert.equal(check(ok).bin, undefined)
+    assert.match(check(`${ok}/${'z'.repeat(60)}`).bin ?? '', /最长 256/)
+    assert.match(check('FOO=1 agent', 'cli', { ...lim, runBin: 8 }).bin ?? '', /最长 8/)
+    // SDK 引擎：可执行文件是垫片的路径，前缀明确拒绝，并说明怎么办；不带前缀照常通过。
+    assert.equal(check('FOO=1 ~/.local/bin/relaymesh-sdk-agent', 'sdk').bin, SDK_BIN_ENV_PREFIX_MSG)
+    assert.match(SDK_BIN_ENV_PREFIX_MSG, /~\/\.profile/)
+    assert.equal(check(SDK_DEFAULT_BIN, 'sdk').bin, undefined)
+    // 前缀写错时，SDK 引擎也先报变量的问题（一次只说一件事）。
+    assert.match(check('LD_PRELOAD=/x ~/.local/bin/relaymesh-sdk-agent', 'sdk').bin ?? '', /环境变量不合法/)
+  })
+
+  it('toRun：前缀原样提交（只去掉首尾空白），没有前缀的提交内容不变', () => {
+    const d = headlessDraft(HOST)
+    d.run = { ...d.run, workflow: 'wf-1', bin: '  GROK_TITLE_REFRESH=0 grok ' }
+    assert.equal(toRun(d.run).bin, 'GROK_TITLE_REFRESH=0 grok')
+    d.run = { ...d.run, bin: '' }
+    assert.equal('bin' in toRun(d.run), false, '留空不带 bin，与以前一个字节都不变')
+    d.run = { ...d.run, bin: '~/.local/bin/agent' }
+    assert.equal(toRun(d.run).bin, '~/.local/bin/agent')
   })
 })
 

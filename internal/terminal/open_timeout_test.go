@@ -1,6 +1,7 @@
 package terminal
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strings"
@@ -18,6 +19,20 @@ import (
 
 func openSessionCall(e *testEnv, a *fakeAgent) apiResult {
 	return e.call("POST", "/api/v1/terminal/hosts/"+a.code+"/sessions", map[string]any{"rows": 30, "cols": 100}, e.admin()...)
+}
+
+// makeLinkQuiet 把这条连接「最近一次听到它」拨到 ago 之前，等价于连接已经静默了这么久（半开连接）。
+// 拨之前先发一次 WebSocket 心跳当栅栏：假 Agent 收到 approved 后先放行测试、再写出会话清单那一帧，CPU 被抢占时这一帧可能
+// 在测试拨完之后才到，读循环一收到就把 aliveAt 刷回「现在」，「已经哑了」的判断随之落空。帧与控制帧在同一条流里按序到达，
+// 而假 Agent 要等写完那一帧才会回 pong，所以 pong 回来就说明它之前写的帧都已被 Hub 读完并处理过。
+func makeLinkQuiet(t *testing.T, conn *agentConn, ago time.Duration) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), slowMachineWait)
+	defer cancel()
+	if err := conn.ws.Ping(ctx); err != nil {
+		t.Fatalf("等连接上在途的帧读完（心跳栅栏）失败: %v", err)
+	}
+	conn.aliveAt.Store(time.Now().Add(-ago).UnixNano())
 }
 
 func TestAndroidOpenWaitsLongerThanDesktop(t *testing.T) {
@@ -81,7 +96,7 @@ func TestOpenTimeoutBodyDistinguishesQuietFromSlowLink(t *testing.T) {
 			t.Fatal("主机应在线")
 		}
 		// 把「最近一次听到它」拨到一小时前：等价于连接静默失效（半开连接）已经很久。
-		conn.aliveAt.Store(time.Now().Add(-time.Hour).UnixNano())
+		makeLinkQuiet(t, conn, time.Hour)
 		res := openSessionCall(e, a)
 		if res.Status != http.StatusGatewayTimeout || res.str("code") != "agent_timeout" {
 			t.Fatalf("应返回 504 agent_timeout: %d %s", res.Status, res.Raw)
@@ -90,6 +105,37 @@ func TestOpenTimeoutBodyDistinguishesQuietFromSlowLink(t *testing.T) {
 			t.Fatalf("长时间没有数据的连接应判为 quiet 并写明原因: %s", res.Raw)
 		}
 	})
+
+	// #433 R1：手机的心跳是 30 秒一次，「判哑」用的间隔必须与发心跳的循环一致（都走 pingEvery）。
+	// 静默 25 秒对手机还在两次心跳之间（健康），同样的静默对 15 秒一次的桌面主机已经超出间隔加余量。
+	for _, c := range []struct {
+		name string
+		meta termproto.Meta
+		want string
+	}{
+		{"手机静默 25 秒仍在心跳间隔（30 秒）内：slow", androidTestMeta("pixel-quiet25"), "slow"},
+		{"桌面同样静默 25 秒已超过心跳间隔（15 秒）加余量：quiet", testMeta("desktop-quiet25"), "quiet"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := e.sub(t)
+			a := e.enrollAgent(c.meta, "")
+			a.mu.Lock()
+			a.silentOpen = true
+			a.mu.Unlock()
+			conn := e.hub.onlineAgent(a.code)
+			if conn == nil {
+				t.Fatal("主机应在线")
+			}
+			makeLinkQuiet(t, conn, 25*time.Second)
+			res := openSessionCall(e, a)
+			if res.Status != http.StatusGatewayTimeout || res.str("code") != "agent_timeout" {
+				t.Fatalf("应返回 504 agent_timeout: %d %s", res.Status, res.Raw)
+			}
+			if res.str("link") != c.want {
+				t.Fatalf("静默 25 秒应判为 %s: %s", c.want, res.Raw)
+			}
+		})
+	}
 }
 
 func TestLateOpenedSessionIsKilledButUnknownOneIsNot(t *testing.T) {
